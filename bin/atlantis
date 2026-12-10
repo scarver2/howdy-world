@@ -26,7 +26,13 @@ if [[ "$endpoint" != 'ssh://atlantis-docker' ]]; then
   exit 1
 fi
 
-if ! docker --context atlantis info --format '{{.Name}}' >/dev/null; then
+if ! probe_err="$(docker --context atlantis info --format '{{.Name}}' 2>&1 >/dev/null)"; then
+  echo "$probe_err" >&2
+  if [[ "$probe_err" == *'malformed HTTP status code "account"'* ]]; then
+    # nologin's "This account is currently not available." reached Docker instead of dial-stdio.
+    echo 'Atlantis refused the login shell for the SSH account (UGOS upgrades reset it to nologin).' >&2
+    echo 'An Atlantis admin must restore it: sudo usermod -s /bin/sh cora && sudo usermod -aG docker cora' >&2
+  fi
   echo 'Atlantis Docker is unreachable. Check the atlantis-docker SSH route; no local Docker fallback was used.' >&2
   exit 1
 fi
