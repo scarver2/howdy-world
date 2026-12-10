@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# bin/atlantis
+# Run Docker, Compose, or a project command against Atlantis without switching the global context.
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+  echo 'Usage: bin/atlantis compose [args...] | bin/atlantis <docker-command> [args...] | bin/atlantis -- bin/up [args...]' >&2
+  exit 2
+fi
+
+# An inherited DOCKER_HOST can redirect a CLI invocation away from the intended context.
+unset DOCKER_HOST
+export DOCKER_CONTEXT=atlantis
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo 'Docker CLI is required.' >&2
+  exit 1
+fi
+
+endpoint="$(docker context inspect atlantis --format '{{.Endpoints.docker.Host}}')" || {
+  echo 'Missing Atlantis context. Create it with: docker context create atlantis --docker host=ssh://atlantis-docker' >&2
+  exit 1
+}
+if [[ "$endpoint" != 'ssh://atlantis-docker' ]]; then
+  echo "Refusing unexpected Atlantis Docker endpoint: $endpoint" >&2
+  exit 1
+fi
+
+if ! docker --context atlantis info --format '{{.Name}}' >/dev/null; then
+  echo 'Atlantis Docker is unreachable. Check the atlantis-docker SSH route; no local Docker fallback was used.' >&2
+  exit 1
+fi
+
+if [[ "$1" == '--' ]]; then
+  shift
+  if [[ $# -eq 0 ]]; then
+    echo 'Expected a project command after --.' >&2
+    exit 2
+  fi
+  exec "$@"
+fi
+exec docker --context atlantis "$@"
