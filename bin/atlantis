@@ -8,6 +8,24 @@ if [[ $# -eq 0 ]]; then
   exit 2
 fi
 
+# Docker options that pick a daemon would override the validated Atlantis context
+# (the last --context wins), so refuse them. Only Docker's own options, before
+# the command, are checked; `run img sh -c ...` and other command arguments pass.
+if [[ "$1" != '--' ]]; then
+  i=1
+  while (( i <= $# )); do
+    arg="${!i}"
+    case "$arg" in
+      -c|--context|--context=*|-c?*|-H|--host|--host=*|-H?*|--config|--config=*)
+        echo "Refusing Docker option '$arg': bin/atlantis always targets the atlantis context." >&2
+        exit 2 ;;
+      -l|--log-level|--tlscacert|--tlscert|--tlskey) i=$((i + 2)) ;;
+      -*) i=$((i + 1)) ;;
+      *) break ;;
+    esac
+  done
+fi
+
 # An inherited DOCKER_HOST can redirect a CLI invocation away from the intended context.
 unset DOCKER_HOST
 export DOCKER_CONTEXT=atlantis

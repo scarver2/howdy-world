@@ -23,7 +23,11 @@ unset HOWDY_COMPOSE_OVERRIDE
 
 "$ROOT_DIR/bin/atlantis" compose -f compose.yml config --quiet
 [[ "$(wc -l < "$CALLS" | tr -d ' ')" == 3 ]]
-! grep -q 'unix:///var/run/docker.sock' "$CALLS"
+# `! grep` would not stop the script under set -e, so fail explicitly.
+if grep -q 'unix:///var/run/docker.sock' "$CALLS"; then
+  echo 'Atlantis wrapper sent a call to the local Docker socket' >&2
+  exit 1
+fi
 grep -Fq 'atlantis||--context atlantis compose -f compose.yml config --quiet' "$CALLS"
 
 : > "$CALLS"
@@ -68,5 +72,21 @@ fi
 [[ "$(wc -l < "$CALLS" | tr -d ' ')" == 2 ]]
 grep -q 'no local Docker fallback' "$TMP/error"
 unset MOCK_REACHABLE
+
+# Docker options that pick another daemon are refused before any Docker call.
+for opt in '--context default' '--context=default' '-c default' '-H unix:///var/run/docker.sock' '--host=tcp://example:2375' '--config /tmp/other' '--log-level debug --context default'; do
+  : > "$CALLS"
+  # shellcheck disable=SC2086 # split the option and its value on purpose
+  if "$ROOT_DIR/bin/atlantis" $opt ps 2> "$TMP/error"; then
+    echo "Expected '$opt' to be refused" >&2; exit 1
+  fi
+  [[ ! -s "$CALLS" ]] || { echo "'$opt' reached Docker" >&2; exit 1; }
+  grep -q 'always targets the atlantis context' "$TMP/error"
+done
+
+# Arguments after the Docker command are not Docker options.
+: > "$CALLS"
+"$ROOT_DIR/bin/atlantis" run --rm alpine sh -c 'true'
+grep -Fq 'atlantis||--context atlantis run --rm alpine sh -c true' "$CALLS"
 
 printf 'Atlantis Docker wrapper contract passed\n'
