@@ -28,6 +28,11 @@ grep -Fq 'atlantis||--context atlantis compose -f compose.yml config --quiet' "$
 "$ROOT_DIR/bin/atlantis" -- "$ROOT_DIR/bin/up" --build -d >/dev/null
 grep -Fq 'atlantis||compose -f ' "$CALLS"
 grep -Fq ' up --build -d' "$CALLS"
+grep -Fq -- "-f $ROOT_DIR/compose.atlantis.yml up --build -d" "$CALLS"
+
+: > "$CALLS"
+"$ROOT_DIR/bin/atlantis" compose ps
+grep -Fq "atlantis||--context atlantis compose -f $ROOT_DIR/compose.yml -f $ROOT_DIR/compose.atlantis.yml ps" "$CALLS"
 
 : > "$CALLS"
 export MOCK_ENDPOINT=unix:///var/run/docker.sock
