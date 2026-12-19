@@ -52,9 +52,19 @@ fi
 if [[ "$1" == 'compose' ]]; then
   shift
   # Without explicit -f/--file, use the project file plus the Atlantis overlay.
+  # Only Compose's own options (before the subcommand) count; arguments after
+  # it, such as `run svc sh -fc ...`, belong to the subcommand or container.
   has_file=no
-  for arg in "$@"; do
-    case "$arg" in -f|--file|-f*|--file=*) has_file=yes; break ;; esac
+  args=("$@")
+  i=0
+  while (( i < ${#args[@]} )); do
+    case "${args[i]}" in
+      -f|--file|-f?*|--file=*) has_file=yes; break ;;
+      -p|--project-name|--project-directory|--env-file|--profile|--ansi|--progress|--parallel)
+        i=$((i + 2)) ;;
+      -*) i=$((i + 1)) ;;
+      *) break ;;
+    esac
   done
   if [[ "$has_file" == no ]]; then
     exec docker --context atlantis compose -f "$ROOT_DIR/compose.yml" -f "$HOWDY_COMPOSE_OVERRIDE" "$@"

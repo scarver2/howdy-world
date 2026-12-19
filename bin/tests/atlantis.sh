@@ -18,6 +18,8 @@ fi
 MOCK
 chmod +x "$TMP/bin/docker"
 export PATH="$TMP/bin:$PATH" CALLS="$TMP/calls" DOCKER_HOST=unix:///var/run/docker.sock DOCKER_CONTEXT=orbstack
+# The default-overlay assertions below must not depend on the caller's environment.
+unset HOWDY_COMPOSE_OVERRIDE
 
 "$ROOT_DIR/bin/atlantis" compose -f compose.yml config --quiet
 [[ "$(wc -l < "$CALLS" | tr -d ' ')" == 3 ]]
@@ -33,6 +35,21 @@ grep -Fq -- "-f $ROOT_DIR/compose.atlantis.yml up --build -d" "$CALLS"
 : > "$CALLS"
 "$ROOT_DIR/bin/atlantis" compose ps
 grep -Fq "atlantis||--context atlantis compose -f $ROOT_DIR/compose.yml -f $ROOT_DIR/compose.atlantis.yml ps" "$CALLS"
+
+# Flags after the subcommand belong to it (or the container), not to Compose.
+: > "$CALLS"
+"$ROOT_DIR/bin/atlantis" compose run --rm svc sh -fc 'true'
+grep -Fq "atlantis||--context atlantis compose -f $ROOT_DIR/compose.yml -f $ROOT_DIR/compose.atlantis.yml run --rm svc sh -fc true" "$CALLS"
+
+# Compose options before the subcommand are skipped over, values included.
+: > "$CALLS"
+"$ROOT_DIR/bin/atlantis" compose -p demo --profile all ps
+grep -Fq "atlantis||--context atlantis compose -f $ROOT_DIR/compose.yml -f $ROOT_DIR/compose.atlantis.yml -p demo --profile all ps" "$CALLS"
+
+# An explicit Compose file is kept as given.
+: > "$CALLS"
+"$ROOT_DIR/bin/atlantis" compose -p demo -f other.yml ps
+grep -Fq "atlantis||--context atlantis compose -p demo -f other.yml ps" "$CALLS"
 
 : > "$CALLS"
 export MOCK_ENDPOINT=unix:///var/run/docker.sock
