@@ -13,9 +13,11 @@ on:
 permissions:
   contents: read
 
+# A newer PR run replaces an older one (both scan from the PR base). Each
+# push scans only its own before..after range, so pushes never cancel.
 concurrency:
-  group: quality-${{ github.ref }}
-  cancel-in-progress: true
+  group: quality-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:

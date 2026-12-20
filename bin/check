@@ -15,7 +15,8 @@
 #   mise use pipx:semgrep@1.187.0 gitleaks@8.30.1
 
 set -uo pipefail
-cd "$(dirname "$0")/.." || exit 1
+SCRIPT="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+cd "$(dirname "$SCRIPT")/.." || exit 1
 
 CHECKS=(semgrep gitleaks)
 
@@ -23,20 +24,27 @@ FULL=false
 for arg in "$@"; do
   case "$arg" in
     --full) FULL=true ;;
-    -h | --help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,16p' "$SCRIPT" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "bin/check: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
+# Prints the base commit, or nothing for a full scan.
 resolve_base() {
-  local base=""
-  if [[ -n "${CHECK_BASE:-}" ]] && git rev-parse --verify --quiet "${CHECK_BASE}^{commit}" >/dev/null; then
-    base="$(git rev-parse "${CHECK_BASE}^{commit}")"
-  else
-    local default
-    default="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo "origin/master")"
-    base="$(git merge-base HEAD "$default" 2>/dev/null || true)"
+  if [[ -n "${CHECK_BASE:-}" ]]; then
+    # An explicit base that does not resolve (a new branch's all-zero
+    # "before", or a commit a force push removed) means the unchecked
+    # range is unknown: scan everything rather than guess a base.
+    if git rev-parse --verify --quiet "${CHECK_BASE}^{commit}" >/dev/null; then
+      git rev-parse "${CHECK_BASE}^{commit}"
+    else
+      echo "bin/check: CHECK_BASE ${CHECK_BASE} is not a commit here; running a full scan" >&2
+    fi
+    return
   fi
+  local default base
+  default="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo "origin/master")"
+  base="$(git merge-base HEAD "$default" 2>/dev/null || true)"
   # On the default branch itself, check the latest commit.
   if [[ -n "$base" && "$base" == "$(git rev-parse HEAD)" ]]; then
     base="$(git rev-parse --verify --quiet 'HEAD~1^{commit}' || true)"
@@ -66,7 +74,13 @@ check_semgrep() {
 check_gitleaks() {
   need gitleaks || return
   local args=(git --redact --no-banner --verbose)
-  [[ "$FULL" == false ]] && args+=(--log-opts="${BASE}..HEAD")
+  # -m includes changes made only in merge commits (conflict resolutions),
+  # which git log -p otherwise leaves out.
+  if [[ "$FULL" == false ]]; then
+    args+=(--log-opts="-m ${BASE}..HEAD")
+  else
+    args+=(--log-opts="-m --full-history --all")
+  fi
   gitleaks "${args[@]}" .
 }
 
