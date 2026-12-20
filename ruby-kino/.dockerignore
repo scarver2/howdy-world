@@ -1,0 +1,6 @@
+# ruby-kino/.dockerignore
+
+.dockerignore
+*.md
+compose.yml
+Dockerfile

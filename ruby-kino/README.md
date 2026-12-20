@@ -6,10 +6,10 @@ This example intentionally uses a `Ractor.shareable_proc` and runs Kino in `:rac
 
 ## Prerequisites
 
-Ruby 4.0+
+Ruby 4.0.6, the version pinned in the `Gemfile`. `brew install ruby` installs whatever Ruby Homebrew currently ships, which may not be 4.0.6, so use a version manager to select it, for example:
 
 ```bash
-brew install ruby
+mise use ruby@4.0.6
 ```
 
 ## Run locally
