@@ -52,5 +52,8 @@ jobs:
 
       - name: Run bin/check
         env:
-          CHECK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # A PR run checks out the merge of the PR into the current base, so
+          # its first parent is the base tip. pull_request.base.sha can be far
+          # older, and scanning from it reports the base branch's own changes.
+          CHECK_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: bin/check
