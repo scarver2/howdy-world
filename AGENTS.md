@@ -116,8 +116,9 @@ bin/ci                 # contracts: required files, prologs, proxy, root compose
 <endpoint>/bin/test    # endpoint smoke test (needs Docker)
 ```
 
-`bin/ci` is the GitHub Actions gate on PRs to `master`. It scans every root-level directory,
-so untracked local directories (for example `graft/`, `c-posix/`) fail it locally but not in CI.
+`bin/ci` is the GitHub Actions gate on PRs to `master`. It scans every root-level directory
+except `graft/`, which it skips, so other untracked local directories (for example `c-posix/`)
+fail it locally but not in CI.
 
 ## 5. Git and PRs
 

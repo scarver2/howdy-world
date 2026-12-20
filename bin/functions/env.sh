@@ -15,6 +15,7 @@ BLACKLIST=(
   bash
   bin
   docker
+  graft
   nginx
   odin-http
 )

@@ -9,7 +9,7 @@ description: Audit every Howdy World endpoint against the Rails baseline / AGENT
 2. Print an inventory matrix of what each endpoint actually has, from the repo root:
 
 ```bash
-for e in $(ls -d */ | tr -d / | grep -Ev '^(_|bin$)'); do
+for e in $(ls -d */ | tr -d / | grep -Ev '^(_|bin$|graft$)'); do
   printf "%-22s" "$e"
   for f in .dockerignore .gitignore Dockerfile compose.yml README.md bin/_lib.sh bin/test bin/up bin/run; do
     [ -e "$e/$f" ] && printf "Y" || printf "."
