@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # bin/tests/atlantis.sh
 # Offline contract for the Atlantis wrapper: only the listed lifecycle operations,
-# always the Atlantis context with the fixed project, files and overlay, never a
-# local daemon, and target-bound doctor checks. Uses mock docker and curl.
+# always the Atlantis context with the fixed project, files, overlay and builder,
+# never a local daemon, and doctor checks bound to this project's own proxy,
+# published port and dashboard. Uses mock docker and curl; nothing runs.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -12,19 +13,32 @@ mkdir -p "$TMP/bin"
 cat > "$TMP/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s|%s|%s|%s\n' "${DOCKER_CONTEXT:-}" "${DOCKER_HOST:-}" "${COMPOSE_FILE:-}${COMPOSE_PROJECT_NAME:-}${COMPOSE_PROFILES:-}" "$*" >> "$CALLS"
+[[ "$*" != *' build '* ]] ||
+  printf 'builder=%s config=%s buildkit=%s\n' "${BUILDX_BUILDER:-}" "${BUILDX_CONFIG:-}" "${BUILDKIT_HOST:-}" >> "$CALLS"
+F='--format {{.Endpoints.docker.Host}}'
 case "$*" in
-  'context inspect atlantis --format {{.Endpoints.docker.Host}}') printf '%s\n' "${MOCK_ENDPOINT:-ssh://atlantis-docker}" ;;
-  'context inspect --format {{.Endpoints.docker.Host}}') printf '%s\n' "${MOCK_CURRENT:-unix:///var/run/docker.sock}" ;;
+  "context inspect atlantis $F") printf '%s\n' "${MOCK_ENDPOINT:-ssh://atlantis-docker}" ;;
+  "context inspect $F") printf '%s\n' "${MOCK_CURRENT:-unix:///var/run/docker.sock}" ;;
+  "context inspect local $F") echo unix:///var/run/docker.sock ;;
+  "context inspect alias $F") echo ssh://atlantis-docker ;;
+  "context inspect remote $F") echo tcp://build.example:2376 ;;
+  'context inspect '*) echo 'context not found' >&2; exit 1 ;;
   '--context atlantis info --format {{.Name}}')
     [[ "${MOCK_REACHABLE:-yes}" == yes ]] || { echo 'This account is currently not available.' >&2; exit 1; }
     echo Atlantis ;;
-  *' config --services') printf '%s\n' infrastructure_proxy_nginx python-fastapi ruby-webrick ;;
-  *' ps --status running --quiet') for ((n = 0; n < ${MOCK_RUNNING:-2}; n++)); do echo "id$n"; done ;;
+  *' config --services') printf '%s\n' infrastructure_proxy_nginx dashboard python-fastapi ruby-webrick ;;
+  *' ps --status running --services')
+    for svc in ${MOCK_RUNNING-infrastructure_proxy_nginx dashboard}; do echo "$svc"; done ;;
+  *' port infrastructure_proxy_nginx 80')
+    [[ "${MOCK_BINDING-0.0.0.0:8088}" != fail ]] || exit 1
+    printf '%s\n' ${MOCK_BINDING-0.0.0.0:8088 [::]:8088} ;;
 esac
 MOCK
 cat > "$TMP/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'curl|%s\n' "${*: -1}" >> "$CALLS"
+while [[ $# -gt 1 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done
+printf '%s' "${MOCK_BODY-<title>Howdy World</title>}" > "${out:?}"
 printf '%s' "${MOCK_HTTP:-200}"
 MOCK
 chmod +x "$TMP/bin/docker" "$TMP/bin/curl"
@@ -32,7 +46,10 @@ chmod +x "$TMP/bin/docker" "$TMP/bin/curl"
 export PATH="$TMP/bin:$PATH" CALLS="$TMP/calls" \
   DOCKER_HOST=unix:///var/run/docker.sock DOCKER_CONTEXT=orbstack \
   COMPOSE_FILE=other.yml COMPOSE_PROJECT_NAME=other COMPOSE_PROFILES=all \
-  HOWDY_COMPOSE_OVERRIDE=/tmp/other.yml
+  HOWDY_COMPOSE_OVERRIDE=/tmp/other.yml \
+  BUILDX_BUILDER=other BUILDX_CONFIG="$TMP/other" BUILDKIT_HOST=tcp://other:1234 \
+  DOCKER_CONFIG="$TMP/dockercfg"
+mkdir -p "$DOCKER_CONFIG"
 unset HOWDY_ATLANTIS_HTTP_PORT
 
 FIXED="--context atlantis compose -p howdy-world -f $ROOT_DIR/compose.yml -f $ROOT_DIR/compose.atlantis.yml"
@@ -52,13 +69,18 @@ called "$FIXED config --quiet"
 [[ "$(wc -l < "$CALLS" | tr -d ' ')" == 3 ]] || fail 'config: expected inspect, probe and one Compose call'
 no_local
 
+# Builds always name the atlantis context's builder, and up never builds on its own.
 run up ruby-webrick
 called "$FIXED config --services"
-called "$FIXED up -d --build ruby-webrick"
+called "$FIXED build --builder atlantis ruby-webrick"
+called "$FIXED up -d --no-build ruby-webrick"
+grep -Fqx 'builder=atlantis config= buildkit=' "$CALLS" || fail 'build ran without BUILDX_BUILDER=atlantis'
 no_local
 
 run build python-fastapi ruby-webrick
-called "$FIXED build python-fastapi ruby-webrick"
+called "$FIXED build --builder atlantis python-fastapi ruby-webrick"
+grep -Fqx 'builder=atlantis config= buildkit=' "$CALLS" || fail 'build ran without BUILDX_BUILDER=atlantis'
+if grep -Eq 'builder=(other|$)' "$CALLS"; then fail 'inherited builder reached the build'; fi
 run ps;   called "$FIXED ps"
 run logs; called "$FIXED logs --tail=200"
 run logs ruby-webrick; called "$FIXED logs --tail=200 ruby-webrick"
@@ -92,6 +114,15 @@ refused build 'svc;rm'
 refused logs a b
 grep -q "Unknown operation\|takes\|Refusing service name" "$TMP/error"
 
+# A saved buildx instance named like the context could build elsewhere: refuse
+# build and up before any Docker call; other operations are unaffected.
+mkdir -p "$DOCKER_CONFIG/buildx/instances" && : > "$DOCKER_CONFIG/buildx/instances/atlantis"
+refused build ruby-webrick
+grep -q "saved buildx builder named 'atlantis'" "$TMP/error"
+refused up
+run ps; called "$FIXED ps"
+rm "$DOCKER_CONFIG/buildx/instances/atlantis"
+
 # The published port is validated; ports UGOS or root own are refused.
 for port in 80 abc 70000 8088x; do
   if HOWDY_ATLANTIS_HTTP_PORT="$port" run ps; then fail "expected port '$port' to be refused"; fi
@@ -110,32 +141,60 @@ grep -q 'no local Docker fallback' "$TMP/error"
 grep -q 'changes no permissions' "$TMP/error"
 if grep -Eiq 'usermod|docker group|-aG' "$TMP/error"; then fail 'unreachable hint suggests a permission grant'; fi
 
-# doctor: every check is bound to the fixed project and the Atlantis URL.
+# doctor: every check is bound to this project's proxy, port and dashboard.
 run doctor || { cat "$TMP/out" "$TMP/error" >&2; fail 'healthy doctor should pass'; }
 called "$FIXED config --services"
-called "$FIXED ps --status running --quiet"
+called "$FIXED ps --status running --services"
+called "$FIXED port infrastructure_proxy_nginx 80"
 grep -Fqx 'curl|http://atlantis.local:8088/' "$CALLS" || fail 'doctor HTTP check not bound to Atlantis'
+grep -q 'partial stack: 2 of 4' "$TMP/out" || fail 'doctor did not report a partial stack'
 if grep -q localhost "$CALLS"; then fail 'doctor used a local URL'; fi
 no_local
-HOWDY_ATLANTIS_HTTP_PORT=9090 run doctor
+MOCK_RUNNING='infrastructure_proxy_nginx dashboard python-fastapi ruby-webrick' run doctor
+grep -q 'full stack: all 4' "$TMP/out" || fail 'doctor did not report the full stack'
+HOWDY_ATLANTIS_HTTP_PORT=9090 MOCK_BINDING=0.0.0.0:9090 run doctor
 grep -Fqx 'curl|http://atlantis.local:9090/' "$CALLS" || fail 'doctor ignored the configured port'
-if MOCK_HTTP=502 run doctor; then fail 'doctor passed with HTTP 502'; fi
-grep -q 'FAIL HTTP 502' "$TMP/error"
-if MOCK_RUNNING=0 run doctor; then fail 'doctor passed with no running containers'; fi
-grep -q 'no running containers' "$TMP/error"
 
-# The local bin/doctor refuses when the active daemon is Atlantis, so a local
-# default URL can't stand in for Atlantis health.
-: > "$CALLS"
-if (unset DOCKER_HOST DOCKER_CONTEXT; MOCK_CURRENT=ssh://atlantis-docker "$ROOT_DIR/bin/doctor") > "$TMP/out" 2>&1; then
-  fail 'bin/doctor ran against the Atlantis context'
-fi
-grep -q 'bin/atlantis doctor' "$TMP/out" || fail 'bin/doctor did not point at bin/atlantis doctor'
-if grep -Eq ' info|compose|curl' "$CALLS"; then fail 'bin/doctor checked Atlantis anyway'; fi
-: > "$CALLS"
-if DOCKER_HOST=ssh://atlantis-docker "$ROOT_DIR/bin/doctor" > "$TMP/out" 2>&1; then
-  fail 'bin/doctor ran against DOCKER_HOST=atlantis'
-fi
-grep -q 'bin/atlantis doctor' "$TMP/out" || fail 'bin/doctor did not point at bin/atlantis doctor'
+# Negative controls: each must fail doctor.
+doctor_fails() {
+  local why="$1" want="$2"; shift 2
+  if env "$@" "$ROOT_DIR/bin/atlantis" doctor > "$TMP/out" 2> "$TMP/error"; then fail "doctor passed: $why"; fi
+  grep -q -- "$want" "$TMP/error" || { cat "$TMP/error" >&2; fail "doctor gave the wrong reason: $why"; }
+}
+doctor_fails 'endpoint only, no proxy'      'infrastructure_proxy_nginx is not running' MOCK_RUNNING='ruby-webrick'
+doctor_fails 'proxy without dashboard'      'dashboard is not running' MOCK_RUNNING='infrastructure_proxy_nginx ruby-webrick'
+doctor_fails 'nothing running'              'is not running' MOCK_RUNNING=''
+# Another workload owns the requested port: our nginx kept 8088, 9090 answers 2xx.
+doctor_fails 'port owned by someone else'   'does not publish port 9090' HOWDY_ATLANTIS_HTTP_PORT=9090
+doctor_fails 'nginx publishes no port'      'does not publish port 8088' MOCK_BINDING=''
+doctor_fails 'port lookup fails'            'does not publish port 8088' MOCK_BINDING=fail
+doctor_fails 'port is a prefix match only'  'does not publish port 8088' MOCK_BINDING=0.0.0.0:18088
+doctor_fails 'HTTP error'                   'not the Howdy World dashboard (HTTP 502)' MOCK_HTTP=502
+doctor_fails 'unrelated 2xx page'           'not the Howdy World dashboard (HTTP 200)' MOCK_BODY='<title>UGOS</title>'
+
+# The local bin/doctor resolves the daemon Docker would use and refuses anything
+# that is not local, before any daemon or HTTP check.
+local_doctor() { : > "$CALLS"; env -u DOCKER_HOST -u DOCKER_CONTEXT "$@" "$ROOT_DIR/bin/doctor" > "$TMP/out" 2>&1; }
+local_refused() {
+  local want="$1"; shift
+  if local_doctor "$@"; then fail "bin/doctor ran with: $*"; fi
+  grep -q -- "$want" "$TMP/out" || { cat "$TMP/out" >&2; fail "bin/doctor gave the wrong reason with: $*"; }
+  if grep -Eq ' info|compose|curl' "$CALLS"; then cat "$CALLS" >&2; fail "bin/doctor checked a daemon with: $*"; fi
+}
+local_refused 'bin/atlantis doctor' MOCK_CURRENT=ssh://atlantis-docker
+local_refused 'bin/atlantis doctor' DOCKER_CONTEXT=atlantis
+local_refused 'bin/atlantis doctor' DOCKER_CONTEXT=alias
+local_refused 'not local (tcp://build.example:2376)' DOCKER_CONTEXT=remote
+local_refused 'could not resolve the Docker context missing' DOCKER_CONTEXT=missing
+local_refused 'bin/atlantis doctor' DOCKER_HOST=ssh://atlantis-docker
+local_refused 'not local (tcp://example:2375)' DOCKER_HOST=tcp://example:2375
+# Both set: refused either way round, whichever one points at Atlantis.
+local_refused 'both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=tcp://example:2375 DOCKER_CONTEXT=atlantis
+local_refused 'both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=ssh://atlantis-docker DOCKER_CONTEXT=local
+# Positive controls: a local daemon gets past the guard to the daemon check.
+local_doctor DOCKER_CONTEXT=local || true
+grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local context'; }
+local_doctor DOCKER_HOST=unix:///var/run/docker.sock || true
+grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local DOCKER_HOST'; }
 
 printf 'Atlantis Docker wrapper contract passed\n'

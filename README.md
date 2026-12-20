@@ -22,13 +22,22 @@ The Docker daemon runs on Atlantis; the Docker CLI and Compose plugin run on you
 docker context create atlantis --docker host=ssh://atlantis-docker
 bin/atlantis info
 bin/atlantis config
-bin/atlantis up ruby-webrick
+# The proxy and dashboard serve /; add the endpoints you want behind them.
+bin/atlantis up infrastructure_proxy_nginx dashboard ruby-webrick
 bin/atlantis doctor
 ```
 
-`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME` and `COMPOSE_PROFILES`. Service names must be ones `compose.yml` defines.
+`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `BUILDX_BUILDER`, `BUILDX_CONFIG` and `BUILDKIT_HOST`. Service names must be ones `compose.yml` defines. Builds always use the `atlantis` context's own builder (`--builder atlantis`), and `up` builds first, then starts with `--no-build`. If a saved buildx builder is also named `atlantis`, `build` and `up` refuse to run rather than guess which builder would run.
 
-UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes the proxy on port **8088** instead (set `HOWDY_ATLANTIS_HTTP_PORT` to a port from 1024 to 65535 to pick another). `bin/atlantis doctor` checks the Atlantis daemon, that config renders, that this project has running containers and that `http://atlantis.local:<port>/` answers; it never counts a local response. The local `bin/doctor` refuses to run when the active Docker daemon is Atlantis.
+`bin/atlantis` guards against mistakes on your workstation. It is not an access boundary: what the SSH account can do on Atlantis is decided on Atlantis.
+
+UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes the proxy on port **8088** instead (set `HOWDY_ATLANTIS_HTTP_PORT` to a port from 1024 to 65535 to pick another). `bin/atlantis doctor` checks that:
+- the Atlantis daemon answers and the config renders;
+- this project's own `infrastructure_proxy_nginx` and `dashboard` containers are running;
+- that nginx container is the one publishing the port;
+- `http://atlantis.local:<port>/` serves the Howdy World dashboard.
+
+A 2xx from some other workload on that port fails the check. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` works out which daemon Docker would use and refuses anything that isn't local, Atlantis included. It also refuses when both `DOCKER_HOST` and `DOCKER_CONTEXT` are set.
 
 Rather than typing Atlantis's address, add a DNS CNAME such as `howdy.<lan-domain>` that points at Atlantis, then open:
 
@@ -40,7 +49,7 @@ The proxy answers any host name and sends relative redirects, so the CNAME and t
 
 `bin/atlantis` checks that the context targets `ssh://atlantis-docker` and that the daemon responds **before** running an operation. It fails closed rather than falling back to OrbStack or local Docker. It does not change your global Docker context. Docker Compose sends local build contexts to the remote daemon, so building still reads source files locally but the build and containers run on Atlantis. Published ports bind on Atlantis, **not** localhost.
 
-`compose.yml` gives every container a fixed name, so there is one Howdy World stack per daemon, and `bin/atlantis down` removes it for everyone using it. Coordinate before running `up` or `down` on the shared host; concurrent stacks are not supported.
+`compose.yml` gives every container a fixed name, so there is one Howdy World stack per daemon, and `bin/atlantis down` removes it for everyone using it. This documents a limit; it isolates nothing. `bin/atlantis` is for one operator working on the single shared stack, under whoever already has authorized custody of the Atlantis Howdy World workload. It is not qualified for concurrent use, is not a broker, and doesn't replace the restricted lifecycle and run-owned cleanup in the acceptance work (#65); concurrent or qualified runs go through that.
 
 If `bin/atlantis info` reports `This account is currently not available`, SSH authentication succeeded but the remote Docker command cannot start. Tell the Atlantis administrator; `bin/atlantis` changes no permissions. Do not switch to a local daemon as a workaround.
 

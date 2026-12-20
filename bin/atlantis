@@ -2,7 +2,9 @@
 # bin/atlantis
 # Run the Howdy World lifecycle on Atlantis without switching the global Docker context.
 # Only the operations below are offered: no raw Docker verbs, no arbitrary commands,
-# and no caller-chosen Compose files, project names or overlays.
+# and no caller-chosen Compose files, project names, overlays or builders.
+# This is a guard against mistakes on the workstation, not an access boundary:
+# what the SSH account may do on Atlantis is enforced (or not) there.
 set -euo pipefail
 
 usage() {
@@ -12,11 +14,12 @@ Usage: bin/atlantis <operation> [service...]
   info              show the Atlantis daemon name
   config            validate compose.yml + compose.atlantis.yml
   build [svc...]    build images
-  up [svc...]       build and start (detached)
+  up [svc...]       build, then start (detached) without building again
   ps                list this project's containers
   logs [svc]        last 200 log lines
   down              stop and remove this project's containers
-  doctor            Atlantis-bound checks: daemon, config, containers, HTTP
+  doctor            Atlantis-bound checks: daemon, config, proxy + dashboard
+                    containers, the proxy's published port, and the dashboard page
 USAGE
   exit 2
 }
@@ -36,9 +39,10 @@ for svc in "$@"; do
   [[ "$svc" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Refusing service name '$svc'." >&2; exit 2; }
 done
 
-# Inherited variables must not redirect the daemon, files, project or profiles.
+# Inherited variables must not redirect the daemon, files, project, profiles or builder.
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH \
-  COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
+  COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR \
+  BUILDX_BUILDER BUILDX_CONFIG BUILDKIT_HOST
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PROJECT=howdy-world
@@ -51,6 +55,17 @@ fi
 export HOWDY_ATLANTIS_HTTP_PORT="$PORT"
 # The HTTP check is bound to Atlantis, never to a local default URL.
 HTTP_URL="http://atlantis.local:$PORT"
+
+# Builds use the atlantis context's own docker-driver builder, which buildx names
+# after the context. A saved builder instance with that name would shadow it and
+# could build somewhere else, so refuse to build rather than guess.
+BUILDER=atlantis
+export BUILDX_BUILDER="$BUILDER"
+if [[ "$op" == build || "$op" == up ]] &&
+   [[ -e "${DOCKER_CONFIG:-$HOME/.docker}/buildx/instances/$BUILDER" ]]; then
+  echo "Refusing to build: a saved buildx builder named '$BUILDER' would replace the atlantis context's builder." >&2
+  exit 1
+fi
 
 if ! command -v docker >/dev/null 2>&1; then
   echo 'Docker CLI is required.' >&2
@@ -88,34 +103,58 @@ check_services() {
 case "$op" in
   info) printf '%s\n' "$daemon" ;;
   config) compose config --quiet ;;
-  build) check_services "$@"; compose build "$@" ;;
-  up) check_services "$@"; compose up -d --build "$@" ;;
+  build) check_services "$@"; compose build --builder "$BUILDER" "$@" ;;
+  # Build explicitly (up has no --builder option), then start without building.
+  up) check_services "$@"; compose build --builder "$BUILDER" "$@"; compose up -d --no-build "$@" ;;
   ps) compose ps ;;
   logs) check_services "$@"; compose logs --tail=200 "$@" ;;
   # compose.yml fixes container names, so this stack is one per daemon and down
   # removes it for everyone using it: coordinate before running it.
   down) compose down --remove-orphans ;;
   doctor)
+    # Proof that this project answers, not just that something does: the
+    # project's own nginx and dashboard are running, the project's nginx is the
+    # container publishing the port, and the page served there is the dashboard.
     failed=0
     echo "ok   daemon: $daemon (context atlantis, $endpoint)"
-    if services="$(compose config --services)"; then
-      echo "ok   config: compose.yml + compose.atlantis.yml, $(grep -c . <<<"$services") services"
-    else
-      echo 'FAIL config does not render' >&2; failed=1
+    if ! services="$(compose config --services)"; then
+      echo 'FAIL config does not render' >&2
+      exit 1
     fi
-    running="$(compose ps --status running --quiet | grep -c . || true)"
-    if (( running > 0 )); then
-      echo "ok   containers running on Atlantis: $running"
+    total="$(grep -c . <<<"$services")"
+    echo "ok   config: compose.yml + compose.atlantis.yml, $total services"
+    if ! running="$(compose ps --status running --services)"; then
+      echo 'FAIL could not list running services' >&2
+      exit 1
+    fi
+    for svc in infrastructure_proxy_nginx dashboard; do
+      if grep -qx "$svc" <<<"$running"; then
+        echo "ok   running: $svc"
+      else
+        echo "FAIL $svc is not running in project $PROJECT" >&2; failed=1
+      fi
+    done
+    up_count="$(grep -c . <<<"$running" || true)"
+    if (( up_count == total )); then
+      echo "ok   full stack: all $total services running"
     else
-      echo 'FAIL no running containers for this project on Atlantis' >&2; failed=1
+      echo "ok   partial stack: $up_count of $total services running"
+    fi
+    binding="$(compose port infrastructure_proxy_nginx 80 2>/dev/null || true)"
+    if grep -Eq ":$PORT\$" <<<"$binding"; then
+      echo "ok   $PROJECT nginx publishes port $PORT"
+    else
+      echo "FAIL $PROJECT nginx does not publish port $PORT (got: ${binding:-nothing})" >&2; failed=1
     fi
     if command -v curl >/dev/null 2>&1; then
-      code="$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "$HTTP_URL/" 2>/dev/null || true)"
-      if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
-        echo "ok   HTTP $code from $HTTP_URL/"
+      body="$(mktemp)"
+      code="$(curl -sS --noproxy '*' --max-time 5 -o "$body" -w '%{http_code}' "$HTTP_URL/" 2>/dev/null || true)"
+      if [[ "$code" =~ ^2[0-9][0-9]$ ]] && grep -q '<title>Howdy World</title>' "$body"; then
+        echo "ok   HTTP $code from $HTTP_URL/ is the Howdy World dashboard"
       else
-        echo "FAIL HTTP ${code:-none} from $HTTP_URL/" >&2; failed=1
+        echo "FAIL $HTTP_URL/ is not the Howdy World dashboard (HTTP ${code:-none})" >&2; failed=1
       fi
+      rm -f "$body"
     else
       echo 'FAIL curl not found; HTTP not checked' >&2; failed=1
     fi
