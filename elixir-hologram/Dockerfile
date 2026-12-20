@@ -3,7 +3,7 @@ FROM elixir:1.19-alpine
 
 WORKDIR /app
 
-RUN apk add --no-cache build-base git nodejs npm
+RUN apk add --no-cache build-base git inotify-tools nodejs npm
 
 ENV MIX_ENV=dev \
     HOLOGRAM_START=1 \
