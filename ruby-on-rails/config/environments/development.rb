@@ -11,6 +11,7 @@ Rails.application.configure do
   config.eager_load = false
 
   # Show full error reports.
+  # nosemgrep: detailed-exceptions -- development/test only; the container runs RAILS_ENV=production
   config.consider_all_requests_local = true
 
   # Enable server timing.
