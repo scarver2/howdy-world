@@ -1,3 +1,3 @@
-require_relative "config/app"
+require "hanami/boot"
 
 run Hanami.app
