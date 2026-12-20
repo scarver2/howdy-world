@@ -1,3 +1,4 @@
+# ruby-hanami/config/app.rb
 require "hanami"
 
 module HowdyWorld

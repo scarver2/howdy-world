@@ -1,3 +1,4 @@
+# ruby-hanami/Dockerfile
 FROM ruby:3.4.5-slim AS build
 
 RUN apt-get update \

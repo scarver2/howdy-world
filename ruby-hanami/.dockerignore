@@ -1,0 +1,6 @@
+# ruby-hanami/.dockerignore
+
+.dockerignore
+*.md
+compose.yml
+Dockerfile

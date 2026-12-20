@@ -1,3 +1,4 @@
+# ruby-hanami/app/actions/home/show.rb
 module HowdyWorld
   module Actions
     module Home
