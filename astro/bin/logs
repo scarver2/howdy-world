@@ -13,8 +13,8 @@ Usage:
   bin/logs --list              # list services
 
 Examples:
-  bin/logs nginx -f
-  bin/logs rust-leptos
+  bin/logs astro -f
+  bin/logs astro
   bin/logs -f
 USAGE
 }

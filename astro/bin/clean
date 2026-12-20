@@ -5,6 +5,5 @@ source "$(dirname "$0")/_lib.sh"
 
 banner
 
-remove_build_artifacts
-
-rm -rf .astro
+# Unlike remove_build_artifacts, report a failed deletion.
+rm -rf dist node_modules .astro || abort "Could not remove every build artifact."
