@@ -16,6 +16,14 @@ else
   exit 1
 fi
 
+# This check reads local defaults (compose.yml, BASE_URL). Against Atlantis it
+# could count a local response while Atlantis is down, so refuse there.
+active_host="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
+if [[ "$active_host" == 'ssh://atlantis-docker' ]]; then
+  fail "the active Docker daemon is Atlantis; run bin/atlantis doctor instead"
+  exit 1
+fi
+
 # 2) Docker daemon
 if docker info >/dev/null 2>&1; then
   ok "docker daemon reachable"

@@ -1,38 +1,56 @@
 #!/usr/bin/env bash
 # bin/atlantis
-# Run Docker, Compose, or a project command against Atlantis without switching the global context.
+# Run the Howdy World lifecycle on Atlantis without switching the global Docker context.
+# Only the operations below are offered: no raw Docker verbs, no arbitrary commands,
+# and no caller-chosen Compose files, project names or overlays.
 set -euo pipefail
 
-if [[ $# -eq 0 ]]; then
-  echo 'Usage: bin/atlantis compose [args...] | bin/atlantis <docker-command> [args...] | bin/atlantis -- bin/up [args...]' >&2
+usage() {
+  cat >&2 <<'USAGE'
+Usage: bin/atlantis <operation> [service...]
+
+  info              show the Atlantis daemon name
+  config            validate compose.yml + compose.atlantis.yml
+  build [svc...]    build images
+  up [svc...]       build and start (detached)
+  ps                list this project's containers
+  logs [svc]        last 200 log lines
+  down              stop and remove this project's containers
+  doctor            Atlantis-bound checks: daemon, config, containers, HTTP
+USAGE
   exit 2
-fi
+}
 
-# Docker options that pick a daemon would override the validated Atlantis context
-# (the last --context wins), so refuse them. Only Docker's own options, before
-# the command, are checked; `run img sh -c ...` and other command arguments pass.
-if [[ "$1" != '--' ]]; then
-  i=1
-  while (( i <= $# )); do
-    arg="${!i}"
-    case "$arg" in
-      -c|--context|--context=*|-c?*|-H|--host|--host=*|-H?*|--config|--config=*)
-        echo "Refusing Docker option '$arg': bin/atlantis always targets the atlantis context." >&2
-        exit 2 ;;
-      -l|--log-level|--tlscacert|--tlscert|--tlskey) i=$((i + 2)) ;;
-      -*) i=$((i + 1)) ;;
-      *) break ;;
-    esac
-  done
-fi
+[[ $# -gt 0 ]] || usage
+op="$1"
+shift
+case "$op" in
+  info|config|ps|down|doctor)
+    [[ $# -eq 0 ]] || { echo "bin/atlantis $op takes no arguments." >&2; exit 2; } ;;
+  logs)
+    [[ $# -le 1 ]] || { echo 'bin/atlantis logs takes at most one service.' >&2; exit 2; } ;;
+  build|up) ;;
+  *) echo "Unknown operation '$op'." >&2; usage ;;
+esac
+for svc in "$@"; do
+  [[ "$svc" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Refusing service name '$svc'." >&2; exit 2; }
+done
 
-# An inherited DOCKER_HOST can redirect a CLI invocation away from the intended context.
-unset DOCKER_HOST
-export DOCKER_CONTEXT=atlantis
+# Inherited variables must not redirect the daemon, files, project or profiles.
+unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH \
+  COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-# UGOS owns host port 80 on Atlantis; this overlay publishes the proxy elsewhere.
-export HOWDY_COMPOSE_OVERRIDE="${HOWDY_COMPOSE_OVERRIDE:-$ROOT_DIR/compose.atlantis.yml}"
+PROJECT=howdy-world
+# UGOS owns host port 80 on Atlantis; the overlay publishes the proxy on this port.
+PORT="${HOWDY_ATLANTIS_HTTP_PORT:-8088}"
+if ! [[ "$PORT" =~ ^[0-9]{4,5}$ ]] || (( 10#$PORT < 1024 || 10#$PORT > 65535 )); then
+  echo 'HOWDY_ATLANTIS_HTTP_PORT must be a port from 1024 to 65535.' >&2
+  exit 2
+fi
+export HOWDY_ATLANTIS_HTTP_PORT="$PORT"
+# The HTTP check is bound to Atlantis, never to a local default URL.
+HTTP_URL="http://atlantis.local:$PORT"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo 'Docker CLI is required.' >&2
@@ -48,45 +66,59 @@ if [[ "$endpoint" != 'ssh://atlantis-docker' ]]; then
   exit 1
 fi
 
-if ! probe_err="$(docker --context atlantis info --format '{{.Name}}' 2>&1 >/dev/null)"; then
-  echo "$probe_err" >&2
-  if [[ "$probe_err" == *'malformed HTTP status code "account"'* ]]; then
-    # nologin's "This account is currently not available." reached Docker instead of dial-stdio.
-    echo 'Atlantis refused the login shell for the SSH account (UGOS upgrades reset it to nologin).' >&2
-    echo 'An Atlantis admin must restore it: sudo usermod -s /bin/sh cora && sudo usermod -aG docker cora' >&2
-  fi
+if ! daemon="$(docker --context atlantis info --format '{{.Name}}')"; then
   echo 'Atlantis Docker is unreachable. Check the atlantis-docker SSH route; no local Docker fallback was used.' >&2
+  echo 'If SSH says the account is not available, tell the Atlantis administrator; bin/atlantis changes no permissions.' >&2
   exit 1
 fi
 
-if [[ "$1" == '--' ]]; then
-  shift
-  if [[ $# -eq 0 ]]; then
-    echo 'Expected a project command after --.' >&2
-    exit 2
-  fi
-  exec "$@"
-fi
-if [[ "$1" == 'compose' ]]; then
-  shift
-  # Without explicit -f/--file, use the project file plus the Atlantis overlay.
-  # Only Compose's own options (before the subcommand) count; arguments after
-  # it, such as `run svc sh -fc ...`, belong to the subcommand or container.
-  has_file=no
-  args=("$@")
-  i=0
-  while (( i < ${#args[@]} )); do
-    case "${args[i]}" in
-      -f|--file|-f?*|--file=*) has_file=yes; break ;;
-      -p|--project-name|--project-directory|--env-file|--profile|--ansi|--progress|--parallel)
-        i=$((i + 2)) ;;
-      -*) i=$((i + 1)) ;;
-      *) break ;;
-    esac
+compose() {
+  docker --context atlantis compose -p "$PROJECT" \
+    -f "$ROOT_DIR/compose.yml" -f "$ROOT_DIR/compose.atlantis.yml" "$@"
+}
+
+check_services() {
+  local known svc
+  known="$(compose config --services)"
+  for svc in "$@"; do
+    grep -qx -- "$svc" <<<"$known" || { echo "Unknown service '$svc'." >&2; exit 2; }
   done
-  if [[ "$has_file" == no ]]; then
-    exec docker --context atlantis compose -f "$ROOT_DIR/compose.yml" -f "$HOWDY_COMPOSE_OVERRIDE" "$@"
-  fi
-  exec docker --context atlantis compose "$@"
-fi
-exec docker --context atlantis "$@"
+}
+
+case "$op" in
+  info) printf '%s\n' "$daemon" ;;
+  config) compose config --quiet ;;
+  build) check_services "$@"; compose build "$@" ;;
+  up) check_services "$@"; compose up -d --build "$@" ;;
+  ps) compose ps ;;
+  logs) check_services "$@"; compose logs --tail=200 "$@" ;;
+  # compose.yml fixes container names, so this stack is one per daemon and down
+  # removes it for everyone using it: coordinate before running it.
+  down) compose down --remove-orphans ;;
+  doctor)
+    failed=0
+    echo "ok   daemon: $daemon (context atlantis, $endpoint)"
+    if services="$(compose config --services)"; then
+      echo "ok   config: compose.yml + compose.atlantis.yml, $(grep -c . <<<"$services") services"
+    else
+      echo 'FAIL config does not render' >&2; failed=1
+    fi
+    running="$(compose ps --status running --quiet | grep -c . || true)"
+    if (( running > 0 )); then
+      echo "ok   containers running on Atlantis: $running"
+    else
+      echo 'FAIL no running containers for this project on Atlantis' >&2; failed=1
+    fi
+    if command -v curl >/dev/null 2>&1; then
+      code="$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "$HTTP_URL/" 2>/dev/null || true)"
+      if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+        echo "ok   HTTP $code from $HTTP_URL/"
+      else
+        echo "FAIL HTTP ${code:-none} from $HTTP_URL/" >&2; failed=1
+      fi
+    else
+      echo 'FAIL curl not found; HTTP not checked' >&2; failed=1
+    fi
+    exit "$failed"
+    ;;
+esac

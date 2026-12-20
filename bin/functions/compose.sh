@@ -2,12 +2,7 @@
 # bin/functions/compose.sh
 
 compose() {
-  local files=(-f "$COMPOSE_FILE")
-  # Optional overlay, e.g. compose.atlantis.yml set by bin/atlantis.
-  if [[ -n "${HOWDY_COMPOSE_OVERRIDE:-}" ]]; then
-    files+=(-f "$HOWDY_COMPOSE_OVERRIDE")
-  fi
-  docker compose "${files[@]}" "$@"
+  docker compose -f "$COMPOSE_FILE" "$@"
 }
 
 compose_add_service_from_template() {

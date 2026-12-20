@@ -21,13 +21,14 @@ The Docker daemon runs on Atlantis; the Docker CLI and Compose plugin run on you
 ```bash
 docker context create atlantis --docker host=ssh://atlantis-docker
 bin/atlantis info
-bin/atlantis compose config --quiet
-bin/atlantis compose build ruby-on-rails
-# Or use the existing project wrappers against the same daemon:
-bin/atlantis -- bin/up --build -d
+bin/atlantis config
+bin/atlantis up ruby-webrick
+bin/atlantis doctor
 ```
 
-UGOS keeps host port 80 on Atlantis for its own web UI, so `bin/atlantis` adds [`compose.atlantis.yml`](./compose.atlantis.yml), which publishes the proxy on port **8088** instead (set `HOWDY_ATLANTIS_HTTP_PORT` to pick another). `bin/atlantis compose …` loads `compose.yml` plus that overlay unless you pass your own `-f`, and `bin/atlantis -- bin/…` passes it to the project wrappers.
+`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME` and `COMPOSE_PROFILES`. Service names must be ones `compose.yml` defines.
+
+UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes the proxy on port **8088** instead (set `HOWDY_ATLANTIS_HTTP_PORT` to a port from 1024 to 65535 to pick another). `bin/atlantis doctor` checks the Atlantis daemon, that config renders, that this project has running containers and that `http://atlantis.local:<port>/` answers; it never counts a local response. The local `bin/doctor` refuses to run when the active Docker daemon is Atlantis.
 
 Rather than typing Atlantis's address, add a DNS CNAME such as `howdy.<lan-domain>` that points at Atlantis, then open:
 
@@ -37,9 +38,11 @@ open http://howdy.<lan-domain>:8088/
 
 The proxy answers any host name and sends relative redirects, so the CNAME and the port are kept. A CNAME only changes the name: it can't free port 80, which UGOS owns.
 
-`bin/atlantis` checks that the context targets `ssh://atlantis-docker` and that the daemon responds **before** running a command. It fails closed rather than falling back to OrbStack or local Docker. It does not change your global Docker context. Docker Compose sends local build contexts to the remote daemon, so building still reads source files locally but the container/build workload runs on Atlantis. Published ports bind on Atlantis, **not** localhost; use the CNAME above, Atlantis's address or an explicitly configured tunnel. Bind mounts, if added later, resolve on the remote host. Avoid launching the entire stack on a shared host without coordinating ports and container names with other users.
+`bin/atlantis` checks that the context targets `ssh://atlantis-docker` and that the daemon responds **before** running an operation. It fails closed rather than falling back to OrbStack or local Docker. It does not change your global Docker context. Docker Compose sends local build contexts to the remote daemon, so building still reads source files locally but the build and containers run on Atlantis. Published ports bind on Atlantis, **not** localhost.
 
-If `bin/atlantis info` reports `This account is currently not available`, SSH authentication succeeded but the remote Docker SSH command cannot start; the Atlantis administrator must provide a working restricted Docker command/shell for that account. Do not switch to a local daemon as a workaround.
+`compose.yml` gives every container a fixed name, so there is one Howdy World stack per daemon, and `bin/atlantis down` removes it for everyone using it. Coordinate before running `up` or `down` on the shared host; concurrent stacks are not supported.
+
+If `bin/atlantis info` reports `This account is currently not available`, SSH authentication succeeded but the remote Docker command cannot start. Tell the Atlantis administrator; `bin/atlantis` changes no permissions. Do not switch to a local daemon as a workaround.
 
 ### Supported Servers, Languages and Frameworks.
 
