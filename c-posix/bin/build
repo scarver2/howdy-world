@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # c-posix/bin/build
 
-source "$(dirname "$0")/_lib.sh"
+source "$(dirname "$0")/_lib.sh" || exit 1
 
 banner
 
-docker compose build "$@"
+ENDPOINT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+docker compose --project-directory "$ENDPOINT_DIR" -f "$ENDPOINT_DIR/compose.yml" build "$@"
