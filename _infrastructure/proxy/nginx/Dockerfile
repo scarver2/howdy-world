@@ -12,5 +12,5 @@ COPY conf.d/ /etc/nginx/conf.d/
 
 EXPOSE 80
 
-# nosemgrep: missing-user -- the nginx master needs root only to bind port 80; its workers run as the image's nginx user
+# nosemgrep: missing-user -- the nginx master needs root only to bind port 80; nginx.conf sets `user nginx;` so workers drop to the image's nginx user
 CMD ["nginx", "-g", "daemon off;"]
