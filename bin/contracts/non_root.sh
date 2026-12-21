@@ -12,21 +12,63 @@
 
 # Prints the USER the final stage runs as (inherited from a named stage it
 # builds FROM), or nothing when no stage on that chain sets one. A variable
-# such as $APP_UID is printed as written.
+# such as $APP_UID is printed as written. When the chain reaches a base that
+# is a build variable (FROM ${BASE}), prints "?<base>": which stage or image
+# that names depends on build arguments the contract does not read.
+#
+# It reads Dockerfile instructions, not raw lines: a line ending in a
+# backslash continues the instruction (comment lines inside it are dropped),
+# heredoc bodies (COPY <<EOF ... EOF) are skipped, and FROM flags such as
+# --platform are skipped before the image and stage name.
 final_stage_user() {
   awk '
+    function finish(line,    w, nw, k, img, tag, rest, hd) {
+      nw = split(line, w, /[[:space:]]+/)
+      k = (w[1] == "") ? 2 : 1
+      if (toupper(w[k]) == "FROM") {
+        k++
+        while (k <= nw && w[k] ~ /^--/) k++
+        n++
+        base[n] = w[k]
+        name[n] = (tolower(w[k + 1]) == "as") ? w[k + 2] : ""
+      } else if (toupper(w[k]) == "USER" && n) {
+        user[n] = w[k + 1]
+      }
+      # Heredocs opened by this instruction: <<EOF, <<-EOF, <<"EOF", <<'"'"'EOF'"'"'.
+      rest = line; nheredoc = 0
+      while (match(rest, /<<-?["'"'"']?[A-Za-z_][A-Za-z0-9_]*["'"'"']?/)) {
+        hd = substr(rest, RSTART, RLENGTH)
+        strip = (substr(hd, 3, 1) == "-")
+        gsub(/^<<-?|["'"'"']/, "", hd)
+        heredoc[++nheredoc] = hd; hstrip[nheredoc] = strip
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      hcur = (nheredoc > 0) ? 1 : 0
+    }
     { sub(/\r$/, "") }
-    /^[[:space:]]*#/ { next }
-    toupper($1) == "FROM" {
-      n++
-      base[n] = $2
-      name[n] = (tolower($3) == "as") ? $4 : ""
+    hcur {
+      body = $0
+      if (hstrip[hcur]) sub(/^\t+/, "", body)
+      if (body == heredoc[hcur]) hcur = (hcur < nheredoc) ? hcur + 1 : 0
       next
     }
-    toupper($1) == "USER" && n { user[n] = $2 }
+    /^[[:space:]]*#/ { next }
+    {
+      line = $0
+      if (line ~ /\\[[:space:]]*$/) {
+        sub(/\\[[:space:]]*$/, "", line)
+        pending = pending line " "
+        next
+      }
+      line = pending line
+      pending = ""
+      if (line !~ /^[[:space:]]*$/) finish(line)
+    }
     END {
+      if (pending != "") finish(pending)
       i = n
       while (i > 0 && user[i] == "") {
+        if (base[i] ~ /\$/) { print "?" base[i]; exit }
         found = 0
         for (j = i - 1; j > 0; j--) {
           if (name[j] != "" && tolower(name[j]) == tolower(base[i])) { found = j; break }
@@ -46,6 +88,7 @@ non_root_problem() {
   case "${user%%:*}" in
     "") echo "$dockerfile: final stage sets no USER, so the image runs as root" ;;
     root | 0) echo "$dockerfile: final stage runs as root (USER $user)" ;;
+    "?"*) echo "$dockerfile: final stage sets no USER and builds FROM ${user#?}, a build variable the contract cannot resolve; set USER in the final stage" ;;
   esac
 }
 
