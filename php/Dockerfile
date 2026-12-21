@@ -4,6 +4,8 @@ FROM php:8.3-cli-alpine
 WORKDIR /app
 COPY . .
 
+RUN adduser -D -H -u 10001 app && chown -R app:app /app
+USER app
 ENV PORT=8080
 EXPOSE 8080
 

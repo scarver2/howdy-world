@@ -22,6 +22,8 @@ WORKDIR /app
 
 COPY --from=build /out/howdy /usr/local/bin/howdy
 
+RUN useradd --system --uid 10001 --no-create-home app
+USER app
 EXPOSE 3000
 CMD ["howdy"]
 

@@ -32,4 +32,5 @@ COPY --from=build /app/dist /var/www/localhost/htdocs
 
 EXPOSE 3000
 
+USER lighttpd
 CMD ["lighttpd", "-D", "-f", "/etc/lighttpd/lighttpd.conf"]

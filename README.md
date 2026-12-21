@@ -84,6 +84,8 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [FastAPI](./python-fastapi)
 * Ruby
     * [Falcon](./ruby-falcon)
+    * [Hanami](./ruby-hanami)
+    * [Kino](./ruby-kino)
     * [Rage](./ruby-rage)
     * [Ruby on Rails](./ruby-on-rails)
     * [Sinatra](./ruby-sinatra)

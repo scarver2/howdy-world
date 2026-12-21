@@ -18,6 +18,8 @@ RUN bundle install
 
 COPY . .
 
+RUN adduser -D -H -u 10001 app && chown -R app:app /app
+USER app
 ENV PORT=3000
 
 EXPOSE 3000

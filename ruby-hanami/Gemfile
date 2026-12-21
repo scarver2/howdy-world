@@ -1,0 +1,7 @@
+# ruby-hanami/Gemfile
+source "https://rubygems.org"
+
+gem "hanami", "~> 3.0"
+gem "hanami-action", "~> 3.0"
+gem "hanami-router", "~> 3.0"
+gem "puma", "~> 7.2"

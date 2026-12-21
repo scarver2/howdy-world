@@ -8,6 +8,10 @@
 #   which must move together with Gemfile and .ruby-version).
 # - gitsubmodule: odin-http/deps/odin-http is updated by hand.
 # - Leiningen (clojure), Shards (crystal-kemal), Zig: not supported by Dependabot.
+#
+# Each ecosystem waits 7 days after a release before proposing it, so a
+# compromised or withdrawn release has time to be caught upstream. Security
+# updates are not delayed by cooldown.
 version: 2
 
 updates:
@@ -15,6 +19,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       github-actions-minor-patch:
         update-types: [minor, patch]
@@ -27,6 +33,8 @@ updates:
       - /ruby-webrick
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       bundler-minor-patch:
@@ -36,6 +44,8 @@ updates:
     directory: /javascript-inertia
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       npm-minor-patch:
@@ -45,6 +55,8 @@ updates:
     directory: /javascript-react
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       bun-minor-patch:
         update-types: [minor, patch]
@@ -53,6 +65,8 @@ updates:
     directory: /python-fastapi
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       pip-minor-patch:
         update-types: [minor, patch]
@@ -61,6 +75,8 @@ updates:
     directory: /rust-leptos
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
@@ -71,6 +87,8 @@ updates:
       - /go-fiber
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       gomod-minor-patch:
         update-types: [minor, patch]
@@ -81,6 +99,8 @@ updates:
       - /elixir-phoenix
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       mix-minor-patch:
         update-types: [minor, patch]
@@ -89,6 +109,8 @@ updates:
     directory: /dotnet-aspnet
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       nuget-minor-patch:
         update-types: [minor, patch]
@@ -97,6 +119,8 @@ updates:
     directory: /java-spring-boot
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       maven-minor-patch:
         update-types: [minor, patch]

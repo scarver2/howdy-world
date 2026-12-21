@@ -19,4 +19,6 @@ COPY --from=build /app/publish .
 # ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080
 
+# The aspnet image ships an unprivileged app user.
+USER $APP_UID
 ENTRYPOINT ["dotnet", "dotnet-aspnet.dll"]

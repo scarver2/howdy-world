@@ -30,6 +30,8 @@ FROM alpine:3.20
 # USER appuser
 # WORKDIR /app
 COPY --from=build /out/howdy /app/howdy
+RUN adduser -D -H -u 10001 app
+USER app
 ENV PORT=3000
 EXPOSE 3000
 CMD ["/app/howdy"]

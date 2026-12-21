@@ -24,6 +24,8 @@ RUN bundle config set deployment 'true' \
 
 COPY . .
 
+RUN useradd --system --uid 10001 --no-create-home app && chown -R app:app /app
+USER app
 EXPOSE 3000
 
 ENV RAGE_ENV=production \

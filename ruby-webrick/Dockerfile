@@ -17,6 +17,8 @@ RUN bundle config set frozen 'true' \
 # Copy the Ruby Webrick script
 COPY app.rb /app/app.rb
 
+RUN adduser -D -H -u 10001 app && chown -R app:app /app
+USER app
 ENV PORT=3000
 
 EXPOSE 3000
