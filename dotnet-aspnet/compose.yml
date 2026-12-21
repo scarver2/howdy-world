@@ -5,7 +5,7 @@ services:
     build:
       context: .
     ports:
-      - "5010:8080"
+      - "127.0.0.1:5010:8080"
     # volumes:
     #   - .:/app
     environment:

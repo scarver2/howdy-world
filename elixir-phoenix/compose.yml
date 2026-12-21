@@ -9,7 +9,7 @@ services:
       MIX_ENV: dev
       PORT: "4000"
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     volumes:
       # Mount local code for live-editing
       - .:/app:delegated

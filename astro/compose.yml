@@ -5,4 +5,4 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "4321:8080"
+      - "127.0.0.1:4321:8080"
