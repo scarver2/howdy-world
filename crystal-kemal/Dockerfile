@@ -1,6 +1,6 @@
 # crystal-kemal/Dockerfile
 
-FROM crystallang/crystal:1.21.1
+FROM crystallang/crystal:1.22.3
 
 WORKDIR /app
 

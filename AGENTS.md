@@ -75,7 +75,7 @@ a dependency lockfile (see below).
 - Builds from a **committed lockfile** with a deterministic install
   (`npm ci`, `bundle install --frozen`, `go.sum`, `mix.lock`, `shard.lock`, …). Pin the framework version.
 - **Pins every version.** No `latest`, bare `alpine`, `stable` or `mainline` tags in `FROM` lines or
-  installs (`npm install foo@latest`, `go install …@latest`); use an exact tag such as `nginx:1.31.6-alpine`.
+  installs (`npm install foo@latest`, `go install …@latest`); use an exact tag such as `nginx:1.31.11-alpine`.
   Third-party code vendored under an endpoint is exempt.
 - Does not reference other endpoints (client-side SPAs and databases excepted).
 - Does not hardcode its framework patch version in served content.
@@ -117,8 +117,8 @@ bin/ci                 # contracts: required files, prologs, proxy, root compose
 ```
 
 `bin/ci` is the GitHub Actions gate on PRs to `master`. It scans every root-level directory
-except `graft/`, which it skips, so other untracked local directories (for example `c-posix/`)
-fail it locally but not in CI.
+except `graft/`, which it skips, so any other untracked local directory (a scratch checkout or
+build output) fails it locally but not in CI.
 
 ## 5. Git and PRs
 
