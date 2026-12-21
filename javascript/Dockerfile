@@ -9,4 +9,5 @@ COPY lighttpd.conf /etc/lighttpd/lighttpd.conf
 COPY . /srv/javascript/
 
 EXPOSE 8080
+USER lighttpd
 CMD ["lighttpd", "-D", "-f", "/etc/lighttpd/lighttpd.conf"]

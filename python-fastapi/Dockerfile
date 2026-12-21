@@ -13,6 +13,8 @@ RUN python -m pip install --no-cache-dir -U pip \
     && python -m pip install --no-cache-dir "fastapi>=0.110" "uvicorn[standard]>=0.27"
 
 COPY app ./app
+RUN useradd --system --uid 10001 --no-create-home app
+USER app
 
 EXPOSE 8000
 
