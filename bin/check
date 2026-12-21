@@ -74,10 +74,14 @@ check_semgrep() {
 check_gitleaks() {
   need gitleaks || return
   local args=(git --redact --no-banner --verbose)
-  # -m includes changes made only in merge commits (conflict resolutions),
-  # which git log -p otherwise leaves out.
+  # Merge commits: git log -p shows no patch for them by default, so a
+  # change made only in a merge (a conflict resolution) would be missed.
+  # In a range, --remerge-diff shows exactly what each merge changed beyond
+  # re-merging its parents, so content a merge only brings in from the
+  # base branch is not reported as this branch's. A full scan diffs every
+  # merge against each parent (-m).
   if [[ "$FULL" == false ]]; then
-    args+=(--log-opts="-m ${BASE}..HEAD")
+    args+=(--log-opts="--remerge-diff ${BASE}..HEAD")
   else
     args+=(--log-opts="-m --full-history --all")
   fi
