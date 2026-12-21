@@ -65,6 +65,11 @@ check reject "long syntax with host_ip 0.0.0.0"   "${S}"'    ports:\n      - tar
 check reject "integer port"                       "${S}"'    ports: [3000]'
 check reject "ports as a mapping"                 "${S}"'    ports: {web: "3000:3000"}'
 check reject "file that does not parse"           "${S}"'    ports: ["3000:3000"\n  bad: ]'
+check reject "alias key resolving to ports, bare"  'x-port-key: &pk ports\nservices:\n  app:\n    image: nginx\n    *pk : ["3000:3000"]'
+check reject "complex (non-string) mapping key"   "${S}"'    ? [ports]\n    : ["3000:3000"]'
+check reject "top-level include"                  'include:\n  - other/compose.yml\nservices:\n  app:\n    image: x'
+check reject "extends.file"                       "${S}"'    extends:\n      file: other/compose.yml\n      service: web'
+check reject "extends through an alias with file" 'x-ext: &e {file: other.yml, service: web}\nservices:\n  app:\n    extends: *e'
 check accept "!override on 127.0.0.1"          "${S}"'    ports: !override\n      - "127.0.0.1:3000:3000"'
 check accept "!reset []"                      "${S}"'    ports: !reset []'
 check accept "quoted \"ports\" key on 127.0.0.1"     "${S}"'    "ports": ["127.0.0.1:3000:3000"]'
@@ -73,6 +78,9 @@ check accept "multi-line flow list, loopback"     "${S}"'    ports: [\n      "12
 check accept "long syntax with host_ip 127.0.0.1" "${S}"'    ports:\n      - target: 3000\n        published: 3000\n        host_ip: 127.0.0.1'
 check accept "!reset with no value"               "${S}"'    ports: !reset'
 check accept "environment value mentioning ports" "${S}"'    environment:\n      PORTS: "3000:3000"'
+check accept "alias key resolving to ports, loopback" 'x-port-key: &pk ports\nservices:\n  app:\n    image: nginx\n    *pk : ["127.0.0.1:3000:3000"]'
+check accept "extends a service in the same file" "${S}"'    extends: base\n    ports: ["127.0.0.1:3000:3000"]'
+check accept "extends mapping without file"       "${S}"'    extends: {service: base}'
 
 # The exception covers the root Atlantis overlay only, and discovery reads
 # .yaml as well as .yml.
@@ -97,6 +105,23 @@ expect_error yes sub/compose.atlantis.yml "a nested compose.atlantis.yml is not 
 expect_error yes sub/compose.yaml ".yaml compose files are checked"
 expect_error no compose.yml "loopback compose.yml passes"
 expect_error yes sub/compose.gone.yml "a tracked file that cannot be read is reported"
+
+# Discovery failures are reported, and differ from a tracked file that is missing.
+run_contract_in() {
+  (
+    contract_error() { echo "$1"; }
+    contract_info() { :; }
+    ROOT_DIR="$1" contract_run
+  )
+}
+expect_message() {
+  if grep -q "$2" <<<"$3"; then pass "$1"; else fail "$1 (got: ${3:-nothing})"; fi
+}
+mkdir -p "$TMP/not-a-repo"
+expect_message "a failed listing is reported, not counted as success" "could not list tracked compose files" "$(run_contract_in "$TMP/not-a-repo")"
+git init -q "$TMP/empty-repo"
+expect_message "a listing with no compose files is reported" "found no tracked compose files" "$(run_contract_in "$TMP/empty-repo")"
+expect_message "a missing tracked file says so, not a listing failure" "^sub/compose.gone.yml:.*could not be" "$errors"
 
 if ((fails)); then
   echo "loopback_ports contract cases: $fails failed"

@@ -12,7 +12,10 @@
 # bound to 127.0.0.1 ("127.0.0.1:3000:3000", "127.0.0.1::8080") or a
 # long-syntax mapping with host_ip: 127.0.0.1. Anything else under ports
 # (a YAML alias, a scalar, a nested mapping, an entry that is itself an
-# alias) fails closed, as does a file that does not parse, so a change in
+# alias) fails closed, as does a mapping key that is not a plain string, a
+# top-level include, an extends.file (this check reads only the tracked file
+# itself, not files it pulls in), and a file that does not parse. An alias
+# used as a key is resolved. so a change in
 # YAML representation cannot slip a port past the check. The Compose
 # !override and !reset tags are read through.
 
@@ -66,12 +69,53 @@ non_loopback_ports() {
       end
     end
 
-    def walk(node)
+    # Anchors, so an alias used as a key (*pk : [...]) can be resolved.
+    ANCHORS = {}
+    def collect(node)
+      ANCHORS[node.anchor] = node if !node.is_a?(Psych::Nodes::Alias) && node.respond_to?(:anchor) && node.anchor
+      (node.children || []).each { |c| collect(c) } if node.respond_to?(:children)
+    end
+
+    def resolve(node)
+      seen = 0
+      while node.is_a?(Psych::Nodes::Alias) && seen < 50
+        node = ANCHORS[node.anchor]
+        seen += 1
+      end
+      node
+    end
+
+    # extends: <service> stays in this file and is fine. extends: {file: ...}
+    # pulls ports from a file this check does not open.
+    def check_extends(node)
+      target = resolve(node)
+      case target
+      when Psych::Nodes::Scalar
+        nil
+      when Psych::Nodes::Mapping
+        if target.children.each_slice(2).any? { |k, _| (r = resolve(k)).is_a?(Psych::Nodes::Scalar) && r.value == "file" }
+          report(node, "extends.file brings in another file, which this check does not follow; define the service here")
+        end
+      else
+        report(node, "an extends value this check does not read")
+      end
+    end
+
+    def walk(node, top = false)
       if node.is_a?(Psych::Nodes::Mapping)
         node.children.each_slice(2) do |k, v|
-          if k.is_a?(Psych::Nodes::Scalar) && k.value == "ports"
+          key = resolve(k)
+          unless key.is_a?(Psych::Nodes::Scalar)
+            report(k, "a mapping key that is not a plain string, which this check does not read")
+            walk(v)
+            next
+          end
+          if key.value == "ports"
             check_ports(v)
+          elsif top && key.value == "include"
+            report(k, "include brings in other files, which this check does not follow; list their services here or check them separately")
           else
+            check_extends(v) if key.value == "extends"
             walk(v)
           end
         end
@@ -81,7 +125,9 @@ non_loopback_ports() {
     end
 
     begin
-      walk(Psych.parse_stream(File.read(ARGV[0])))
+      stream = Psych.parse_stream(File.read(ARGV[0]))
+      collect(stream)
+      stream.children.each { |doc| walk(doc.root, true) }
     rescue Psych::SyntaxError => e
       puts "#{e.line}: does not parse as YAML (#{e.problem})"
     rescue SystemCallError, IOError => e
@@ -97,7 +143,16 @@ loopback_exempt() {
 
 contract_run() {
   : "${ROOT_DIR:?ROOT_DIR must be set}"
-  local file problem problems checked=0 failed=0
+  local file problem problems listing checked=0 failed=0
+  # List first, so a failed listing fails the check instead of checking nothing.
+  if ! listing="$(cd "$ROOT_DIR" && git ls-files -- '*compose*.yml' '*compose*.yaml' 2>&1)"; then
+    contract_error "could not list tracked compose files, so none were checked: ${listing:-git ls-files failed}"
+    return
+  fi
+  if [[ -z "$listing" ]]; then
+    contract_error "found no tracked compose files, so none were checked"
+    return
+  fi
   while IFS= read -r file; do
     loopback_exempt "$file" && continue
     checked=$((checked + 1))
@@ -112,6 +167,6 @@ contract_run() {
     while IFS= read -r problem; do
       contract_error "$file:$problem"
     done <<<"$problems"
-  done < <(cd "$ROOT_DIR" && git ls-files '*compose*.yml' '*compose*.yaml')
+  done <<<"$listing"
   contract_info "$((checked - failed)) of $checked compose files publish on 127.0.0.1 only (compose.atlantis.yml exempt)"
 }
