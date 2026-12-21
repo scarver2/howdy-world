@@ -14,8 +14,9 @@
 # (a YAML alias, a scalar, a nested mapping, an entry that is itself an
 # alias) fails closed, as does a mapping key that is not a plain string, a
 # top-level include, an extends.file (this check reads only the tracked file
-# itself, not files it pulls in), and a file that does not parse. An alias
-# used as a key is resolved. so a change in
+# itself, not files it pulls in), a YAML merge key (<<) in an extends mapping
+# or at the top level (where it could bring in file or include unseen), and a
+# file that does not parse. An alias used as a key is resolved, so a change in
 # YAML representation cannot slip a port past the check. The Compose
 # !override and !reset tags are read through.
 
@@ -85,15 +86,23 @@ non_loopback_ports() {
       node
     end
 
+    def key_is?(k, name)
+      (r = resolve(k)).is_a?(Psych::Nodes::Scalar) && r.value == name
+    end
+
     # extends: <service> stays in this file and is fine. extends: {file: ...}
-    # pulls ports from a file this check does not open.
+    # pulls ports from a file this check does not open. A merge key (<<) could
+    # bring in file without spelling it out, so it is refused, not guessed at.
     def check_extends(node)
       target = resolve(node)
       case target
       when Psych::Nodes::Scalar
         nil
       when Psych::Nodes::Mapping
-        if target.children.each_slice(2).any? { |k, _| (r = resolve(k)).is_a?(Psych::Nodes::Scalar) && r.value == "file" }
+        keys = target.children.each_slice(2).map(&:first)
+        if keys.any? { |k| key_is?(k, "<<") }
+          report(node, "a YAML merge key (<<) in extends, which this check does not read; write the extends mapping out")
+        elsif keys.any? { |k| key_is?(k, "file") }
           report(node, "extends.file brings in another file, which this check does not follow; define the service here")
         end
       else
@@ -114,6 +123,8 @@ non_loopback_ports() {
             check_ports(v)
           elsif top && key.value == "include"
             report(k, "include brings in other files, which this check does not follow; list their services here or check them separately")
+          elsif top && key.value == "<<"
+            report(k, "a top-level YAML merge key (<<), which this check does not read; write the top-level keys out")
           else
             check_extends(v) if key.value == "extends"
             walk(v)

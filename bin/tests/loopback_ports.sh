@@ -70,6 +70,9 @@ check reject "complex (non-string) mapping key"   "${S}"'    ? [ports]\n    : ["
 check reject "top-level include"                  'include:\n  - other/compose.yml\nservices:\n  app:\n    image: x'
 check reject "extends.file"                       "${S}"'    extends:\n      file: other/compose.yml\n      service: web'
 check reject "extends through an alias with file" 'x-ext: &e {file: other.yml, service: web}\nservices:\n  app:\n    extends: *e'
+check reject "extends.file through a merge key"   'x-external: &external {file: other.yml}\nservices:\n  app:\n    extends: {<<: *external, service: web}'
+check reject "same-file extends through a merge"  'x-base: &b {service: base}\nservices:\n  app:\n    extends: {<<: *b}'
+check reject "include through a top-level merge"  'x-inc: &i {include: [other/compose.yml]}\n<<: *i\nservices:\n  app:\n    image: x'
 check accept "!override on 127.0.0.1"          "${S}"'    ports: !override\n      - "127.0.0.1:3000:3000"'
 check accept "!reset []"                      "${S}"'    ports: !reset []'
 check accept "quoted \"ports\" key on 127.0.0.1"     "${S}"'    "ports": ["127.0.0.1:3000:3000"]'
@@ -81,6 +84,7 @@ check accept "environment value mentioning ports" "${S}"'    environment:\n     
 check accept "alias key resolving to ports, loopback" 'x-port-key: &pk ports\nservices:\n  app:\n    image: nginx\n    *pk : ["127.0.0.1:3000:3000"]'
 check accept "extends a service in the same file" "${S}"'    extends: base\n    ports: ["127.0.0.1:3000:3000"]'
 check accept "extends mapping without file"       "${S}"'    extends: {service: base}'
+check accept "merge key inside a service"         'x-env: &env {environment: {A: "1"}}\nservices:\n  app:\n    <<: *env\n    image: x'
 
 # The exception covers the root Atlantis overlay only, and discovery reads
 # .yaml as well as .yml.
