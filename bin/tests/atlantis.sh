@@ -26,20 +26,28 @@ case "$*" in
   '--context atlantis info --format {{.Name}}')
     [[ "${MOCK_REACHABLE:-yes}" == yes ]] || { echo 'This account is currently not available.' >&2; exit 1; }
     echo Atlantis ;;
+  '--context atlantis buildx inspect')
+    [[ "${MOCK_BUILDX:-ok}" != fail ]] || exit 1
+    printf 'Name:          %s\nDriver:        %s\nLast Activity: 2026-12-20\n\nNodes:\nName:             %s\nEndpoint:         %s\n' \
+      "${MOCK_BUILDX_NAME:-atlantis}" "${MOCK_BUILDX_DRIVER:-docker}" "${MOCK_BUILDX_NAME:-atlantis}" "${MOCK_BUILDX_ENDPOINT:-atlantis}" ;;
+  *' build '*) exit "${MOCK_BUILD_STATUS:-0}" ;;
   *' config --services') printf '%s\n' infrastructure_proxy_nginx dashboard python-fastapi ruby-webrick ;;
   *' ps --status running --services')
     for svc in ${MOCK_RUNNING-infrastructure_proxy_nginx dashboard}; do echo "$svc"; done ;;
   *' port infrastructure_proxy_nginx 80')
     [[ "${MOCK_BINDING-0.0.0.0:8088}" != fail ]] || exit 1
-    printf '%s\n' ${MOCK_BINDING-0.0.0.0:8088 [::]:8088} ;;
+    printf '%s\n' ${MOCK_BINDING-0.0.0.0:8088 [::]:8088}
+    exit "${MOCK_PORT_STATUS:-0}" ;;
 esac
 MOCK
 cat > "$TMP/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 printf 'curl|%s\n' "${*: -1}" >> "$CALLS"
+printf 'curl-args|%s\n' "$*" >> "$CALLS"
 while [[ $# -gt 1 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done
 printf '%s' "${MOCK_BODY-<title>Howdy World</title>}" > "${out:?}"
 printf '%s' "${MOCK_HTTP:-200}"
+exit "${MOCK_CURL_STATUS:-0}"
 MOCK
 chmod +x "$TMP/bin/docker" "$TMP/bin/curl"
 # Hostile caller environment: every variable here must be ignored or refused.
@@ -69,18 +77,42 @@ called "$FIXED config --quiet"
 [[ "$(wc -l < "$CALLS" | tr -d ' ')" == 3 ]] || fail 'config: expected inspect, probe and one Compose call'
 no_local
 
-# Builds always name the atlantis context's builder, and up never builds on its own.
+# Builds check buildx's current builder for the context, name no builder (Compose
+# rejects the context builder by name), inherit no builder settings, and up never
+# builds on its own.
 run up ruby-webrick
 called "$FIXED config --services"
-called "$FIXED build --builder atlantis ruby-webrick"
+called "--context atlantis buildx inspect"
+called "$FIXED build ruby-webrick"
 called "$FIXED up -d --no-build ruby-webrick"
-grep -Fqx 'builder=atlantis config= buildkit=' "$CALLS" || fail 'build ran without BUILDX_BUILDER=atlantis'
+grep -Fqx 'builder= config= buildkit=' "$CALLS" || fail 'build inherited a builder setting'
+if grep -Fq -- '--builder' "$CALLS"; then fail 'build named a builder'; fi
 no_local
 
 run build python-fastapi ruby-webrick
-called "$FIXED build --builder atlantis python-fastapi ruby-webrick"
-grep -Fqx 'builder=atlantis config= buildkit=' "$CALLS" || fail 'build ran without BUILDX_BUILDER=atlantis'
-if grep -Eq 'builder=(other|$)' "$CALLS"; then fail 'inherited builder reached the build'; fi
+called "$FIXED build python-fastapi ruby-webrick"
+grep -Fqx 'builder= config= buildkit=' "$CALLS" || fail 'build inherited a builder setting'
+
+# A failed build stops up before it starts anything.
+: > "$CALLS"
+if env MOCK_BUILD_STATUS=1 "$ROOT_DIR/bin/atlantis" up ruby-webrick > "$TMP/out" 2> "$TMP/error"; then fail 'up passed after a failed build'; fi
+grep -Fq -- "$FIXED build ruby-webrick" "$CALLS" || fail 'up did not try the build'
+
+if grep -Fq ' up -d ' "$CALLS"; then fail 'up started containers after a failed build'; fi
+
+# buildx's current builder for the context must be the context's own docker
+# builder; anything else, or no answer, refuses before building.
+build_refused() {
+  local why="$1"; shift
+  if env "$@" "$ROOT_DIR/bin/atlantis" build ruby-webrick > "$TMP/out" 2> "$TMP/error"; then fail "build passed: $why"; fi
+  grep -q 'Refusing to build' "$TMP/error" || { cat "$TMP/error" >&2; fail "build refused for the wrong reason: $why"; }
+}
+: > "$CALLS"
+build_refused 'buildx inspect fails'          MOCK_BUILDX=fail
+build_refused 'another builder is current'    MOCK_BUILDX_NAME=kiri MOCK_BUILDX_DRIVER=docker-container MOCK_BUILDX_ENDPOINT=kiri
+build_refused 'same name, container driver'   MOCK_BUILDX_DRIVER=docker-container
+build_refused 'same name, other endpoint'     MOCK_BUILDX_ENDPOINT=other
+if grep -Fq -- "$FIXED build" "$CALLS"; then fail 'a refused builder still built'; fi
 run ps;   called "$FIXED ps"
 run logs; called "$FIXED logs --tail=200"
 run logs ruby-webrick; called "$FIXED logs --tail=200 ruby-webrick"
@@ -154,6 +186,8 @@ MOCK_RUNNING='infrastructure_proxy_nginx dashboard python-fastapi ruby-webrick' 
 grep -q 'full stack: all 4' "$TMP/out" || fail 'doctor did not report the full stack'
 HOWDY_ATLANTIS_HTTP_PORT=9090 MOCK_BINDING=0.0.0.0:9090 run doctor
 grep -Fqx 'curl|http://atlantis.local:9090/' "$CALLS" || fail 'doctor ignored the configured port'
+# curl must ignore any curl config file: -q works only as the first argument.
+grep -Eq '^curl-args\|-q ' "$CALLS" || fail 'doctor did not pass -q as the first curl argument'
 
 # Negative controls: each must fail doctor.
 doctor_fails() {
@@ -167,7 +201,10 @@ doctor_fails 'nothing running'              'is not running' MOCK_RUNNING=''
 # Another workload owns the requested port: our nginx kept 8088, 9090 answers 2xx.
 doctor_fails 'port owned by someone else'   'does not publish port 9090' HOWDY_ATLANTIS_HTTP_PORT=9090
 doctor_fails 'nginx publishes no port'      'does not publish port 8088' MOCK_BINDING=''
-doctor_fails 'port lookup fails'            'does not publish port 8088' MOCK_BINDING=fail
+doctor_fails 'port lookup fails'            'could not look up' MOCK_BINDING=fail
+# A failed command whose output looks right is still a failure.
+doctor_fails 'port lookup fails after printing 8088' 'could not look up' MOCK_PORT_STATUS=1
+doctor_fails 'curl times out after the title'        'transfer did not complete (curl status 28, HTTP 200)' MOCK_CURL_STATUS=28
 doctor_fails 'port is a prefix match only'  'does not publish port 8088' MOCK_BINDING=0.0.0.0:18088
 doctor_fails 'HTTP error'                   'not the Howdy World dashboard (HTTP 502)' MOCK_HTTP=502
 doctor_fails 'unrelated 2xx page'           'not the Howdy World dashboard (HTTP 200)' MOCK_BODY='<title>UGOS</title>'

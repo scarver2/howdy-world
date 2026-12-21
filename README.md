@@ -27,7 +27,7 @@ bin/atlantis up infrastructure_proxy_nginx dashboard ruby-webrick
 bin/atlantis doctor
 ```
 
-`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `BUILDX_BUILDER`, `BUILDX_CONFIG` and `BUILDKIT_HOST`. Service names must be ones `compose.yml` defines. Builds always use the `atlantis` context's own builder (`--builder atlantis`), and `up` builds first, then starts with `--no-build`. If a saved buildx builder is also named `atlantis`, `build` and `up` refuse to run rather than guess which builder would run.
+`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `BUILDX_BUILDER`, `BUILDX_CONFIG` and `BUILDKIT_HOST`. Service names must be ones `compose.yml` defines. Builds run on the `atlantis` context's own docker builder: before building, the wrapper asks buildx which builder is current for the context (`buildx inspect`, which starts nothing) and refuses unless it is that builder. Compose rejects the context's builder when it is named, so builds name none. `up` builds first, then starts with `--no-build`. If a saved buildx builder is also named `atlantis`, `build` and `up` refuse to run rather than guess which builder would run. If another builder is current (after `docker buildx use`), run `docker --context atlantis buildx use atlantis`.
 
 `bin/atlantis` guards against mistakes on your workstation. It is not an access boundary: what the SSH account can do on Atlantis is decided on Atlantis.
 
@@ -35,9 +35,9 @@ UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes
 - the Atlantis daemon answers and the config renders;
 - this project's own `infrastructure_proxy_nginx` and `dashboard` containers are running;
 - that nginx container is the one publishing the port;
-- `http://atlantis.local:<port>/` serves the Howdy World dashboard.
+- `http://atlantis.local:<port>/` serves the Howdy World dashboard, with the transfer completing.
 
-A 2xx from some other workload on that port fails the check. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` works out which daemon Docker would use and refuses anything that isn't local, Atlantis included. It also refuses when both `DOCKER_HOST` and `DOCKER_CONTEXT` are set.
+Each check needs its command to succeed as well as its output to match. curl runs with `-q`, so no curl config file can redirect the request. A 2xx from some other workload on that port fails the check. The dashboard is recognised by its page title, a light marker that it is Howdy World, not proof of which revision is running. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` works out which daemon Docker would use and refuses anything that isn't local, Atlantis included. It also refuses when both `DOCKER_HOST` and `DOCKER_CONTEXT` are set.
 
 Rather than typing Atlantis's address, add a DNS CNAME such as `howdy.<lan-domain>` that points at Atlantis, then open:
 

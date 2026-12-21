@@ -56,11 +56,13 @@ export HOWDY_ATLANTIS_HTTP_PORT="$PORT"
 # The HTTP check is bound to Atlantis, never to a local default URL.
 HTTP_URL="http://atlantis.local:$PORT"
 
-# Builds use the atlantis context's own docker-driver builder, which buildx names
-# after the context. A saved builder instance with that name would shadow it and
-# could build somewhere else, so refuse to build rather than guess.
+# Builds must run on the atlantis context's own docker-driver builder, which
+# buildx names after the context. Compose rejects that builder when it is named
+# (--builder or BUILDX_BUILDER), so builds name none and get buildx's current
+# builder for the context; check_builder refuses unless that is the context's
+# own. A saved builder instance with the same name could shadow it, so refuse
+# that as well rather than guess.
 BUILDER=atlantis
-export BUILDX_BUILDER="$BUILDER"
 if [[ "$op" == build || "$op" == up ]] &&
    [[ -e "${DOCKER_CONFIG:-$HOME/.docker}/buildx/instances/$BUILDER" ]]; then
   echo "Refusing to build: a saved buildx builder named '$BUILDER' would replace the atlantis context's builder." >&2
@@ -92,6 +94,23 @@ compose() {
     -f "$ROOT_DIR/compose.yml" -f "$ROOT_DIR/compose.atlantis.yml" "$@"
 }
 
+# buildx inspect without --bootstrap reports the current builder and starts
+# nothing. Fail closed unless it is the context's own docker-driver builder.
+check_builder() {
+  local out name driver endpoint
+  if ! out="$(docker --context atlantis buildx inspect 2>/dev/null)"; then
+    echo 'Refusing to build: could not tell which buildx builder the atlantis context would use.' >&2
+    exit 1
+  fi
+  name="$(awk '/^Name:/ {print $2; exit}' <<<"$out")"
+  driver="$(awk '/^Driver:/ {print $2; exit}' <<<"$out")"
+  endpoint="$(awk '/^Endpoint:/ {print $2; exit}' <<<"$out")"
+  if [[ "$name" != "$BUILDER" || "$driver" != docker || "$endpoint" != atlantis ]]; then
+    echo "Refusing to build: the atlantis context would build with '${name:-unknown}' (driver ${driver:-unknown}, endpoint ${endpoint:-unknown}), not its own docker builder. Run: docker --context atlantis buildx use atlantis" >&2
+    exit 1
+  fi
+}
+
 check_services() {
   local known svc
   known="$(compose config --services)"
@@ -103,9 +122,10 @@ check_services() {
 case "$op" in
   info) printf '%s\n' "$daemon" ;;
   config) compose config --quiet ;;
-  build) check_services "$@"; compose build --builder "$BUILDER" "$@" ;;
-  # Build explicitly (up has no --builder option), then start without building.
-  up) check_services "$@"; compose build --builder "$BUILDER" "$@"; compose up -d --no-build "$@" ;;
+  build) check_services "$@"; check_builder; compose build "$@" ;;
+  # Build (after the builder check), then start without building; a failed
+  # build stops here.
+  up) check_services "$@"; check_builder; compose build "$@" && compose up -d --no-build "$@" ;;
   ps) compose ps ;;
   logs) check_services "$@"; compose logs --tail=200 "$@" ;;
   # compose.yml fixes container names, so this stack is one per daemon and down
@@ -140,17 +160,28 @@ case "$op" in
     else
       echo "ok   partial stack: $up_count of $total services running"
     fi
-    binding="$(compose port infrastructure_proxy_nginx 80 2>/dev/null || true)"
-    if grep -Eq ":$PORT\$" <<<"$binding"; then
+    # Each check needs the command to succeed AND its output to match:
+    # output that looks right from a command that failed is not trusted.
+    port_status=0
+    binding="$(compose port infrastructure_proxy_nginx 80 2>/dev/null)" || port_status=$?
+    if (( port_status == 0 )) && grep -Eq ":$PORT\$" <<<"$binding"; then
       echo "ok   $PROJECT nginx publishes port $PORT"
+    elif (( port_status != 0 )); then
+      echo "FAIL could not look up $PROJECT nginx's published port (status $port_status)" >&2; failed=1
     else
       echo "FAIL $PROJECT nginx does not publish port $PORT (got: ${binding:-nothing})" >&2; failed=1
     fi
     if command -v curl >/dev/null 2>&1; then
       body="$(mktemp)"
-      code="$(curl -sS --noproxy '*' --max-time 5 -o "$body" -w '%{http_code}' "$HTTP_URL/" 2>/dev/null || true)"
-      if [[ "$code" =~ ^2[0-9][0-9]$ ]] && grep -q '<title>Howdy World</title>' "$body"; then
+      # -q (first) ignores any curl config file, which could re-route the
+      # request (--resolve, --connect-to, --proxy). The page title is a light
+      # marker that this is the Howdy World dashboard, not proof of revision.
+      curl_status=0
+      code="$(curl -q -sS --noproxy '*' --max-time 5 -o "$body" -w '%{http_code}' "$HTTP_URL/" 2>/dev/null)" || curl_status=$?
+      if (( curl_status == 0 )) && [[ "$code" =~ ^2[0-9][0-9]$ ]] && grep -q '<title>Howdy World</title>' "$body"; then
         echo "ok   HTTP $code from $HTTP_URL/ is the Howdy World dashboard"
+      elif (( curl_status != 0 )); then
+        echo "FAIL $HTTP_URL/ transfer did not complete (curl status $curl_status, HTTP ${code:-none})" >&2; failed=1
       else
         echo "FAIL $HTTP_URL/ is not the Howdy World dashboard (HTTP ${code:-none})" >&2; failed=1
       fi
