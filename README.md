@@ -42,6 +42,7 @@ The page will open with a list of endpoints of the currently supported languages
     * [FastAPI](./python-fastapi)
 * Ruby
     * [Falcon](./ruby-falcon)
+    * [Hanami](./ruby-hanami)
     * [Rage](./ruby-rage)
     * [Ruby on Rails](./ruby-on-rails)
     * [Sinatra](./ruby-sinatra)

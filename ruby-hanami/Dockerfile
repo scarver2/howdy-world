@@ -7,7 +7,7 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY Gemfile ./
+COPY Gemfile Gemfile.lock ./
 RUN bundle install
 
 FROM ruby:3.4.5-slim
@@ -15,7 +15,6 @@ FROM ruby:3.4.5-slim
 WORKDIR /app
 
 COPY --from=build /usr/local/bundle /usr/local/bundle
-COPY --from=build /app/Gemfile.lock ./
 COPY . .
 
 RUN useradd --create-home --uid 10001 app \
