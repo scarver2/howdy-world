@@ -1,0 +1,3 @@
+# ruby-hanami/.gitignore
+.bundle/
+vendor/bundle/

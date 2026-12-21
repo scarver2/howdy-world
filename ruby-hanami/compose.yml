@@ -1,0 +1,6 @@
+# ruby-hanami/compose.yml
+services:
+  ruby-hanami:
+    build: .
+    ports:
+      - "3000:3000"
