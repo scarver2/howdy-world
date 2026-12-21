@@ -46,6 +46,8 @@ check accept "USER after a quoted-delimiter heredoc" 'FROM alpine\nCOPY <<"EOF" 
 check accept "USER app split mid-word"              'FROM alpine\nUSER ap\\\np'
 check accept "USER after a dotted heredoc delimiter" 'FROM alpine\nCOPY <<EOF.txt /note\nUSER root\nEOF.txt\nUSER app'
 check accept "fd-prefixed RUN heredoc"              'FROM alpine\nRUN 3<<EOT cat <&3\nUSER root\nEOT\nUSER app'
+check accept "USER after an escaped delimiter"       'FROM alpine\nCOPY <<\\EOF /note\nUSER root\nEOF\nUSER app'
+check accept "USER after a spaced quoted delimiter" 'FROM alpine\nCOPY <<'"'"'EOF TXT'"'"' /note\nUSER root\nEOF TXT\nUSER app'
 check accept "USER 010 (uid 10)"                    'FROM alpine\nUSER 010'
 
 check reject "no USER"                              'FROM caddy:2.11.9-alpine\nCOPY Caddyfile /etc/caddy/'
@@ -68,6 +70,9 @@ check reject "heredoc marker quoted in a RUN"        'FROM alpine\nUSER 10001\nR
 check reject "USER root split mid-word"              'FROM alpine\nUSER ro\\\not'
 check reject "USER root after a dotted heredoc"     'FROM alpine\nUSER 10001\nCOPY <<EOF.txt /note\nhello\nEOF.txt\nUSER root'
 check reject "escaped trailing backslash"         'FROM alpine\nUSER 10001\nRUN echo \\\\\nUSER root'
+check reject "USER root after an escaped delimiter" 'FROM alpine\nUSER 10001\nCOPY <<\\EOF /note\nhello\nEOF\nUSER root'
+check reject "USER root after a spaced delimiter"  'FROM alpine\nUSER 10001\nCOPY <<'"'"'EOF TXT'"'"' /note\nhello\nEOF TXT\nUSER root'
+check reject "USER root after a <<< here-string"   'FROM alpine\nUSER 10001\nRUN cat <<<hello\nUSER root'
 check reject "USER 00"                            'FROM alpine\nUSER 00'
 check reject "USER 0000:0"                        'FROM alpine\nUSER 0000:0'
 

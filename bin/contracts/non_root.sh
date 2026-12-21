@@ -23,7 +23,60 @@
 # --platform are skipped before the image and stage name.
 final_stage_user() {
   awk '
-    function finish(line,    w, nw, k, k0, rest, out, hd, strip) {
+    # Records the heredocs a RUN, COPY or ADD line opens, reading words as
+    # BuildKit does: a heredoc is a whole unquoted word [fd]<<[-]NAME with no
+    # further "<" in it, and NAME is unquoted with shell rules, so <<EOF,
+    # <<"EOF", <<'"'"'EOF TXT'"'"', <<\EOF and <<EOF.txt all work. A "<<" inside
+    # a quoted string (RUN echo "<<EOF") opens nothing.
+    function scan_heredocs(line,    L, i, j, k, c, q, atword, strip, name, raw) {
+      L = length(line); q = ""; atword = 1; i = 1
+      while (i <= L) {
+        c = substr(line, i, 1)
+        if (q == "\047") { if (c == "\047") q = ""; i++; continue }
+        if (q == "\"") { if (c == "\\") i++; else if (c == "\"") q = ""; i++; continue }
+        if (c ~ /[[:space:]]/) { atword = 1; i++; continue }
+        if (atword) {
+          j = i
+          while (j <= L && substr(line, j, 1) ~ /[0-9]/) j++
+          if (substr(line, j, 2) == "<<") {
+            # The raw word, to apply the BuildKit no-further-"<" rule.
+            k = j + 2; raw = ""
+            while (k <= L && substr(line, k, 1) !~ /[[:space:]]/) { raw = raw substr(line, k, 1); k++ }
+            if (raw != "" && index(raw, "<") == 0) {
+              j += 2; strip = 0
+              if (substr(line, j, 1) == "-") { strip = 1; j++ }
+              name = ""
+              while (j <= L) {
+                c = substr(line, j, 1)
+                if (c ~ /[[:space:]]/) break
+                if (c == "\047") {
+                  k = index(substr(line, j + 1), "\047")
+                  if (!k) { name = name substr(line, j + 1); j = L + 1; break }
+                  name = name substr(line, j + 1, k - 1); j += k + 1; continue
+                }
+                if (c == "\"") {
+                  j++
+                  while (j <= L && substr(line, j, 1) != "\"") {
+                    if (substr(line, j, 1) == "\\" && substr(line, j + 1, 1) ~ /[$`"\\]/) j++
+                    name = name substr(line, j, 1); j++
+                  }
+                  j++; continue
+                }
+                if (c == "\\" && j < L) { name = name substr(line, j + 1, 1); j += 2; continue }
+                name = name c; j++
+              }
+              if (name != "") { heredoc[++nheredoc] = name; hstrip[nheredoc] = strip }
+              i = j; atword = 0; continue
+            }
+          }
+        }
+        atword = 0
+        if (c == "\047" || c == "\"") q = c
+        else if (c == "\\") i++
+        i++
+      }
+    }
+    function finish(line,    w, nw, k, k0) {
       nw = split(line, w, /[[:space:]]+/)
       k = (w[1] == "") ? 2 : 1
       k0 = k
@@ -36,34 +89,10 @@ final_stage_user() {
       } else if (toupper(w[k]) == "USER" && n) {
         user[n] = w[k + 1]
       }
-      # Heredocs opened by this instruction: <<EOF, <<-EOF, <<"EOF", <<'"'"'EOF'"'"'.
-      # Only RUN, COPY and ADD take heredocs, and only as their own word: a
-      # quoted string such as LABEL x="<<EOF" or RUN echo "<<EOF" opens none.
+      # Heredocs opened by this instruction. Only RUN, COPY and ADD take them.
       nheredoc = 0; hcur = 0
       if (toupper(w[k0]) !~ /^(RUN|COPY|ADD)$/) return
-      # Unquote real delimiters (<<"EOF" -> <<EOF) first, then blank every
-      # other quoted string.
-      rest = line; out = ""
-      while (match(rest, /<<-?("[^"]+"|\047[^\047]+\047)/)) {
-        hd = substr(rest, RSTART, RLENGTH)
-        gsub(/["\047]/, "", hd)
-        out = out substr(rest, 1, RSTART - 1) hd
-        rest = substr(rest, RSTART + RLENGTH)
-      }
-      rest = out rest
-      gsub(/"[^"]*"/, "\"\"", rest)
-      gsub(/\047[^\047]*\047/, "\047\047", rest)
-      rest = " " rest
-      # As BuildKit reads them: a whole word [fd]<<[-]NAME, where NAME runs
-      # to the end of the word (EOF, EOF.txt, end-of-file).
-      while (match(rest, /[[:space:]][0-9]*<<-?[^[:space:]<]+/)) {
-        hd = substr(rest, RSTART + 1, RLENGTH - 1)
-        sub(/^[0-9]*/, "", hd)
-        strip = (substr(hd, 3, 1) == "-")
-        sub(/^<<-?/, "", hd)
-        heredoc[++nheredoc] = hd; hstrip[nheredoc] = strip
-        rest = substr(rest, RSTART + RLENGTH)
-      }
+      scan_heredocs(line)
       hcur = (nheredoc > 0) ? 1 : 0
     }
     { sub(/\r$/, "") }
