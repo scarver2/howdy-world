@@ -6,78 +6,86 @@
 # exception is the root compose.atlantis.yml: the shared Atlantis host is
 # meant to be reached over the LAN.
 #
-# Accepted forms are short-syntax strings bound to 127.0.0.1, written as a
-# block list or a one-line flow list:
-#   ports:
-#     - "127.0.0.1:3000:3000"
-#   ports: ["127.0.0.1:3000:3000"]
-# The Compose !override and !reset tags are read through. Anything else
-# under ports: (long syntax, aliases, multi-line flow lists)
-# fails closed as unsupported, so a formatting change cannot slip a port past
-# the check.
+# The file is parsed as YAML (Ruby's Psych, in the standard library) and every
+# mapping key equal to "ports" is checked, however it is quoted or spaced and
+# in block or flow style. Each entry must be either a short-syntax string
+# bound to 127.0.0.1 ("127.0.0.1:3000:3000", "127.0.0.1::8080") or a
+# long-syntax mapping with host_ip: 127.0.0.1. Anything else under ports
+# (a YAML alias, a scalar, a nested mapping, an entry that is itself an
+# alias) fails closed, as does a file that does not parse, so a change in
+# YAML representation cannot slip a port past the check. The Compose
+# !override and !reset tags are read through.
 
 # Prints "<line>: <problem>" for each ports entry in a compose file that is not
 # bound to 127.0.0.1, or that uses a form this check does not read.
 non_loopback_ports() {
-  awk '
-    function unquote(s) {
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-      gsub(/^["\047]|["\047]$/, "", s)
-      return s
-    }
-    function check(entry) {
-      entry = unquote(entry)
-      if (entry == "") return
-      if (entry ~ /^127\.0\.0\.1:[^:]*:[^:]+$/) return
-      if (entry ~ /^\{/) {
-        print NR ": " entry " is long syntax, which this check does not read; use \"127.0.0.1:<host>:<container>\""
-      } else {
-        print NR ": " entry " is not bound to 127.0.0.1; use \"127.0.0.1:<host>:<container>\""
-      }
-    }
-    { sub(/\r$/, "") }
-    /^[[:space:]]*#/ { next }
-    match($0, /^[[:space:]]*ports:/) {
-      indent = index($0, "p") - 1
-      rest = substr($0, RLENGTH + 1)
-      sub(/[[:space:]]+#.*$/, "", rest)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
-      in_ports = 0
-      # Compose merge tags: !override keeps the list below, !reset clears it.
-      if (rest ~ /^!(override|reset)([[:space:]]|$)/) sub(/^![a-z]+[[:space:]]*/, "", rest)
-      if (rest == "") { in_ports = 1; next }
-      if (rest ~ /^\[.*\]$/) {
-        inner = substr(rest, 2, length(rest) - 2)
-        if (inner ~ /[{}\[\]]/) {
-          print NR ": ports: " rest " holds mappings or nested lists, which this check does not read; use \"127.0.0.1:<host>:<container>\" strings"
-          next
-        }
-        k = split(inner, items, ",")
-        for (x = 1; x <= k; x++) check(items[x])
-        next
-      }
-      print NR ": ports: " rest " is a form this check does not read; use a list of \"127.0.0.1:<host>:<container>\" strings"
-      next
-    }
-    in_ports {
-      if ($0 ~ /^[[:space:]]*$/) next
-      lead = match($0, /[^[:space:]]/) - 1
-      if (lead <= indent && $0 !~ /^[[:space:]]*-/) { in_ports = 0; next }
-      if ($0 ~ /^[[:space:]]*-/) {
-        if (lead < indent) { in_ports = 0; next }
-        item_indent = lead
-        entry = $0
-        sub(/^[[:space:]]*-[[:space:]]*/, "", entry)
-        sub(/[[:space:]]+#.*$/, "", entry)
-        if (entry == "" || entry ~ /^[A-Za-z_]+:([[:space:]]|$)/) {
-          print NR ": " entry " is long syntax, which this check does not read; use \"127.0.0.1:<host>:<container>\""
-          next
-        }
-        check(entry)
-      }
-      # Other deeper lines continue a long-syntax item, already reported.
-    }
-  ' "$1"
+  if ! command -v ruby >/dev/null 2>&1; then
+    echo "0: ruby is needed to parse compose files for this check"
+    return
+  fi
+  ruby -ryaml - "$1" <<'RUBY'
+    LOOPBACK = /\A127\.0\.0\.1:[^:]*:[^:]+\z/
+    HINT = 'use "127.0.0.1:<host>:<container>"'
+
+    def report(node, text)
+      puts "#{node.start_line + 1}: #{text}"
+    end
+
+    def scalar(node, key)
+      return nil unless node.is_a?(Psych::Nodes::Mapping)
+      node.children.each_slice(2) do |k, v|
+        return v if k.is_a?(Psych::Nodes::Scalar) && k.value == key
+      end
+      nil
+    end
+
+    def check_entry(node)
+      case node
+      when Psych::Nodes::Scalar
+        report(node, "#{node.value} is not bound to 127.0.0.1; #{HINT}") unless node.value.match?(LOOPBACK)
+      when Psych::Nodes::Mapping
+        host = scalar(node, "host_ip")
+        unless host.is_a?(Psych::Nodes::Scalar) && host.value == "127.0.0.1"
+          report(node, "long-syntax port without host_ip: 127.0.0.1; #{HINT}")
+        end
+      else
+        report(node, "a ports entry this check does not read (#{node.class.name.split('::').last.downcase}); #{HINT}")
+      end
+    end
+
+    def check_ports(node)
+      case node
+      when Psych::Nodes::Sequence
+        node.children.each { |entry| check_entry(entry) }
+      when Psych::Nodes::Scalar
+        # !reset with no value clears the list; any other scalar is not a list.
+        return if node.tag == "!reset" && ["", "null", "~"].include?(node.value)
+        report(node, "ports: #{node.value} is not a list; #{HINT}")
+      else
+        report(node, "ports is a #{node.class.name.split('::').last.downcase}, which this check does not read; #{HINT}")
+      end
+    end
+
+    def walk(node)
+      if node.is_a?(Psych::Nodes::Mapping)
+        node.children.each_slice(2) do |k, v|
+          if k.is_a?(Psych::Nodes::Scalar) && k.value == "ports"
+            check_ports(v)
+          else
+            walk(v)
+          end
+        end
+      elsif node.respond_to?(:children) && node.children
+        node.children.each { |c| walk(c) }
+      end
+    end
+
+    begin
+      walk(Psych.parse_stream(File.read(ARGV[0])))
+    rescue Psych::SyntaxError => e
+      puts "#{e.line}: does not parse as YAML (#{e.problem})"
+    end
+RUBY
 }
 
 # True for the one compose file allowed to publish on every interface.
