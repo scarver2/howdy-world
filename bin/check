@@ -80,7 +80,15 @@ check_gitleaks() {
   # re-merging its parents, so content a merge only brings in from the
   # base branch is not reported as this branch's. A full scan diffs every
   # merge against each parent (-m).
+  # git log --remerge-diff shows no patch for a merge with more than two
+  # parents (an octopus merge), so a range containing one falls back to the
+  # full scan, which diffs it against each parent.
+  local octopus=""
   if [[ "$FULL" == false ]]; then
+    octopus="$(git rev-list --min-parents=3 "${BASE}..HEAD" | head -n 1)"
+    [[ -n "$octopus" ]] && echo "gitleaks: ${BASE:0:12}..HEAD contains octopus merge ${octopus:0:12}; scanning the whole history"
+  fi
+  if [[ "$FULL" == false && -z "$octopus" ]]; then
     args+=(--log-opts="--remerge-diff ${BASE}..HEAD")
   else
     args+=(--log-opts="-m --full-history --all")
