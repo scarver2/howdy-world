@@ -1,0 +1,8 @@
+# compose.atlantis.yml
+# Overlay for the shared Atlantis Docker host, loaded by bin/atlantis.
+# UGOS keeps host port 80 for its web UI, so publish the proxy on another port.
+# Reach it through a CNAME that points at Atlantis, e.g. http://howdy.<lan-domain>:8088/
+services:
+  infrastructure_proxy_nginx:
+    ports: !override
+      - "${HOWDY_ATLANTIS_HTTP_PORT:-8088}:80"

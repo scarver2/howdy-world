@@ -51,13 +51,13 @@ if (( DO_HTTP == 1 )); then
   CHECKS=(
     "/"
     "/javascript-react/"
-    "/jquery4/"
+    "/javascript-jquery/"
     "/go/"
     "/elixir-bandit/"
     "/elixir-phoenix/"
     "/java-spring-boot/"
     "/rust-leptos/"
-    "/dotnet/"
+    "/dotnet-aspnet/"
   )
 
   fails=0
@@ -70,7 +70,7 @@ if (( DO_HTTP == 1 )); then
     if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
       ok "HTTP $code"
     else
-      ((fails++))
+      fails=$((fails + 1))
       fail "HTTP $code"
     fi
   done
