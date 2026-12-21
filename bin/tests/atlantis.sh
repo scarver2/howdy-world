@@ -26,6 +26,9 @@ case "$*" in
   '--context atlantis info --format {{.Name}}')
     [[ "${MOCK_REACHABLE:-yes}" == yes ]] || { echo 'This account is currently not available.' >&2; exit 1; }
     echo Atlantis ;;
+  '--context atlantis compose version --short')
+    [[ "${MOCK_COMPOSE_VERSION-5.5.0}" != fail ]] || exit 1
+    printf '%s\n' "${MOCK_COMPOSE_VERSION-5.5.0}" ;;
   '--context atlantis buildx inspect')
     [[ "${MOCK_BUILDX:-ok}" != fail ]] || exit 1
     printf 'Name:          %s\nDriver:        %s\nLast Activity: 2026-12-20\n\nNodes:\nName:             %s\nEndpoint:         %s\n' \
@@ -82,7 +85,8 @@ refused() {
 
 run config
 called "$FIXED config --quiet"
-[[ "$(wc -l < "$CALLS" | tr -d ' ')" == 3 ]] || fail 'config: expected inspect, probe and one Compose call'
+[[ "$(wc -l < "$CALLS" | tr -d ' ')" == 4 ]] || fail 'config: expected inspect, probe, Compose version and one Compose call'
+called '--context atlantis compose version --short'
 no_local
 
 # Builds check buildx's current builder for the context, name no builder (Compose
@@ -231,6 +235,8 @@ doctor_unpinned 'no host name'                'no usable host name' MOCK_SSH_HOS
 doctor_unpinned 'host name with a space'      'no usable host name' MOCK_SSH_HOST='evil host'
 doctor_unpinned 'host name with userinfo'     'no usable host name' MOCK_SSH_HOST='u@evil.example'
 doctor_unpinned 'host name with a port'       'no usable host name' MOCK_SSH_HOST='evil.example:80'
+doctor_unpinned 'host name is only a dot'     'no usable host name' MOCK_SSH_HOST='.'
+doctor_unpinned 'two terminal dots'           'no usable host name' MOCK_SSH_HOST='evil.example..'
 if grep -Fq 'evil' "$TMP/error"; then fail 'doctor printed a rejected SSH host'; fi
 # A route with ProxyJump none is direct; an IPv6 host is bracketed.
 : > "$CALLS"
@@ -238,6 +244,9 @@ MOCK_SSH_EXTRA='proxyjump none' run doctor
 MOCK_SSH_EXTRA=$'proxyjump none\nproxycommand none' run doctor
 MOCK_SSH_HOST='fd00::5' run doctor
 grep -Fq -- '--connect-to atlantis.local:8088:[fd00::5]:8088 ' "$CALLS" || fail 'IPv6 SSH host not bracketed'
+# An absolute name keeps its terminal dot (ssh -G preserves it).
+MOCK_SSH_HOST='atlantis.example.' run doctor
+grep -Fq -- '--connect-to atlantis.local:8088:atlantis.example.:8088 ' "$CALLS" || fail 'absolute SSH host name not accepted'
 
 doctor_fails 'endpoint only, no proxy'      'infrastructure_proxy_nginx is not running' MOCK_RUNNING='ruby-webrick'
 doctor_fails 'proxy without dashboard'      'dashboard is not running' MOCK_RUNNING='infrastructure_proxy_nginx ruby-webrick'
@@ -291,5 +300,24 @@ local_refused 'daemon is not local' DOCKER_HOST=tcp://localhost:SYNTHPASS@build.
 local_refused 'daemon is not local' DOCKER_HOST=tcp://SYNTHUSER:SYNTHPASS@127.0.0.1:2375
 local_refused 'daemon is not local' DOCKER_HOST=tcp://127.0.0.1:2375@build.example:2375
 local_refused 'daemon is not local' 'DOCKER_HOST=tcp://[::1]:2375/x@build.example'
+
+# The Compose plugin must understand the overlay's !override (v2.24.4+) before
+# any operation, down included; an unreadable version is refused too.
+compose_refused() {
+  local why="$1" want="$2" op="$3"; shift 3
+  : > "$CALLS"
+  if env "$@" "$ROOT_DIR/bin/atlantis" "$op" > "$TMP/out" 2> "$TMP/error"; then fail "$op passed: $why"; fi
+  grep -q -- "$want" "$TMP/error" || { cat "$TMP/error" >&2; fail "$op refused for the wrong reason: $why"; }
+  if grep -Fq -- "$FIXED" "$CALLS"; then cat "$CALLS" >&2; fail "$op reached Compose: $why"; fi
+}
+compose_refused 'Compose 2.24.3'          'older than 2.24.4' down MOCK_COMPOSE_VERSION=2.24.3
+compose_refused 'Compose 2.23.9'          'older than 2.24.4' up   MOCK_COMPOSE_VERSION=2.23.9
+compose_refused 'Compose 1.29.2'          'older than 2.24.4' ps   MOCK_COMPOSE_VERSION=1.29.2
+compose_refused 'unreadable version'      'could not read the Docker Compose plugin version' down MOCK_COMPOSE_VERSION=fail
+compose_refused 'garbage version'         'could not read the Docker Compose plugin version' down MOCK_COMPOSE_VERSION=dev
+for v in 2.24.4 v2.24.4 2.25.0 3.0.0 5.5.0; do
+  MOCK_COMPOSE_VERSION="$v" run down || fail "Compose $v refused"
+  called "$FIXED down --remove-orphans"
+done
 
 printf 'Atlantis Docker wrapper contract passed\n'
