@@ -1,0 +1,8 @@
+# ruby-roda/.dockerignore
+
+.dockerignore
+*.md
+compose.yml
+Dockerfile
+.bundle/
+vendor/bundle/

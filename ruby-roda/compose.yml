@@ -1,0 +1,6 @@
+# ruby-roda/compose.yml
+services:
+  ruby-roda:
+    build: .
+    ports:
+      - "3000:3000"

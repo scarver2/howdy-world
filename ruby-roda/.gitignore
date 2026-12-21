@@ -1,0 +1,3 @@
+# ruby-roda/.gitignore
+.bundle/
+vendor/bundle/
