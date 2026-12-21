@@ -79,18 +79,22 @@ contract_run() {
     [[ -n "$problem" ]] && contract_error "$problem"
   done < <(proxy_connect_timeout_problems "$base/nginx.conf" "$base/conf.d")
 
-  # Validate the effective configuration with nginx itself when its image is
-  # already present locally. Never pulls; skipped (with a note) otherwise.
-  if command -v docker >/dev/null 2>&1 && docker image inspect nginx:alpine >/dev/null 2>&1; then
+  # Validate the effective configuration with nginx itself, using the image the
+  # proxy Dockerfile builds FROM, when that image is already present locally.
+  # Never pulls; skipped (with a note) otherwise.
+  local image
+  image="$(awk 'toupper($1) == "FROM" { print $2; exit }' "$base/Dockerfile")"
+  [[ -n "$image" ]] || contract_error "No FROM line in the nginx Dockerfile"
+  if [[ -n "$image" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$image" >/dev/null 2>&1; then
     if out="$(docker run --rm --network none \
         -v "$base/nginx.conf:/etc/nginx/nginx.conf:ro" \
         -v "$base/conf.d:/etc/nginx/conf.d:ro" \
-        nginx:alpine nginx -t 2>&1)"; then
-      contract_info "nginx -t: configuration is valid"
+        "$image" nginx -t 2>&1)"; then
+      contract_info "nginx -t ($image): configuration is valid"
     else
       contract_error "nginx -t failed: $(grep -m1 'emerg' <<<"$out" | sed 's/^.*\[emerg\] [0-9#]*: //')"
     fi
   else
-    contract_info "nginx -t skipped (nginx:alpine image not present locally)"
+    contract_info "nginx -t skipped (${image:-nginx} image not present locally)"
   fi
 }
