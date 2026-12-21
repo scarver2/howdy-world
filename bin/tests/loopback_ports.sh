@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# bin/tests/loopback_ports.sh
+# Cases for bin/contracts/loopback_ports.sh (no Docker needed): which ports
+# forms pass, which fail, the root compose.atlantis.yml exception, and that
+# .yaml compose files are checked too.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=bin/contracts/loopback_ports.sh
+source "$ROOT/bin/contracts/loopback_ports.sh"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+fails=0
+
+pass() { printf 'PASS  %s\n' "$1"; }
+fail() { printf 'FAIL  %s\n' "$1"; fails=$((fails + 1)); }
+
+# expect_error <yes|no> <file> <name>: whether contract_run reported <file>.
+expect_error() {
+  local reported=no
+  if grep -q "^$2:" <<<"$errors"; then reported=yes; fi
+  if [[ "$reported" == "$1" ]]; then pass "$3"; else fail "$3"; fi
+}
+
+check() {
+  local want="$1" name="$2" got
+  printf '%b\n' "$3" >"$TMP/compose.yml"
+  got=reject
+  if [[ -z "$(non_loopback_ports "$TMP/compose.yml")" ]]; then got=accept; fi
+  if [[ "$got" == "$want" ]]; then pass "$(printf '%-6s %s' "$want" "$name")"; else fail "expected $want, got $got: $name"; fi
+}
+
+echo "[loopback_ports contract cases]"
+
+S='services:\n  app:\n    image: x\n'
+check accept "block list on 127.0.0.1"         "${S}"'    ports:\n      - "127.0.0.1:3000:3000"'
+check accept "unquoted, range and protocol"    "${S}"'    ports:\n      - 127.0.0.1:3000-3001:3000-3001/tcp'
+check accept "dynamic loopback host port"      "${S}"'    ports:\n      - "127.0.0.1::8080"'
+check accept "inline list on 127.0.0.1"        "${S}"'    ports: ["127.0.0.1:3000:3000", '"'"'127.0.0.1:80:80'"'"']'
+check accept "empty inline list"               "${S}"'    ports: []'
+check accept "commented-out ports"             "${S}"'    # ports:\n    #   - "3000:3000"'
+check accept "ports ends at the next key"      "${S}"'    ports:\n      - "127.0.0.1:3000:3000"\n    environment:\n      - "A=3000:3000"'
+check reject "block list, bare port"           "${S}"'    ports:\n      - "3000:3000"'
+check reject "block list, 0.0.0.0"             "${S}"'    ports:\n      - "0.0.0.0:3000:3000"'
+check reject "block list, container port only" "${S}"'    ports:\n      - "3000"'
+check reject "inline list, bare port"          "${S}"'    ports: ["3000:3000"]'
+check reject "inline list, one bad of two"     "${S}"'    ports: ["127.0.0.1:80:80", "3000:3000"]'
+check reject "inline list, unquoted bare"      "${S}"'    ports: [3000:3000]'
+check reject "inline mapping"                  "${S}"'    ports: [{target: 3000, published: 3000}]'
+check reject "multi-line flow list"            "${S}"'    ports: [\n      "3000:3000"]'
+check reject "YAML alias"                      "${S}"'    ports: *app_ports'
+check reject "long syntax item"                "${S}"'    ports:\n      - target: 3000\n        published: 3000'
+check reject "long syntax flow item"           "${S}"'    ports:\n      - {target: 3000, published: 3000}'
+check reject "!override bare port"             "${S}"'    ports: !override\n      - "3000:3000"'
+check accept "!override on 127.0.0.1"          "${S}"'    ports: !override\n      - "127.0.0.1:3000:3000"'
+check accept "!reset []"                      "${S}"'    ports: !reset []'
+
+# The exception covers the root Atlantis overlay only, and discovery reads
+# .yaml as well as .yml.
+repo="$TMP/repo"
+mkdir -p "$repo/sub"
+bad='services:\n  app:\n    ports:\n      - "3000:3000"\n'
+printf '%b' "$bad" >"$repo/compose.atlantis.yml"
+printf '%b' "$bad" >"$repo/sub/compose.atlantis.yml"
+printf '%b' "$bad" >"$repo/sub/compose.yaml"
+printf '%b' 'services:\n  app:\n    ports:\n      - "127.0.0.1:3000:3000"\n' >"$repo/compose.yml"
+git -C "$repo" init -q && git -C "$repo" add -A
+errors="$(
+  contract_error() { echo "$1"; }
+  contract_info() { :; }
+  ROOT_DIR="$repo" contract_run
+)"
+expect_error no compose.atlantis.yml "root compose.atlantis.yml is exempt"
+expect_error yes sub/compose.atlantis.yml "a nested compose.atlantis.yml is not exempt"
+expect_error yes sub/compose.yaml ".yaml compose files are checked"
+expect_error no compose.yml "loopback compose.yml passes"
+
+if ((fails)); then
+  echo "loopback_ports contract cases: $fails failed"
+  exit 1
+fi
+echo "loopback_ports contract cases: all passed"
