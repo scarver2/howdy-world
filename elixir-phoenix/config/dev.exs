@@ -12,7 +12,11 @@ config :elixir_phoenix, ElixirPhoenixWeb.Endpoint,
   server: true,
   check_origin: false,
   debug_errors: true,
-  secret_key_base: "3LZak7P1mEmrNfPXIDyG52O3P/n2nzsJr6EMqsaotR6TTyyyomETxKDm9ga1rIgx",
+  # Read from the environment; otherwise a fresh random key each boot, so no
+  # signing key is committed. Restarting the server signs out dev sessions.
+  secret_key_base:
+    System.get_env("SECRET_KEY_BASE") ||
+      Base.encode64(:crypto.strong_rand_bytes(48), padding: false),
   watchers: []
 
 # Enable dev routes for dashboard and mailbox

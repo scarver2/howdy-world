@@ -3,10 +3,13 @@
 # Fingerprints of gitleaks findings verified as false positives.
 # Each entry gives the reason and the reviewer.
 
-# elixir-phoenix/config/dev.exs secret_key_base: Phoenix's development-only
-# signing key. Production reads SECRET_KEY_BASE from the environment and
-# refuses to start without it (config/runtime.exs). Not a credential.
-# Reviewed by Cora (a1web-cora), 2026-12-20.
+# elixir-phoenix/config/dev.exs secret_key_base: a development-only Phoenix
+# signing key that earlier commits carried. dev.exs no longer contains it (it
+# reads SECRET_KEY_BASE or generates a random key at boot), so nothing running
+# uses it; these entries cover the history only. Production reads
+# SECRET_KEY_BASE from the environment and refuses to start without it
+# (config/runtime.exs). Reviewed by Cora (a1web-cora), 2026-12-20; key
+# removed from dev.exs 2026-12-21.
 941732238db191cd8628ad53f9a427194fddc076:elixir-phoenix/config/dev.exs:generic-api-key:15
 e81d6c24b0888b07d92121658e441850a6868d7a:elixir-phoenix/config/dev.exs:generic-api-key:14
 # The same key as carried by two merge commits (found with gitleaks -m).
