@@ -1,0 +1,45 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    kino (0.8.2-aarch64-linux)
+      logger (>= 1.6)
+      rack (>= 3.1)
+    kino (0.8.2-aarch64-linux-musl)
+      logger (>= 1.6)
+      rack (>= 3.1)
+    kino (0.8.2-arm64-darwin)
+      logger (>= 1.6)
+      rack (>= 3.1)
+    kino (0.8.2-x86_64-linux)
+      logger (>= 1.6)
+      rack (>= 3.1)
+    kino (0.8.2-x86_64-linux-musl)
+      logger (>= 1.6)
+      rack (>= 3.1)
+    logger (1.7.0)
+    rack (3.2.9)
+
+PLATFORMS
+  aarch64-linux
+  aarch64-linux-musl
+  arm64-darwin
+  x86_64-linux
+  x86_64-linux-musl
+
+DEPENDENCIES
+  kino
+
+CHECKSUMS
+  kino (0.8.2-aarch64-linux) sha256=328e37baffaada756a4097c49e578e7dd6dcc27a8e67fda1df36aac066fdc86f
+  kino (0.8.2-aarch64-linux-musl) sha256=017f35915eb61f9d838a1105f2a9f133e39a1351a0fd69ade9f93c43809f1e1c
+  kino (0.8.2-arm64-darwin) sha256=0ed2e23155a635502a3273a2142e5308236a23897c9c9126dabde80c9f5e72aa
+  kino (0.8.2-x86_64-linux) sha256=f58fdd1f91ef8142c95b369b5bbdf2d391fe424edb9d5ba4990f2505b23330b6
+  kino (0.8.2-x86_64-linux-musl) sha256=3f6f04155b0ff13dd492b7cc67c9a75de8e7713df757661d712128cf4d0eaa09
+  logger (1.7.0) sha256=196edec7cc44b66cfb40f9755ce11b392f21f7967696af15d274dde7edff0203
+  rack (3.2.9) sha256=8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460dcc
+
+RUBY VERSION
+  ruby 4.0.6
+
+BUNDLED WITH
+  4.0.16
