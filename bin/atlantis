@@ -79,7 +79,8 @@ endpoint="$(docker context inspect atlantis --format '{{.Endpoints.docker.Host}}
   exit 1
 }
 if [[ "$endpoint" != 'ssh://atlantis-docker' ]]; then
-  echo "Refusing unexpected Atlantis Docker endpoint: $endpoint" >&2
+  # Never print the endpoint found: it can carry userinfo (a password).
+  echo 'Refusing unexpected Atlantis Docker endpoint: the atlantis context must point at ssh://atlantis-docker' >&2
   exit 1
 fi
 
@@ -106,7 +107,7 @@ check_builder() {
   driver="$(awk '/^Driver:/ {print $2; exit}' <<<"$out")"
   endpoint="$(awk '/^Endpoint:/ {print $2; exit}' <<<"$out")"
   if [[ "$name" != "$BUILDER" || "$driver" != docker || "$endpoint" != atlantis ]]; then
-    echo "Refusing to build: the atlantis context would build with '${name:-unknown}' (driver ${driver:-unknown}, endpoint ${endpoint:-unknown}), not its own docker builder. Run: docker --context atlantis buildx use atlantis" >&2
+    echo "Refusing to build: the atlantis context would build with '${name:-unknown}' (driver ${driver:-unknown}), not its own docker builder at the atlantis endpoint. Run: docker --context atlantis buildx use atlantis" >&2
     exit 1
   fi
 }
@@ -173,15 +174,36 @@ case "$op" in
     else
       echo "FAIL $PROJECT nginx does not publish port $PORT (got: ${binding:-nothing})" >&2; failed=1
     fi
-    if command -v curl >/dev/null 2>&1; then
+    # Send the HTTP check to the host the SSH route reaches, so another host
+    # answering for atlantis.local cannot pass it. ssh -G only reads the SSH
+    # config; it connects to nothing. A route through a jump host or proxy
+    # command can't be pinned this way, so it fails. The host is not printed.
+    target=''
+    if ! route="$(ssh -G atlantis-docker 2>/dev/null)"; then
+      echo 'FAIL could not read the atlantis-docker SSH route (ssh -G)' >&2; failed=1
+    elif grep -Eiq '^(proxyjump|proxycommand) ' <<<"$route" && ! grep -Eiq '^(proxyjump|proxycommand) none$' <<<"$route"; then
+      echo 'FAIL the atlantis-docker SSH route uses a jump host or proxy command; the HTTP check cannot be pinned to it' >&2; failed=1
+    else
+      ssh_host="$(awk 'tolower($1)=="hostname" {sub(/^[^ ]+ +/, ""); print; exit}' <<<"$route")"
+      if [[ "$ssh_host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        target="$ssh_host"
+      elif [[ "$ssh_host" =~ ^[0-9A-Fa-f:]+$ && "$ssh_host" == *:* ]]; then
+        target="[$ssh_host]"
+      else
+        echo 'FAIL the atlantis-docker SSH route has no usable host name' >&2; failed=1
+      fi
+    fi
+    if [[ -z "$target" ]]; then
+      echo 'FAIL HTTP not checked: no SSH route host to pin it to' >&2; failed=1
+    elif command -v curl >/dev/null 2>&1; then
       body="$(mktemp)"
       # -q (first) ignores any curl config file, which could re-route the
       # request (--resolve, --connect-to, --proxy). The page title is a light
       # marker that this is the Howdy World dashboard, not proof of revision.
       curl_status=0
-      code="$(curl -q -sS --noproxy '*' --max-time 5 -o "$body" -w '%{http_code}' "$HTTP_URL/" 2>/dev/null)" || curl_status=$?
+      code="$(curl -q -sS --noproxy '*' --connect-to "atlantis.local:$PORT:$target:$PORT" --max-time 5 -o "$body" -w '%{http_code}' "$HTTP_URL/" 2>/dev/null)" || curl_status=$?
       if (( curl_status == 0 )) && [[ "$code" =~ ^2[0-9][0-9]$ ]] && grep -q '<title>Howdy World</title>' "$body"; then
-        echo "ok   HTTP $code from $HTTP_URL/ is the Howdy World dashboard"
+        echo "ok   HTTP $code from $HTTP_URL/, sent to the SSH route's host, is the Howdy World dashboard"
       elif (( curl_status != 0 )); then
         echo "FAIL $HTTP_URL/ transfer did not complete (curl status $curl_status, HTTP ${code:-none})" >&2; failed=1
       else

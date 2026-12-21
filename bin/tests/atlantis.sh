@@ -49,7 +49,15 @@ printf '%s' "${MOCK_BODY-<title>Howdy World</title>}" > "${out:?}"
 printf '%s' "${MOCK_HTTP:-200}"
 exit "${MOCK_CURL_STATUS:-0}"
 MOCK
-chmod +x "$TMP/bin/docker" "$TMP/bin/curl"
+cat > "$TMP/bin/ssh" <<'MOCK'
+#!/usr/bin/env bash
+printf 'ssh|%s\n' "$*" >> "$CALLS"
+[[ "$*" == '-G atlantis-docker' ]] || { echo "unexpected ssh call: $*" >&2; exit 2; }
+[[ "${MOCK_SSH:-ok}" != fail ]] || exit 255
+printf 'user cora\nhostname %s\nport 22\n' "${MOCK_SSH_HOST-atlantis.example}"
+[[ -z "${MOCK_SSH_EXTRA:-}" ]] || printf '%s\n' "$MOCK_SSH_EXTRA"
+MOCK
+chmod +x "$TMP/bin/docker" "$TMP/bin/curl" "$TMP/bin/ssh"
 # Hostile caller environment: every variable here must be ignored or refused.
 export PATH="$TMP/bin:$PATH" CALLS="$TMP/calls" \
   DOCKER_HOST=unix:///var/run/docker.sock DOCKER_CONTEXT=orbstack \
@@ -165,6 +173,8 @@ done
 if MOCK_ENDPOINT=unix:///var/run/docker.sock run ps; then fail 'expected unsafe context to fail'; fi
 [[ "$(wc -l < "$CALLS" | tr -d ' ')" == 1 ]]
 grep -q 'Refusing unexpected' "$TMP/error"
+if MOCK_ENDPOINT='tcp://SYNTHUSER:SYNTHPASS@build.example:2376' run ps; then fail 'expected a tcp endpoint to fail'; fi
+if grep -Eq 'SYNTH(USER|PASS)|build\.example' "$TMP/out" "$TMP/error"; then fail 'bin/atlantis printed the rejected endpoint'; fi
 
 # Unreachable: fail closed, and suggest no permission change.
 if MOCK_REACHABLE=no run ps; then fail 'expected unreachable daemon to fail'; fi
@@ -179,6 +189,9 @@ called "$FIXED config --services"
 called "$FIXED ps --status running --services"
 called "$FIXED port infrastructure_proxy_nginx 80"
 grep -Fqx 'curl|http://atlantis.local:8088/' "$CALLS" || fail 'doctor HTTP check not bound to Atlantis'
+grep -Fqx 'ssh|-G atlantis-docker' "$CALLS" || fail 'doctor did not read the SSH route'
+grep -Fq -- '--connect-to atlantis.local:8088:atlantis.example:8088 ' "$CALLS" || fail 'doctor HTTP check not pinned to the SSH route host'
+if grep -Fq 'atlantis.example' "$TMP/out" "$TMP/error"; then fail 'doctor printed the SSH route host'; fi
 grep -q 'partial stack: 2 of 4' "$TMP/out" || fail 'doctor did not report a partial stack'
 if grep -q localhost "$CALLS"; then fail 'doctor used a local URL'; fi
 no_local
@@ -189,6 +202,7 @@ MOCK_RUNNING='infrastructure_proxy_nginx dashboard python-fastapi orphan' run do
 grep -q 'partial stack: 3 of 4' "$TMP/out" || { cat "$TMP/out" >&2; fail 'doctor counted an orphan as a configured service'; }
 HOWDY_ATLANTIS_HTTP_PORT=9090 MOCK_BINDING=0.0.0.0:9090 run doctor
 grep -Fqx 'curl|http://atlantis.local:9090/' "$CALLS" || fail 'doctor ignored the configured port'
+grep -Fq -- '--connect-to atlantis.local:9090:atlantis.example:9090 ' "$CALLS" || fail 'doctor pinned the wrong port'
 # curl must ignore any curl config file: -q works only as the first argument.
 grep -Eq '^curl-args\|-q ' "$CALLS" || fail 'doctor did not pass -q as the first curl argument'
 
@@ -198,6 +212,28 @@ doctor_fails() {
   if env "$@" "$ROOT_DIR/bin/atlantis" doctor > "$TMP/out" 2> "$TMP/error"; then fail "doctor passed: $why"; fi
   grep -q -- "$want" "$TMP/error" || { cat "$TMP/error" >&2; fail "doctor gave the wrong reason: $why"; }
 }
+# The HTTP check goes only to the SSH route's host; anything that stops it
+# from being pinned fails, without an HTTP request.
+doctor_unpinned() {
+  local why="$1" want="$2"; shift 2
+  : > "$CALLS"
+  doctor_fails "$why" "$want" "$@"
+  if grep -q '^curl|' "$CALLS"; then fail "doctor sent HTTP without a pinned host: $why"; fi
+}
+doctor_unpinned 'ssh -G fails'                'could not read the atlantis-docker SSH route' MOCK_SSH=fail
+doctor_unpinned 'route uses ProxyJump'        'jump host or proxy command' MOCK_SSH_EXTRA='proxyjump bastion'
+doctor_unpinned 'route uses ProxyCommand'     'jump host or proxy command' MOCK_SSH_EXTRA='proxycommand nc %h %p'
+doctor_unpinned 'no host name'                'no usable host name' MOCK_SSH_HOST=''
+doctor_unpinned 'host name with a space'      'no usable host name' MOCK_SSH_HOST='evil host'
+doctor_unpinned 'host name with userinfo'     'no usable host name' MOCK_SSH_HOST='u@evil.example'
+doctor_unpinned 'host name with a port'       'no usable host name' MOCK_SSH_HOST='evil.example:80'
+if grep -Fq 'evil' "$TMP/error"; then fail 'doctor printed a rejected SSH host'; fi
+# A route with ProxyJump none is direct; an IPv6 host is bracketed.
+: > "$CALLS"
+MOCK_SSH_EXTRA='proxyjump none' run doctor
+MOCK_SSH_HOST='fd00::5' run doctor
+grep -Fq -- '--connect-to atlantis.local:8088:[fd00::5]:8088 ' "$CALLS" || fail 'IPv6 SSH host not bracketed'
+
 doctor_fails 'endpoint only, no proxy'      'infrastructure_proxy_nginx is not running' MOCK_RUNNING='ruby-webrick'
 doctor_fails 'proxy without dashboard'      'dashboard is not running' MOCK_RUNNING='infrastructure_proxy_nginx ruby-webrick'
 doctor_fails 'nothing running'              'is not running' MOCK_RUNNING=''
@@ -220,14 +256,16 @@ local_refused() {
   if local_doctor "$@"; then fail "bin/doctor ran with: $*"; fi
   grep -q -- "$want" "$TMP/out" || { cat "$TMP/out" >&2; fail "bin/doctor gave the wrong reason with: $*"; }
   if grep -Eq ' info|compose|curl' "$CALLS"; then cat "$CALLS" >&2; fail "bin/doctor checked a daemon with: $*"; fi
+  # A rejected endpoint is never echoed: it can carry a password.
+  if grep -Eq 'SYNTH(USER|PASS)|build\.example|example:2375' "$TMP/out"; then cat "$TMP/out" >&2; fail "bin/doctor printed the rejected endpoint with: $*"; fi
 }
 local_refused 'bin/atlantis doctor' MOCK_CURRENT=ssh://atlantis-docker
 local_refused 'bin/atlantis doctor' DOCKER_CONTEXT=atlantis
 local_refused 'bin/atlantis doctor' DOCKER_CONTEXT=alias
-local_refused 'not local (tcp://build.example:2376)' DOCKER_CONTEXT=remote
+local_refused 'daemon is not local' DOCKER_CONTEXT=remote
 local_refused 'could not resolve the Docker context missing' DOCKER_CONTEXT=missing
 local_refused 'bin/atlantis doctor' DOCKER_HOST=ssh://atlantis-docker
-local_refused 'not local (tcp://example:2375)' DOCKER_HOST=tcp://example:2375
+local_refused 'daemon is not local' DOCKER_HOST=tcp://example:2375
 # Both set: refused either way round, whichever one points at Atlantis.
 local_refused 'both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=tcp://example:2375 DOCKER_CONTEXT=atlantis
 local_refused 'both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=ssh://atlantis-docker DOCKER_CONTEXT=local
@@ -241,11 +279,12 @@ for h in tcp://localhost:2375 tcp://127.0.0.1:2375 'tcp://[::1]:2375'; do
   local_doctor DOCKER_HOST="$h" || true
   grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail "bin/doctor refused loopback $h"; }
 done
-local_refused 'not local (tcp://localhost.example:2375)' DOCKER_HOST=tcp://localhost.example:2375
-local_refused 'not local (tcp://127.0.0.1.example:2375)' DOCKER_HOST=tcp://127.0.0.1.example:2375
+local_refused 'daemon is not local' DOCKER_HOST=tcp://localhost.example:2375
+local_refused 'daemon is not local' DOCKER_HOST=tcp://127.0.0.1.example:2375
 # Userinfo hides the real destination, which Docker connects to.
-local_refused 'not local (tcp://localhost:x@build.example:2375)' DOCKER_HOST=tcp://localhost:x@build.example:2375
-local_refused 'not local (tcp://127.0.0.1:2375@build.example:2375)' DOCKER_HOST=tcp://127.0.0.1:2375@build.example:2375
+local_refused 'daemon is not local' DOCKER_HOST=tcp://localhost:SYNTHPASS@build.example:2375
+local_refused 'daemon is not local' DOCKER_HOST=tcp://SYNTHUSER:SYNTHPASS@127.0.0.1:2375
+local_refused 'daemon is not local' DOCKER_HOST=tcp://127.0.0.1:2375@build.example:2375
 local_refused 'daemon is not local' 'DOCKER_HOST=tcp://[::1]:2375/x@build.example'
 
 printf 'Atlantis Docker wrapper contract passed\n'

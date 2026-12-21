@@ -40,7 +40,8 @@ case "$active_host" in
   unix://*|npipe://*) ;;
   *)
     if [[ ! "$active_host" =~ $loopback_tcp ]]; then
-      fail "the active Docker daemon is not local ($active_host); for Atlantis run bin/atlantis doctor"
+      # Never print the rejected endpoint: it can carry userinfo (a password).
+      fail "the active Docker daemon is not local (a socket, a named pipe, or loopback TCP with a numeric port); for Atlantis run bin/atlantis doctor"
       exit 1
     fi ;;
 esac
