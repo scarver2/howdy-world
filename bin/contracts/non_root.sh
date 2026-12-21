@@ -17,63 +17,72 @@
 # that names depends on build arguments the contract does not read.
 #
 # It reads Dockerfile instructions, not raw lines: a line ending in a
-# backslash continues the instruction (joined with nothing in between, as
+# backslash (or the "# escape=" character) continues the instruction (joined with nothing in between, as
 # Docker does; comment lines inside it are dropped), heredoc bodies opened by
 # RUN, COPY or ADD (COPY <<EOF ... EOF) are skipped, and FROM flags such as
 # --platform are skipped before the image and stage name.
 final_stage_user() {
   awk '
-    # Records the heredocs a RUN, COPY or ADD line opens, reading words as
-    # BuildKit does: a heredoc is a whole unquoted word [fd]<<[-]NAME with no
-    # further "<" in it, and NAME is unquoted with shell rules, so <<EOF,
-    # <<"EOF", <<'"'"'EOF TXT'"'"', <<\EOF and <<EOF.txt all work. A "<<" inside
-    # a quoted string (RUN echo "<<EOF") opens nothing.
-    function scan_heredocs(line,    L, i, j, k, c, q, atword, strip, name, raw) {
-      L = length(line); q = ""; atword = 1; i = 1
+    # Words are read as BuildKit reads them. A word ends at whitespace outside
+    # quotes, and esc (backslash, or the "# escape=" character) escapes the
+    # next character. Returns the index just past the word that starts at i.
+    function wordend(line, i,    L, c, q) {
+      L = length(line); q = ""
       while (i <= L) {
         c = substr(line, i, 1)
         if (q == "\047") { if (c == "\047") q = ""; i++; continue }
-        if (q == "\"") { if (c == "\\") i++; else if (c == "\"") q = ""; i++; continue }
-        if (c ~ /[[:space:]]/) { atword = 1; i++; continue }
-        if (atword) {
-          j = i
-          while (j <= L && substr(line, j, 1) ~ /[0-9]/) j++
-          if (substr(line, j, 2) == "<<") {
-            # The raw word, to apply the BuildKit no-further-"<" rule.
-            k = j + 2; raw = ""
-            while (k <= L && substr(line, k, 1) !~ /[[:space:]]/) { raw = raw substr(line, k, 1); k++ }
-            if (raw != "" && index(raw, "<") == 0) {
-              j += 2; strip = 0
-              if (substr(line, j, 1) == "-") { strip = 1; j++ }
-              name = ""
-              while (j <= L) {
-                c = substr(line, j, 1)
-                if (c ~ /[[:space:]]/) break
-                if (c == "\047") {
-                  k = index(substr(line, j + 1), "\047")
-                  if (!k) { name = name substr(line, j + 1); j = L + 1; break }
-                  name = name substr(line, j + 1, k - 1); j += k + 1; continue
-                }
-                if (c == "\"") {
-                  j++
-                  while (j <= L && substr(line, j, 1) != "\"") {
-                    if (substr(line, j, 1) == "\\" && substr(line, j + 1, 1) ~ /[$`"\\]/) j++
-                    name = name substr(line, j, 1); j++
-                  }
-                  j++; continue
-                }
-                if (c == "\\" && j < L) { name = name substr(line, j + 1, 1); j += 2; continue }
-                name = name c; j++
-              }
-              if (name != "") { heredoc[++nheredoc] = name; hstrip[nheredoc] = strip }
-              i = j; atword = 0; continue
-            }
-          }
-        }
-        atword = 0
+        if (q == "\"") { if (c == esc) i++; else if (c == "\"") q = ""; i++; continue }
+        if (c ~ /[[:space:]]/) break
         if (c == "\047" || c == "\"") q = c
-        else if (c == "\\") i++
+        else if (c == esc) i++
         i++
+      }
+      return i
+    }
+    # Shell-style unquoting of a heredoc name. Inside double quotes esc
+    # escapes only a double quote, a dollar sign or esc itself; before any
+    # other character (a backtick, say) it is kept.
+    function unquote(w,    L, i, c, out, k) {
+      L = length(w); out = ""; i = 1
+      while (i <= L) {
+        c = substr(w, i, 1)
+        if (c == "\047") {
+          k = index(substr(w, i + 1), "\047")
+          if (!k) return out substr(w, i + 1)
+          out = out substr(w, i + 1, k - 1); i += k + 1; continue
+        }
+        if (c == "\"") {
+          i++
+          while (i <= L && substr(w, i, 1) != "\"") {
+            if (substr(w, i, 1) == esc && i < L && index("$\"" esc, substr(w, i + 1, 1))) i++
+            out = out substr(w, i, 1); i++
+          }
+          i++; continue
+        }
+        if (c == esc && i < L) { out = out substr(w, i + 1, 1); i += 2; continue }
+        out = out c; i++
+      }
+      return out
+    }
+    # Records the heredocs a RUN, COPY or ADD line opens. A heredoc is a whole
+    # word [fd]<<[-]NAME with no further "<" anywhere in the raw word (quoted
+    # parts included), and NAME is unquoted, so <<EOF, <<"EOF",
+    # <<'"'"'EOF TXT'"'"', <<\EOF and <<EOF.txt all work. A "<<" inside a
+    # quoted string (RUN echo "<<EOF") opens nothing.
+    function scan_heredocs(line,    L, i, j, e, strip, name) {
+      L = length(line); i = 1
+      while (i <= L) {
+        if (substr(line, i, 1) ~ /[[:space:]]/) { i++; continue }
+        e = wordend(line, i)
+        j = i
+        while (j < e && substr(line, j, 1) ~ /[0-9]/) j++
+        if (substr(line, j, 2) == "<<" && j + 2 < e && index(substr(line, j + 2, e - j - 2), "<") == 0) {
+          j += 2; strip = 0
+          if (substr(line, j, 1) == "-") { strip = 1; j++ }
+          name = unquote(substr(line, j, e - j))
+          if (name != "") { heredoc[++nheredoc] = name; hstrip[nheredoc] = strip }
+        }
+        i = e
       }
     }
     function finish(line,    w, nw, k, k0) {
@@ -95,7 +104,22 @@ final_stage_user() {
       scan_heredocs(line)
       hcur = (nheredoc > 0) ? 1 : 0
     }
+    BEGIN { esc = "\\"; directives = 1 }
     { sub(/\r$/, "") }
+    # Parser directives come first, before any other line. "# escape=`"
+    # changes the character that continues a line and escapes in words.
+    directives {
+      if ($0 ~ /^#[[:space:]]*[A-Za-z][A-Za-z0-9]*[[:space:]]*=/) {
+        d = $0; sub(/^#[[:space:]]*/, "", d)
+        key = tolower(d); sub(/[[:space:]]*=.*$/, "", key)
+        if (key == "escape") {
+          v = d; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v)
+          if (v == "`" || v == "\\") esc = v
+        }
+        next
+      }
+      directives = 0
+    }
     hcur {
       body = $0
       if (hstrip[hcur]) sub(/^\t+/, "", body)
@@ -105,11 +129,13 @@ final_stage_user() {
     /^[[:space:]]*#/ { next }
     {
       line = $0
-      # A line continues when it ends in a backslash that is not itself
-      # escaped: RUN echo \\ ends the instruction, as Docker reads it.
-      if (line ~ /(^|[^\\])\\[[:space:]]*$/) {
-        sub(/\\[[:space:]]*$/, "", line)
-        # Docker drops the backslash and newline and adds nothing, so
+      # A line continues when it ends in the escape character (a backslash
+      # unless "# escape=" says otherwise) that is not itself escaped:
+      # RUN echo \\ ends the instruction, as Docker reads it.
+      E = (esc == "\\") ? "\\\\" : esc
+      if (line ~ ("(^|[^" E "])" E "[[:space:]]*$")) {
+        sub(E "[[:space:]]*$", "", line)
+        # Docker drops the escape character and newline and adds nothing, so
         # USER ro\ + ot reads as USER root.
         pending = pending line
         next
