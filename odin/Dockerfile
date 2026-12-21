@@ -1,6 +1,6 @@
 # odin/Dockerfile
 
-FROM primeimages/odin:latest AS build
+FROM primeimages/odin:dev-2025-12-ubuntu24.04 AS build
 
 WORKDIR /app
 COPY . .

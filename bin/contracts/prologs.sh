@@ -120,7 +120,8 @@ enforce_policy() {
 
 contract_file_list() {
   find "$1" \
-    \( -path "*/.claude/*" \
+    \( -path "$1/graft" \
+         -o -path "*/.claude/*" \
          -o -path "*/.cursor/*" \
          -o -path "*/.git/*" \
          -o -path "*/.gitmodules" \
