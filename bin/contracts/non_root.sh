@@ -17,14 +17,16 @@
 # that names depends on build arguments the contract does not read.
 #
 # It reads Dockerfile instructions, not raw lines: a line ending in a
-# backslash continues the instruction (comment lines inside it are dropped),
-# heredoc bodies (COPY <<EOF ... EOF) are skipped, and FROM flags such as
+# backslash continues the instruction (joined with nothing in between, as
+# Docker does; comment lines inside it are dropped), heredoc bodies opened by
+# RUN, COPY or ADD (COPY <<EOF ... EOF) are skipped, and FROM flags such as
 # --platform are skipped before the image and stage name.
 final_stage_user() {
   awk '
-    function finish(line,    w, nw, k, img, tag, rest, hd) {
+    function finish(line,    w, nw, k, k0, rest, out, hd, strip) {
       nw = split(line, w, /[[:space:]]+/)
       k = (w[1] == "") ? 2 : 1
+      k0 = k
       if (toupper(w[k]) == "FROM") {
         k++
         while (k <= nw && w[k] ~ /^--/) k++
@@ -35,9 +37,25 @@ final_stage_user() {
         user[n] = w[k + 1]
       }
       # Heredocs opened by this instruction: <<EOF, <<-EOF, <<"EOF", <<'"'"'EOF'"'"'.
-      rest = line; nheredoc = 0
-      while (match(rest, /<<-?["'"'"']?[A-Za-z_][A-Za-z0-9_]*["'"'"']?/)) {
+      # Only RUN, COPY and ADD take heredocs, and only as their own word: a
+      # quoted string such as LABEL x="<<EOF" or RUN echo "<<EOF" opens none.
+      nheredoc = 0; hcur = 0
+      if (toupper(w[k0]) !~ /^(RUN|COPY|ADD)$/) return
+      # Unquote real delimiters (<<"EOF" -> <<EOF) first, then blank every
+      # other quoted string.
+      rest = line; out = ""
+      while (match(rest, /<<-?("[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047)/)) {
         hd = substr(rest, RSTART, RLENGTH)
+        gsub(/["\047]/, "", hd)
+        out = out substr(rest, 1, RSTART - 1) hd
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      rest = out rest
+      gsub(/"[^"]*"/, "\"\"", rest)
+      gsub(/\047[^\047]*\047/, "\047\047", rest)
+      rest = " " rest
+      while (match(rest, /[[:space:]]<<-?["'"'"']?[A-Za-z_][A-Za-z0-9_]*["'"'"']?/)) {
+        hd = substr(rest, RSTART + 1, RLENGTH - 1)
         strip = (substr(hd, 3, 1) == "-")
         gsub(/^<<-?|["'"'"']/, "", hd)
         heredoc[++nheredoc] = hd; hstrip[nheredoc] = strip
@@ -57,7 +75,9 @@ final_stage_user() {
       line = $0
       if (line ~ /\\[[:space:]]*$/) {
         sub(/\\[[:space:]]*$/, "", line)
-        pending = pending line " "
+        # Docker drops the backslash and newline and adds nothing, so
+        # USER ro\ + ot reads as USER root.
+        pending = pending line
         next
       }
       line = pending line

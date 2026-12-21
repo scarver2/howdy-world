@@ -41,6 +41,9 @@ check accept "FROM flag on the named stage"          'FROM --platform=linux/amd6
 check accept "FROM flag on the final stage"         'FROM alpine AS base\nUSER app\nFROM --platform=$BUILDPLATFORM base'
 check accept "USER continued onto the next line"    'FROM alpine\nUSER \\\n  app'
 check accept "USER after a heredoc"                 'FROM alpine\nCOPY <<EOF /note\nhello\nEOF\nUSER app'
+check accept "USER after a RUN heredoc"             'FROM alpine\nRUN <<EOT sh\necho hi\nEOT\nUSER app'
+check accept "USER after a quoted-delimiter heredoc" 'FROM alpine\nCOPY <<"EOF" /note\nUSER root\nEOF\nUSER app'
+check accept "USER app split mid-word"              'FROM alpine\nUSER ap\\\np'
 
 check reject "no USER"                              'FROM caddy:2.11.9-alpine\nCOPY Caddyfile /etc/caddy/'
 check reject "USER root"                            'FROM alpine\nUSER root'
@@ -53,9 +56,13 @@ check reject "commented-out USER"                   'FROM alpine\n# USER app'
 check reject "final stage overrides its base with root" 'FROM alpine\nFROM alpine AS late\nUSER app\nFROM late AS x\nUSER root'
 check reject "USER app inside a heredoc"            'FROM alpine:3.20.10\nCOPY <<EOF /note\nUSER app\nEOF'
 check reject "USER app inside a <<- heredoc"        'FROM alpine\nRUN <<-EOT sh\n\tUSER app\n\tEOT'
+check reject "USER app inside a quoted heredoc"     'FROM alpine\nCOPY <<'"'"'EOF'"'"' /note\nUSER app\nEOF'
 check reject "continued USER root"                  'FROM alpine\nUSER app\nUSER \\\n  root'
 check reject "USER text inside a continued RUN"     'FROM alpine\nRUN echo \\\n  USER app'
 check reject "base is an unresolved build variable" 'ARG B=base\nFROM alpine AS base\nUSER app\nFROM ${B}'
+check reject "heredoc marker quoted in a LABEL"      'FROM alpine\nUSER 10001\nLABEL example="<<EOF"\nUSER root'
+check reject "heredoc marker quoted in a RUN"        'FROM alpine\nUSER 10001\nRUN echo "<<EOF"\nUSER root'
+check reject "USER root split mid-word"              'FROM alpine\nUSER ro\\\not'
 
 if ((fails)); then
   echo "non_root contract cases: $fails failed"
