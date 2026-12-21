@@ -32,7 +32,9 @@ elif ! active_host="$(docker context inspect ${DOCKER_CONTEXT:+"$DOCKER_CONTEXT"
   exit 1
 fi
 case "$active_host" in
-  unix://*|npipe://*) ;;
+  # Local: a socket, a named pipe, or TCP on loopback. The port must follow the
+  # host directly, so a name such as localhost.example does not match.
+  unix://*|npipe://*|tcp://localhost:*|tcp://127.0.0.1:*|tcp://\[::1\]:*) ;;
   *)
     fail "the active Docker daemon is not local ($active_host); for Atlantis run bin/atlantis doctor"
     exit 1 ;;

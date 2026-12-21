@@ -154,7 +154,9 @@ case "$op" in
         echo "FAIL $svc is not running in project $PROJECT" >&2; failed=1
       fi
     done
-    up_count="$(grep -c . <<<"$running" || true)"
+    # Count only configured services: an orphan container of this project
+    # must not stand in for a stopped one.
+    up_count="$(grep -Fxc -f <(printf '%s\n' "$services") <<<"$running" || true)"
     if (( up_count == total )); then
       echo "ok   full stack: all $total services running"
     else

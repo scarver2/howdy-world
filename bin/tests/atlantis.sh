@@ -184,6 +184,9 @@ if grep -q localhost "$CALLS"; then fail 'doctor used a local URL'; fi
 no_local
 MOCK_RUNNING='infrastructure_proxy_nginx dashboard python-fastapi ruby-webrick' run doctor
 grep -q 'full stack: all 4' "$TMP/out" || fail 'doctor did not report the full stack'
+# An orphan container does not stand in for a stopped configured service.
+MOCK_RUNNING='infrastructure_proxy_nginx dashboard python-fastapi orphan' run doctor
+grep -q 'partial stack: 3 of 4' "$TMP/out" || { cat "$TMP/out" >&2; fail 'doctor counted an orphan as a configured service'; }
 HOWDY_ATLANTIS_HTTP_PORT=9090 MOCK_BINDING=0.0.0.0:9090 run doctor
 grep -Fqx 'curl|http://atlantis.local:9090/' "$CALLS" || fail 'doctor ignored the configured port'
 # curl must ignore any curl config file: -q works only as the first argument.
@@ -233,5 +236,12 @@ local_doctor DOCKER_CONTEXT=local || true
 grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local context'; }
 local_doctor DOCKER_HOST=unix:///var/run/docker.sock || true
 grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local DOCKER_HOST'; }
+# TCP on loopback is local; a lookalike host name is not.
+for h in tcp://localhost:2375 tcp://127.0.0.1:2375 'tcp://[::1]:2375'; do
+  local_doctor DOCKER_HOST="$h" || true
+  grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail "bin/doctor refused loopback $h"; }
+done
+local_refused 'not local (tcp://localhost.example:2375)' DOCKER_HOST=tcp://localhost.example:2375
+local_refused 'not local (tcp://127.0.0.1.example:2375)' DOCKER_HOST=tcp://127.0.0.1.example:2375
 
 printf 'Atlantis Docker wrapper contract passed\n'
