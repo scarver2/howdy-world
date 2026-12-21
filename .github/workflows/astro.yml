@@ -7,7 +7,8 @@ on:
       - master
     paths:
       - "astro/**"
-      - "_infrastructure/proxy/nginx/conf.d/astro.conf"
+      - "_infrastructure/proxy/nginx/**"
+      - "compose.yml"
       - ".github/workflows/astro.yml"
   workflow_dispatch:
 
@@ -22,7 +23,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
 
       - name: Start endpoint (bin/start)
         run: ./bin/start
@@ -34,7 +35,7 @@ jobs:
             sleep 1
           done
           echo "$body"
-          echo "$body" | grep -q '<h1>Howdy, World!</h1>'
+          grep -q '<h1>Howdy, World!</h1>' <<<"$body"
           code="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4321/astro)"
           echo "GET /astro -> $code"
           test "$code" = "301"
@@ -56,6 +57,38 @@ jobs:
       - name: Endpoint smoke test (bin/test)
         run: ./bin/test
 
+  front-door:
+    name: Front door (root Compose + NGINX)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
+
+      - name: Start Astro behind the proxy
+        run: docker compose up -d --build astro infrastructure_proxy_nginx
+
+      - name: Verify /astro/ through NGINX
+        run: |
+          for _ in $(seq 1 30); do
+            body="$(curl -fsS http://localhost/astro/)" && break
+            sleep 1
+          done
+          echo "$body"
+          grep -q '<h1>Howdy, World!</h1>' <<<"$body"
+          code="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost/astro)"
+          echo "GET /astro -> $code"
+          test "$code" = "301 http://localhost/astro/"
+
+      - name: Container logs
+        if: always()
+        run: docker compose logs --no-color astro infrastructure_proxy_nginx
+
+      - name: Stop
+        if: always()
+        run: docker compose down
+
   lint:
     name: Lint (astro check)
     runs-on: ubuntu-latest
@@ -66,10 +99,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # actions/setup-node v7.2.0
         with:
           node-version: "24"
           cache: npm

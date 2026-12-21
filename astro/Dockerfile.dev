@@ -1,8 +1,11 @@
 # astro/Dockerfile.dev
-FROM node:24-alpine
+FROM node:24.24.0-alpine3.25
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci && chown node:node node_modules
+# node must own /app (Astro creates /app/.astro at startup) and .astro, which
+# compose.dev.yml mounts as a volume so a bind-mounted checkout owned by
+# another UID stays read-only to the container.
+RUN npm ci && mkdir -p .astro && chown node:node /app node_modules .astro
 COPY --chown=node:node . .
 USER node
 EXPOSE 4321
