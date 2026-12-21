@@ -59,6 +59,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
 
 * [.NET](./dotnet)
     * [ASP.NET](./dotnet-aspnet)
+* [Astro](./astro)
 * [Caddy](./caddy)
 * [Clojure](./clojure)
 * Crystal
