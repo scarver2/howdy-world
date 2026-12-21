@@ -60,6 +60,7 @@ function respond(req: Request, res: Response, inertiaPage: InertiaPage) {
 }
 
 function escapeHtml(str: string): string {
+    // nosemgrep: detect-replaceall-sanitization -- escapes & first, then all five HTML-special characters
     return str
         .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")

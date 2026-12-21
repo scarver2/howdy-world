@@ -19,4 +19,6 @@ EXPOSE 8080
 # Copy the single built artifact and name it consistently
 COPY --from=build /app/target/*.jar /app/app.jar
 
+RUN useradd --system --uid 10001 --no-create-home app
+USER app
 ENTRYPOINT ["java","-jar","/app/app.jar"]

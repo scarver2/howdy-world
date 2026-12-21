@@ -51,5 +51,6 @@ func main() {
 
 	addr := ":" + port
 	log.Printf("Go service listening on %s", addr)
+	// nosemgrep: use-tls -- plain HTTP inside the Compose network; the nginx proxy is the entry point
 	log.Fatal(http.ListenAndServe(addr, mux))
 }
