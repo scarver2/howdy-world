@@ -44,7 +44,7 @@ final_stage_user() {
       # Unquote real delimiters (<<"EOF" -> <<EOF) first, then blank every
       # other quoted string.
       rest = line; out = ""
-      while (match(rest, /<<-?("[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047)/)) {
+      while (match(rest, /<<-?("[^"]+"|\047[^\047]+\047)/)) {
         hd = substr(rest, RSTART, RLENGTH)
         gsub(/["\047]/, "", hd)
         out = out substr(rest, 1, RSTART - 1) hd
@@ -54,10 +54,13 @@ final_stage_user() {
       gsub(/"[^"]*"/, "\"\"", rest)
       gsub(/\047[^\047]*\047/, "\047\047", rest)
       rest = " " rest
-      while (match(rest, /[[:space:]]<<-?["'"'"']?[A-Za-z_][A-Za-z0-9_]*["'"'"']?/)) {
+      # As BuildKit reads them: a whole word [fd]<<[-]NAME, where NAME runs
+      # to the end of the word (EOF, EOF.txt, end-of-file).
+      while (match(rest, /[[:space:]][0-9]*<<-?[^[:space:]<]+/)) {
         hd = substr(rest, RSTART + 1, RLENGTH - 1)
+        sub(/^[0-9]*/, "", hd)
         strip = (substr(hd, 3, 1) == "-")
-        gsub(/^<<-?|["'"'"']/, "", hd)
+        sub(/^<<-?/, "", hd)
         heredoc[++nheredoc] = hd; hstrip[nheredoc] = strip
         rest = substr(rest, RSTART + RLENGTH)
       }
@@ -73,7 +76,9 @@ final_stage_user() {
     /^[[:space:]]*#/ { next }
     {
       line = $0
-      if (line ~ /\\[[:space:]]*$/) {
+      # A line continues when it ends in a backslash that is not itself
+      # escaped: RUN echo \\ ends the instruction, as Docker reads it.
+      if (line ~ /(^|[^\\])\\[[:space:]]*$/) {
         sub(/\\[[:space:]]*$/, "", line)
         # Docker drops the backslash and newline and adds nothing, so
         # USER ro\ + ot reads as USER root.
@@ -103,9 +108,12 @@ final_stage_user() {
 
 # Prints a problem for the Dockerfile, or nothing when it runs as non-root.
 non_root_problem() {
-  local dockerfile="$1" user
+  local dockerfile="$1" user uid
   user="$(final_stage_user "$dockerfile")"
-  case "${user%%:*}" in
+  uid="${user%%:*}"
+  # Any all-zero UID (00, 0000) is root: the runtime parses it as 0.
+  [[ "$uid" =~ ^0+$ ]] && uid=0
+  case "$uid" in
     "") echo "$dockerfile: final stage sets no USER, so the image runs as root" ;;
     root | 0) echo "$dockerfile: final stage runs as root (USER $user)" ;;
     "?"*) echo "$dockerfile: final stage sets no USER and builds FROM ${user#?}, a build variable the contract cannot resolve; set USER in the final stage" ;;

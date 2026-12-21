@@ -44,6 +44,9 @@ check accept "USER after a heredoc"                 'FROM alpine\nCOPY <<EOF /no
 check accept "USER after a RUN heredoc"             'FROM alpine\nRUN <<EOT sh\necho hi\nEOT\nUSER app'
 check accept "USER after a quoted-delimiter heredoc" 'FROM alpine\nCOPY <<"EOF" /note\nUSER root\nEOF\nUSER app'
 check accept "USER app split mid-word"              'FROM alpine\nUSER ap\\\np'
+check accept "USER after a dotted heredoc delimiter" 'FROM alpine\nCOPY <<EOF.txt /note\nUSER root\nEOF.txt\nUSER app'
+check accept "fd-prefixed RUN heredoc"              'FROM alpine\nRUN 3<<EOT cat <&3\nUSER root\nEOT\nUSER app'
+check accept "USER 010 (uid 10)"                    'FROM alpine\nUSER 010'
 
 check reject "no USER"                              'FROM caddy:2.11.9-alpine\nCOPY Caddyfile /etc/caddy/'
 check reject "USER root"                            'FROM alpine\nUSER root'
@@ -63,6 +66,10 @@ check reject "base is an unresolved build variable" 'ARG B=base\nFROM alpine AS 
 check reject "heredoc marker quoted in a LABEL"      'FROM alpine\nUSER 10001\nLABEL example="<<EOF"\nUSER root'
 check reject "heredoc marker quoted in a RUN"        'FROM alpine\nUSER 10001\nRUN echo "<<EOF"\nUSER root'
 check reject "USER root split mid-word"              'FROM alpine\nUSER ro\\\not'
+check reject "USER root after a dotted heredoc"     'FROM alpine\nUSER 10001\nCOPY <<EOF.txt /note\nhello\nEOF.txt\nUSER root'
+check reject "escaped trailing backslash"         'FROM alpine\nUSER 10001\nRUN echo \\\\\nUSER root'
+check reject "USER 00"                            'FROM alpine\nUSER 00'
+check reject "USER 0000:0"                        'FROM alpine\nUSER 0000:0'
 
 if ((fails)); then
   echo "non_root contract cases: $fails failed"
