@@ -97,7 +97,7 @@ GEM
     prism (2.3.0-x86_64-darwin)
     prism (2.3.0-x86_64-linux-gnu)
     prism (2.3.0-x86_64-linux-musl)
-    puma (6.6.1)
+    puma (7.2.1)
       nio4r (~> 2.0)
     rack (3.2.9)
     rack-session (2.1.2)
@@ -136,7 +136,7 @@ DEPENDENCIES
   hanami (~> 3.0)
   hanami-action (~> 3.0)
   hanami-router (~> 3.0)
-  puma (~> 6.0)
+  puma (~> 7.2)
 
 BUNDLED WITH
    2.6.9
