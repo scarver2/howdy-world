@@ -83,7 +83,10 @@ printf '%b' "$bad" >"$repo/compose.atlantis.yml"
 printf '%b' "$bad" >"$repo/sub/compose.atlantis.yml"
 printf '%b' "$bad" >"$repo/sub/compose.yaml"
 printf '%b' 'services:\n  app:\n    ports:\n      - "127.0.0.1:3000:3000"\n' >"$repo/compose.yml"
+printf '%b' 'services:\n  app:\n    ports: ["127.0.0.1:1:1"]\n' >"$repo/sub/compose.gone.yml"
 git -C "$repo" init -q && git -C "$repo" add -A
+# Tracked but missing from the working tree: must be reported, not counted as passing.
+rm "$repo/sub/compose.gone.yml"
 errors="$(
   contract_error() { echo "$1"; }
   contract_info() { :; }
@@ -93,6 +96,7 @@ expect_error no compose.atlantis.yml "root compose.atlantis.yml is exempt"
 expect_error yes sub/compose.atlantis.yml "a nested compose.atlantis.yml is not exempt"
 expect_error yes sub/compose.yaml ".yaml compose files are checked"
 expect_error no compose.yml "loopback compose.yml passes"
+expect_error yes sub/compose.gone.yml "a tracked file that cannot be read is reported"
 
 if ((fails)); then
   echo "loopback_ports contract cases: $fails failed"

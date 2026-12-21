@@ -84,6 +84,8 @@ non_loopback_ports() {
       walk(Psych.parse_stream(File.read(ARGV[0])))
     rescue Psych::SyntaxError => e
       puts "#{e.line}: does not parse as YAML (#{e.problem})"
+    rescue SystemCallError, IOError => e
+      puts "0: could not be read (#{e.class.name.split('::').last})"
     end
 RUBY
 }
@@ -99,7 +101,12 @@ contract_run() {
   while IFS= read -r file; do
     loopback_exempt "$file" && continue
     checked=$((checked + 1))
-    problems="$(non_loopback_ports "$ROOT_DIR/$file")"
+    # A parser that fails without saying why still fails the file.
+    if ! problems="$(non_loopback_ports "$ROOT_DIR/$file" 2>&1)"; then
+      failed=$((failed + 1))
+      contract_error "$file: could not be checked: ${problems:-the parser exited non-zero}"
+      continue
+    fi
     [[ -z "$problems" ]] && continue
     failed=$((failed + 1))
     while IFS= read -r problem; do
