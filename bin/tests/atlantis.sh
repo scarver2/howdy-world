@@ -243,5 +243,9 @@ for h in tcp://localhost:2375 tcp://127.0.0.1:2375 'tcp://[::1]:2375'; do
 done
 local_refused 'not local (tcp://localhost.example:2375)' DOCKER_HOST=tcp://localhost.example:2375
 local_refused 'not local (tcp://127.0.0.1.example:2375)' DOCKER_HOST=tcp://127.0.0.1.example:2375
+# Userinfo hides the real destination, which Docker connects to.
+local_refused 'not local (tcp://localhost:x@build.example:2375)' DOCKER_HOST=tcp://localhost:x@build.example:2375
+local_refused 'not local (tcp://127.0.0.1:2375@build.example:2375)' DOCKER_HOST=tcp://127.0.0.1:2375@build.example:2375
+local_refused 'daemon is not local' 'DOCKER_HOST=tcp://[::1]:2375/x@build.example'
 
 printf 'Atlantis Docker wrapper contract passed\n'
