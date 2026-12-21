@@ -223,6 +223,10 @@ doctor_unpinned() {
 doctor_unpinned 'ssh -G fails'                'could not read the atlantis-docker SSH route' MOCK_SSH=fail
 doctor_unpinned 'route uses ProxyJump'        'jump host or proxy command' MOCK_SSH_EXTRA='proxyjump bastion'
 doctor_unpinned 'route uses ProxyCommand'     'jump host or proxy command' MOCK_SSH_EXTRA='proxycommand nc %h %p'
+# Mixed records: a "none" record never excuses a real one, in either order.
+doctor_unpinned 'proxyjump none + proxycommand'  'jump host or proxy command' MOCK_SSH_EXTRA=$'proxyjump none\nproxycommand nc %h %p'
+doctor_unpinned 'proxycommand + proxyjump none'  'jump host or proxy command' MOCK_SSH_EXTRA=$'proxycommand nc %h %p\nproxyjump none'
+doctor_unpinned 'proxycommand none + proxyjump'  'jump host or proxy command' MOCK_SSH_EXTRA=$'proxycommand none\nproxyjump bastion'
 doctor_unpinned 'no host name'                'no usable host name' MOCK_SSH_HOST=''
 doctor_unpinned 'host name with a space'      'no usable host name' MOCK_SSH_HOST='evil host'
 doctor_unpinned 'host name with userinfo'     'no usable host name' MOCK_SSH_HOST='u@evil.example'
@@ -231,6 +235,7 @@ if grep -Fq 'evil' "$TMP/error"; then fail 'doctor printed a rejected SSH host';
 # A route with ProxyJump none is direct; an IPv6 host is bracketed.
 : > "$CALLS"
 MOCK_SSH_EXTRA='proxyjump none' run doctor
+MOCK_SSH_EXTRA=$'proxyjump none\nproxycommand none' run doctor
 MOCK_SSH_HOST='fd00::5' run doctor
 grep -Fq -- '--connect-to atlantis.local:8088:[fd00::5]:8088 ' "$CALLS" || fail 'IPv6 SSH host not bracketed'
 

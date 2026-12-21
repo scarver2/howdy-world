@@ -174,14 +174,16 @@ case "$op" in
     else
       echo "FAIL $PROJECT nginx does not publish port $PORT (got: ${binding:-nothing})" >&2; failed=1
     fi
-    # Send the HTTP check to the host the SSH route reaches, so another host
-    # answering for atlantis.local cannot pass it. ssh -G only reads the SSH
-    # config; it connects to nothing. A route through a jump host or proxy
-    # command can't be pinned this way, so it fails. The host is not printed.
+    # Send the HTTP check to the atlantis-docker route's configured host name,
+    # so an unrelated host answering for atlantis.local cannot pass it. This
+    # binds to the configured name, not to an authenticated SSH peer or IP.
+    # ssh -G evaluates the SSH config (which can include Match exec) without
+    # connecting to the host. Any jump host or proxy command that is not
+    # "none" fails, each record on its own. The host is not printed.
     target=''
     if ! route="$(ssh -G atlantis-docker 2>/dev/null)"; then
       echo 'FAIL could not read the atlantis-docker SSH route (ssh -G)' >&2; failed=1
-    elif grep -Eiq '^(proxyjump|proxycommand) ' <<<"$route" && ! grep -Eiq '^(proxyjump|proxycommand) none$' <<<"$route"; then
+    elif awk 'tolower($1) ~ /^(proxyjump|proxycommand)$/ { v = $0; sub(/^[^ ]+ +/, "", v); if (tolower(v) != "none") bad = 1 } END { exit !bad }' <<<"$route"; then
       echo 'FAIL the atlantis-docker SSH route uses a jump host or proxy command; the HTTP check cannot be pinned to it' >&2; failed=1
     else
       ssh_host="$(awk 'tolower($1)=="hostname" {sub(/^[^ ]+ +/, ""); print; exit}' <<<"$route")"
