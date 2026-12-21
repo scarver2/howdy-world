@@ -24,6 +24,12 @@ if ! bash "$ROOT_DIR/bin/tests/loopback_ports.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
+# Accept/reject cases for the non-root image contract (no Docker needed).
+echo
+if ! bash "$ROOT_DIR/bin/tests/non_root.sh"; then
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+fi
+
 # Negative controls for the proxy contract (no Docker needed)
 echo
 echo "[proxy contract cases]"
