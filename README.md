@@ -14,6 +14,47 @@ open http://howdy.localhost
 ```
 The page will open with a list of endpoints of the currently supported languages, each clickable to demonstrate NGINX' reverse proxy functionality.
 
+### Use Atlantis instead of local Docker
+
+The Docker daemon runs on Atlantis; the Docker CLI and Compose plugin run on your workstation. Configure an SSH alias named `atlantis-docker` with key-only access and a pinned host key, then create the local context once:
+
+```bash
+docker context create atlantis --docker host=ssh://atlantis-docker
+bin/atlantis info
+bin/atlantis config
+# The proxy and dashboard serve /; add the endpoints you want behind them.
+bin/atlantis up infrastructure_proxy_nginx dashboard ruby-webrick
+bin/atlantis doctor
+```
+
+`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `BUILDX_BUILDER`, `BUILDX_CONFIG` and `BUILDKIT_HOST`. Service names must be ones `compose.yml` defines. Builds run on the `atlantis` context's own docker builder: before building, the wrapper asks buildx which builder is current for the context (`buildx inspect`, which starts nothing) and refuses unless it is that builder. Compose rejects the context's builder when it is named, so builds name none. `up` builds first, then starts with `--no-build`. If a saved buildx builder is also named `atlantis`, `build` and `up` refuse to run rather than guess which builder would run. If another builder is current (after `docker buildx use`), run `docker --context atlantis buildx use atlantis`.
+
+The overlay uses Compose's `!override` tag, so `bin/atlantis` needs the Docker Compose plugin at v2.24.4 or later, and refuses every operation, `down` included, on an older or unreadable one. Before taking over the shared stack from another workstation, run `bin/atlantis config` there. It parses the overlay, so a workstation that couldn't stop the stack finds out before it needs to.
+
+`bin/atlantis` guards against mistakes on your workstation. It is not an access boundary: what the SSH account can do on Atlantis is decided on Atlantis.
+
+UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes the proxy on port **8088** instead (set `HOWDY_ATLANTIS_HTTP_PORT` to a port from 1024 to 65535 to pick another). `bin/atlantis doctor` checks that:
+- the Atlantis daemon answers and the config renders;
+- this project's own `infrastructure_proxy_nginx` and `dashboard` containers are running;
+- that nginx container is the one publishing the port;
+- `http://atlantis.local:<port>/`, sent to the SSH route's host, serves the Howdy World dashboard, with the transfer completing.
+
+Each check needs its command to succeed as well as its output to match. curl runs with `-q`, so no curl config file can redirect the request. A 2xx from some other workload on that port fails the check. The dashboard is recognised by its page title, a light marker that it is Howdy World, not proof of which revision is running. The HTTP check is sent to the `atlantis-docker` SSH route's configured host name, which doctor reads with `ssh -G`. That evaluates your SSH config (including any `Match exec`) without connecting to the host. The check goes there with curl's `--connect-to`, keeping `atlantis.local` as the name, so an unrelated host answering for `atlantis.local` can't pass it. This binds the check to the configured name, not to an authenticated SSH peer or IP address: if DNS for that name changes, the check follows it. doctor fails on a route whose jump host or proxy command is anything other than `none`, checking each record on its own. A rejected endpoint is never printed, because it could carry a password. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` works out which daemon Docker would use and refuses anything that isn't local, Atlantis included: a Unix socket, a named pipe, or TCP on loopback (`localhost`, `127.0.0.1` or `[::1]`). It also refuses when both `DOCKER_HOST` and `DOCKER_CONTEXT` are set.
+
+Rather than typing Atlantis's address, add a DNS CNAME such as `howdy.<lan-domain>` that points at Atlantis, then open:
+
+```bash
+open http://howdy.<lan-domain>:8088/   # or the port you set in HOWDY_ATLANTIS_HTTP_PORT
+```
+
+The proxy answers any host name and sends relative redirects, so the CNAME and the port are kept. A CNAME only changes the name: it can't free port 80, which UGOS owns.
+
+`bin/atlantis` checks that the context targets `ssh://atlantis-docker` and that the daemon responds **before** running an operation. It fails closed rather than falling back to OrbStack or local Docker. It does not change your global Docker context. Docker Compose sends local build contexts to the remote daemon, so building still reads source files locally but the build and containers run on Atlantis. Published ports bind on Atlantis, **not** localhost.
+
+`compose.yml` gives every container a fixed name, so there is one Howdy World stack per daemon, and `bin/atlantis down` removes it for everyone using it. This documents a limit; it isolates nothing. `bin/atlantis` is for one operator working on the single shared stack, under whoever already has authorized custody of the Atlantis Howdy World workload. It is not qualified for concurrent use, is not a broker, and doesn't replace the restricted lifecycle and run-owned cleanup in the acceptance work (#65); concurrent or qualified runs go through that.
+
+If `bin/atlantis info` reports `This account is currently not available`, SSH authentication succeeded but the remote Docker command cannot start. Tell the Atlantis administrator; `bin/atlantis` changes no permissions. Do not switch to a local daemon as a workaround.
+
 ### Supported Servers, Languages and Frameworks.
 
 * [.NET](./dotnet)

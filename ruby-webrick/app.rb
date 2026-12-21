@@ -8,7 +8,7 @@ WEBPAGE = <<~HTML
 <html>
   <head>
     <meta charset="utf-8">
-    <title>Howdy from Ruby Falcon</title>
+    <title>Howdy from Ruby WEBrick</title>
   </head>
   <body>
     <h1>Howdy, World!</h1>
