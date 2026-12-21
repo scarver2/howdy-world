@@ -60,7 +60,7 @@ services:
     build: ./_infrastructure/proxy/nginx
     container_name: infrastructure_proxy_nginx
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
     restart: unless-stopped
   java-spring-boot:
     build: ./java-spring-boot

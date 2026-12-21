@@ -7,7 +7,7 @@ services:
       dockerfile: Dockerfile.dev
     container_name: howdy-dotnet-aspnet-dev
     ports:
-      - "5104:5104"
+      - "127.0.0.1:5104:5104"
     # ports:
     #   - "8080:8080"
     volumes:

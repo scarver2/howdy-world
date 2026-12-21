@@ -19,6 +19,11 @@ if ! bash "$ROOT_DIR/bin/tests/proxy_redirect.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
+# Cases for the loopback ports contract: inline lists, unsupported forms, the Atlantis exception.
+if ! bash "$ROOT_DIR/bin/tests/loopback_ports.sh"; then
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+fi
+
 # Accept/reject cases for the non-root image contract (no Docker needed).
 echo
 if ! bash "$ROOT_DIR/bin/tests/non_root.sh"; then
