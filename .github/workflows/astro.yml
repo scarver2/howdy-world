@@ -46,6 +46,16 @@ jobs:
           echo "uid=$uid"
           test "$uid" != "0"
 
+      # bin/test runs while the standalone instance is still up: it must use
+      # its own Compose project and port and leave this instance running.
+      - name: Endpoint smoke test (bin/test)
+        run: ./bin/test
+
+      - name: Standalone instance survived bin/test
+        run: |
+          test -n "$(docker compose -f compose.yml ps -q --status running astro)"
+          curl -fsS http://localhost:4321/astro/ >/dev/null
+
       - name: Container logs
         if: always()
         run: docker compose -f compose.yml logs --no-color
@@ -53,9 +63,6 @@ jobs:
       - name: Stop endpoint (bin/stop)
         if: always()
         run: ./bin/stop
-
-      - name: Endpoint smoke test (bin/test)
-        run: ./bin/test
 
   front-door:
     name: Front door (root Compose + NGINX)

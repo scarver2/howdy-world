@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 # astro/bin/test
+#
+# Builds and starts a throwaway copy of the endpoint and checks its contract.
+# Each run gets its own Compose project and a free loopback port, so it never
+# touches a stack started with bin/up (project "astro", port 4321), even when
+# the build or startup fails. Needs Docker Compose 2.24.4+ (for !override).
 
 source "$(dirname "$0")/_lib.sh"
 
@@ -8,17 +13,36 @@ banner
 require_command docker
 require_command curl
 
-cleanup() { docker compose -f compose.yml down >/dev/null 2>&1 || true; }
+PROJECT="astro-test-$$-${RANDOM}"
+OVERRIDE="$(mktemp "${TMPDIR:-/tmp}/astro-test.XXXXXX")"
+cat >"$OVERRIDE" <<'YAML'
+services:
+  astro:
+    ports: !override
+      - "127.0.0.1::8080"
+YAML
+
+compose() { docker compose -p "$PROJECT" -f compose.yml -f "$OVERRIDE" "$@"; }
+
+# Only ever removes this run's own project and the image it built.
+cleanup() {
+  compose down --volumes --rmi local >/dev/null 2>&1 || true
+  rm -f "$OVERRIDE"
+}
 trap cleanup EXIT INT TERM
 
-docker compose -f compose.yml up -d --build
+compose up -d --build || abort "Astro endpoint contract: FAIL (startup)"
 
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -fsS http://localhost:4321/astro/ | grep -q "<h1>Howdy, World!</h1>"; then
-    echo "Astro endpoint contract: Pass"
+port="$(compose port astro 8080 | awk -F: 'END { print $NF }')"
+[[ "$port" =~ ^[0-9]+$ ]] || abort "Astro endpoint contract: FAIL (no published port)"
+url="http://127.0.0.1:${port}/astro/"
+
+for _ in $(seq 1 20); do
+  if body="$(curl -fsS "$url" 2>/dev/null)" && grep -q "<h1>Howdy, World!</h1>" <<<"$body"; then
+    echo "Astro endpoint contract: Pass ($url)"
     exit 0
   fi
   sleep 1
 done
 
-abort "Astro endpoint contract: FAIL"
+abort "Astro endpoint contract: FAIL ($url)"
