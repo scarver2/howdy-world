@@ -1,0 +1,3 @@
+# ruby-kino/.gitignore
+.bundle/
+vendor/bundle/

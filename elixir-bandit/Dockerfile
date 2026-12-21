@@ -17,6 +17,8 @@ ENV PORT=4000
 COPY mix.exs mix.lock ./
 COPY config ./config
 
+# Hex and Rebar go to a shared MIX_HOME so the unprivileged user can use them.
+ENV MIX_HOME=/opt/mix HEX_HOME=/opt/hex
 RUN mix local.hex --force \
     && mix local.rebar --force \
     && mix deps.get \
@@ -25,6 +27,9 @@ RUN mix local.hex --force \
 # Copy source (compose will mount over this in dev, but keeps image runnable standalone)
 COPY lib ./lib
 
+# Drop the build-time Mix lock (root-owned under /tmp) so the app user can take its own.
+RUN adduser -D -u 10001 app && chown -R app:app /app /opt/mix /opt/hex && rm -rf /tmp/mix_lock_*
+USER app
 EXPOSE 4000
 
 # In dev, restart the server whenever .ex/.exs files change

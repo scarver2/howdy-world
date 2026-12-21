@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# bin/atlantis
+# Run the Howdy World lifecycle on Atlantis without switching the global Docker context.
+# Only the operations below are offered: no raw Docker verbs, no arbitrary commands,
+# and no caller-chosen Compose files, project names, overlays or builders.
+# This is a guard against mistakes on the workstation, not an access boundary:
+# what the SSH account may do on Atlantis is enforced (or not) there.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: bin/atlantis <operation> [service...]
+
+  info              show the Atlantis daemon name
+  config            validate compose.yml + compose.atlantis.yml
+  build [svc...]    build images
+  up [svc...]       build, then start (detached) without building again
+  ps                list this project's containers
+  logs [svc]        last 200 log lines
+  down              stop and remove this project's containers
+  doctor            Atlantis-bound checks: daemon, config, proxy + dashboard
+                    containers, the proxy's published port, and the dashboard page
+USAGE
+  exit 2
+}
+
+[[ $# -gt 0 ]] || usage
+op="$1"
+shift
+case "$op" in
+  info|config|ps|down|doctor)
+    [[ $# -eq 0 ]] || { echo "bin/atlantis $op takes no arguments." >&2; exit 2; } ;;
+  logs)
+    [[ $# -le 1 ]] || { echo 'bin/atlantis logs takes at most one service.' >&2; exit 2; } ;;
+  build|up) ;;
+  *) echo "Unknown operation '$op'." >&2; usage ;;
+esac
+for svc in "$@"; do
+  [[ "$svc" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Refusing service name '$svc'." >&2; exit 2; }
+done
+
+# Inherited variables must not redirect the daemon, files, project, profiles or builder.
+unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH \
+  COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR \
+  BUILDX_BUILDER BUILDX_CONFIG BUILDKIT_HOST
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PROJECT=howdy-world
+# UGOS owns host port 80 on Atlantis; the overlay publishes the proxy on this port.
+PORT="${HOWDY_ATLANTIS_HTTP_PORT:-8088}"
+if ! [[ "$PORT" =~ ^[0-9]{4,5}$ ]] || (( 10#$PORT < 1024 || 10#$PORT > 65535 )); then
+  echo 'HOWDY_ATLANTIS_HTTP_PORT must be a port from 1024 to 65535.' >&2
+  exit 2
+fi
+export HOWDY_ATLANTIS_HTTP_PORT="$PORT"
+# The HTTP check is bound to Atlantis, never to a local default URL.
+HTTP_URL="http://atlantis.local:$PORT"
+
+# Builds must run on the atlantis context's own docker-driver builder, which
+# buildx names after the context. Compose rejects that builder when it is named
+# (--builder or BUILDX_BUILDER), so builds name none and get buildx's current
+# builder for the context; check_builder refuses unless that is the context's
+# own. A saved builder instance with the same name could shadow it, so refuse
+# that as well rather than guess.
+BUILDER=atlantis
+if [[ "$op" == build || "$op" == up ]] &&
+   [[ -e "${DOCKER_CONFIG:-$HOME/.docker}/buildx/instances/$BUILDER" ]]; then
+  echo "Refusing to build: a saved buildx builder named '$BUILDER' would replace the atlantis context's builder." >&2
+  exit 1
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo 'Docker CLI is required.' >&2
+  exit 1
+fi
+
+endpoint="$(docker context inspect atlantis --format '{{.Endpoints.docker.Host}}')" || {
+  echo 'Missing Atlantis context. Create it with: docker context create atlantis --docker host=ssh://atlantis-docker' >&2
+  exit 1
+}
+if [[ "$endpoint" != 'ssh://atlantis-docker' ]]; then
+  # Never print the endpoint found: it can carry userinfo (a password).
+  echo 'Refusing unexpected Atlantis Docker endpoint: the atlantis context must point at ssh://atlantis-docker' >&2
+  exit 1
+fi
+
+if ! daemon="$(docker --context atlantis info --format '{{.Name}}')"; then
+  echo 'Atlantis Docker is unreachable. Check the atlantis-docker SSH route; no local Docker fallback was used.' >&2
+  echo 'If SSH says the account is not available, tell the Atlantis administrator; bin/atlantis changes no permissions.' >&2
+  exit 1
+fi
+
+# compose.atlantis.yml uses the !override tag, which Compose understands from
+# v2.24.4. An older plugin passes the checks above and then rejects the
+# overlay, even for down, which would leave a running stack in place. Check
+# the plugin before any operation, so a workstation that couldn't stop the
+# stack never takes it over.
+MIN_COMPOSE=2.24.4
+if ! compose_version="$(docker --context atlantis compose version --short 2>/dev/null)" ||
+   ! [[ "$compose_version" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+  echo "Refusing to run: could not read the Docker Compose plugin version (need $MIN_COMPOSE or later for compose.atlantis.yml's !override)." >&2
+  exit 1
+fi
+if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && (BASH_REMATCH[2] < 24 || (BASH_REMATCH[2] == 24 && BASH_REMATCH[3] < 4))) )); then
+  echo "Refusing to run: Docker Compose $compose_version is older than $MIN_COMPOSE, which compose.atlantis.yml's !override needs. Upgrade the Compose plugin on this workstation." >&2
+  exit 1
+fi
+
+compose() {
+  docker --context atlantis compose -p "$PROJECT" \
+    -f "$ROOT_DIR/compose.yml" -f "$ROOT_DIR/compose.atlantis.yml" "$@"
+}
+
+# buildx inspect without --bootstrap reports the current builder and starts
+# nothing. Fail closed unless it is the context's own docker-driver builder.
+check_builder() {
+  local out name driver endpoint
+  if ! out="$(docker --context atlantis buildx inspect 2>/dev/null)"; then
+    echo 'Refusing to build: could not tell which buildx builder the atlantis context would use.' >&2
+    exit 1
+  fi
+  name="$(awk '/^Name:/ {print $2; exit}' <<<"$out")"
+  driver="$(awk '/^Driver:/ {print $2; exit}' <<<"$out")"
+  endpoint="$(awk '/^Endpoint:/ {print $2; exit}' <<<"$out")"
+  if [[ "$name" != "$BUILDER" || "$driver" != docker || "$endpoint" != atlantis ]]; then
+    echo "Refusing to build: the atlantis context would build with '${name:-unknown}' (driver ${driver:-unknown}), not its own docker builder at the atlantis endpoint. Run: docker --context atlantis buildx use atlantis" >&2
+    exit 1
+  fi
+}
+
+check_services() {
+  local known svc
+  known="$(compose config --services)"
+  for svc in "$@"; do
+    grep -qx -- "$svc" <<<"$known" || { echo "Unknown service '$svc'." >&2; exit 2; }
+  done
+}
+
+case "$op" in
+  info) printf '%s\n' "$daemon" ;;
+  config) compose config --quiet ;;
+  build) check_services "$@"; check_builder; compose build "$@" ;;
+  # Build (after the builder check), then start without building; a failed
+  # build stops here.
+  up) check_services "$@"; check_builder; compose build "$@" && compose up -d --no-build "$@" ;;
+  ps) compose ps ;;
+  logs) check_services "$@"; compose logs --tail=200 "$@" ;;
+  # compose.yml fixes container names, so this stack is one per daemon and down
+  # removes it for everyone using it: coordinate before running it.
+  down) compose down --remove-orphans ;;
+  doctor)
+    # Proof that this project answers, not just that something does: the
+    # project's own nginx and dashboard are running, the project's nginx is the
+    # container publishing the port, and the page served there is the dashboard.
+    failed=0
+    echo "ok   daemon: $daemon (context atlantis, $endpoint)"
+    if ! services="$(compose config --services)"; then
+      echo 'FAIL config does not render' >&2
+      exit 1
+    fi
+    total="$(grep -c . <<<"$services")"
+    echo "ok   config: compose.yml + compose.atlantis.yml, $total services"
+    if ! running="$(compose ps --status running --services)"; then
+      echo 'FAIL could not list running services' >&2
+      exit 1
+    fi
+    for svc in infrastructure_proxy_nginx dashboard; do
+      if grep -qx "$svc" <<<"$running"; then
+        echo "ok   running: $svc"
+      else
+        echo "FAIL $svc is not running in project $PROJECT" >&2; failed=1
+      fi
+    done
+    # Count only configured services: an orphan container of this project
+    # must not stand in for a stopped one.
+    up_count="$(grep -Fxc -f <(printf '%s\n' "$services") <<<"$running" || true)"
+    if (( up_count == total )); then
+      echo "ok   full stack: all $total services running"
+    else
+      echo "ok   partial stack: $up_count of $total services running"
+    fi
+    # Each check needs the command to succeed AND its output to match:
+    # output that looks right from a command that failed is not trusted.
+    port_status=0
+    binding="$(compose port infrastructure_proxy_nginx 80 2>/dev/null)" || port_status=$?
+    if (( port_status == 0 )) && grep -Eq ":$PORT\$" <<<"$binding"; then
+      echo "ok   $PROJECT nginx publishes port $PORT"
+    elif (( port_status != 0 )); then
+      echo "FAIL could not look up $PROJECT nginx's published port (status $port_status)" >&2; failed=1
+    else
+      echo "FAIL $PROJECT nginx does not publish port $PORT (got: ${binding:-nothing})" >&2; failed=1
+    fi
+    # Send the HTTP check to the atlantis-docker route's configured host name,
+    # so an unrelated host answering for atlantis.local cannot pass it. This
+    # binds to the configured name, not to an authenticated SSH peer or IP.
+    # ssh -G evaluates the SSH config (which can include Match exec) without
+    # connecting to the host. Any jump host or proxy command that is not
+    # "none" fails, each record on its own. The host is not printed.
+    target=''
+    if ! route="$(ssh -G atlantis-docker 2>/dev/null)"; then
+      echo 'FAIL could not read the atlantis-docker SSH route (ssh -G)' >&2; failed=1
+    elif awk 'tolower($1) ~ /^(proxyjump|proxycommand)$/ { v = $0; sub(/^[^ ]+ +/, "", v); if (tolower(v) != "none") bad = 1 } END { exit !bad }' <<<"$route"; then
+      echo 'FAIL the atlantis-docker SSH route uses a jump host or proxy command; the HTTP check cannot be pinned to it' >&2; failed=1
+    else
+      ssh_host="$(awk 'tolower($1)=="hostname" {sub(/^[^ ]+ +/, ""); print; exit}' <<<"$route")"
+      # One optional terminal dot: ssh -G keeps an absolute name such as host.example.
+      if [[ "$ssh_host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?$ ]]; then
+        target="$ssh_host"
+      elif [[ "$ssh_host" =~ ^[0-9A-Fa-f:]+$ && "$ssh_host" == *:* ]]; then
+        target="[$ssh_host]"
+      else
+        echo 'FAIL the atlantis-docker SSH route has no usable host name' >&2; failed=1
+      fi
+    fi
+    if [[ -z "$target" ]]; then
+      echo 'FAIL HTTP not checked: no SSH route host to pin it to' >&2; failed=1
+    elif command -v curl >/dev/null 2>&1; then
+      body="$(mktemp)"
+      # -q (first) ignores any curl config file, which could re-route the
+      # request (--resolve, --connect-to, --proxy). The page title is a light
+      # marker that this is the Howdy World dashboard, not proof of revision.
+      curl_status=0
+      code="$(curl -q -sS --noproxy '*' --connect-to "atlantis.local:$PORT:$target:$PORT" --max-time 5 -o "$body" -w '%{http_code}' "$HTTP_URL/" 2>/dev/null)" || curl_status=$?
+      if (( curl_status == 0 )) && [[ "$code" =~ ^2[0-9][0-9]$ ]] && grep -q '<title>Howdy World</title>' "$body"; then
+        echo "ok   HTTP $code from $HTTP_URL/, sent to the SSH route's host, is the Howdy World dashboard"
+      elif (( curl_status != 0 )); then
+        echo "FAIL $HTTP_URL/ transfer did not complete (curl status $curl_status, HTTP ${code:-none})" >&2; failed=1
+      else
+        echo "FAIL $HTTP_URL/ is not the Howdy World dashboard (HTTP ${code:-none})" >&2; failed=1
+      fi
+      rm -f "$body"
+    else
+      echo 'FAIL curl not found; HTTP not checked' >&2; failed=1
+    fi
+    exit "$failed"
+    ;;
+esac

@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# bin/check
+#
+# Runs the same quality and security checks as CI (.github/workflows/quality.yml),
+# so failures show up locally before a push.
+#
+#   bin/check           check changes since CHECK_BASE (default: merge-base with origin's default branch)
+#   bin/check --full    full Semgrep scan of the tree and gitleaks scan of the whole history
+#
+# Environment:
+#   CHECK_BASE   commit to compare against for Semgrep and gitleaks (CI sets the PR base or push "before")
+#   CHECK_SKIP   space-separated checks to skip, e.g. CHECK_SKIP="semgrep"
+#
+# Semgrep (free community rules, no login) and gitleaks run from PATH. With mise:
+#   mise use pipx:semgrep@1.187.0 gitleaks@8.30.1
+
+set -uo pipefail
+SCRIPT="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+cd "$(dirname "$SCRIPT")/.." || exit 1
+
+CHECKS=(semgrep gitleaks)
+
+FULL=false
+for arg in "$@"; do
+  case "$arg" in
+    --full) FULL=true ;;
+    -h | --help) sed -n '2,16p' "$SCRIPT" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "bin/check: unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+# Prints the base commit, or nothing for a full scan.
+resolve_base() {
+  if [[ -n "${CHECK_BASE:-}" ]]; then
+    # An explicit base that does not resolve (a new branch's all-zero
+    # "before", or a commit a force push removed) means the unchecked
+    # range is unknown: scan everything rather than guess a base.
+    if git rev-parse --verify --quiet "${CHECK_BASE}^{commit}" >/dev/null; then
+      git rev-parse "${CHECK_BASE}^{commit}"
+    else
+      echo "bin/check: CHECK_BASE ${CHECK_BASE} is not a commit here; running a full scan" >&2
+    fi
+    return
+  fi
+  local default base
+  default="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo "origin/master")"
+  base="$(git merge-base HEAD "$default" 2>/dev/null || true)"
+  # On the default branch itself, check the latest commit.
+  if [[ -n "$base" && "$base" == "$(git rev-parse HEAD)" ]]; then
+    base="$(git rev-parse --verify --quiet 'HEAD~1^{commit}' || true)"
+  fi
+  echo "$base"
+}
+
+BASE=""
+if [[ "$FULL" == false ]]; then
+  BASE="$(resolve_base)"
+  [[ -z "$BASE" ]] && FULL=true
+fi
+
+need() {
+  command -v "$1" >/dev/null 2>&1 && return 0
+  echo "$1 is not installed; see the header of bin/check" >&2
+  return 127
+}
+
+check_semgrep() {
+  need semgrep || return
+  local args=(scan --config p/default --metrics off --error --quiet)
+  [[ "$FULL" == false ]] && args+=(--baseline-commit "$BASE")
+  semgrep "${args[@]}"
+}
+
+check_gitleaks() {
+  need gitleaks || return
+  local args=(git --redact --no-banner --verbose)
+  # Merge commits: git log -p shows no patch for them by default, so a
+  # change made only in a merge (a conflict resolution) would be missed.
+  # In a range, --remerge-diff shows exactly what each merge changed beyond
+  # re-merging its parents, so content a merge only brings in from the
+  # base branch is not reported as this branch's. A full scan diffs every
+  # merge against each parent (-m).
+  # git log --remerge-diff shows no patch for a merge with more than two
+  # parents (an octopus merge), so a range containing one falls back to the
+  # full scan, which diffs it against each parent.
+  local octopus=""
+  if [[ "$FULL" == false ]]; then
+    octopus="$(git rev-list --min-parents=3 "${BASE}..HEAD" | head -n 1)"
+    [[ -n "$octopus" ]] && echo "gitleaks: ${BASE:0:12}..HEAD contains octopus merge ${octopus:0:12}; scanning the whole history"
+  fi
+  if [[ "$FULL" == false && -z "$octopus" ]]; then
+    args+=(--log-opts="--remerge-diff ${BASE}..HEAD")
+  else
+    args+=(--log-opts="-m --full-history --all")
+  fi
+  gitleaks "${args[@]}" .
+}
+
+if [[ "$FULL" == true ]]; then
+  echo "bin/check: full scan"
+else
+  echo "bin/check: changes since ${BASE:0:12}"
+fi
+
+failed=()
+for name in "${CHECKS[@]}"; do
+  if [[ " ${CHECK_SKIP:-} " == *" $name "* ]]; then
+    printf '\n== %s (skipped by CHECK_SKIP)\n' "$name"
+    continue
+  fi
+  printf '\n== %s\n' "$name"
+  if "check_${name//-/_}"; then
+    printf '== %s: ok\n' "$name"
+  else
+    printf '== %s: FAILED\n' "$name"
+    failed+=("$name")
+  fi
+done
+
+echo
+if ((${#failed[@]})); then
+  echo "bin/check: failed: ${failed[*]}"
+  exit 1
+fi
+echo "bin/check: all checks passed"

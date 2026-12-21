@@ -27,6 +27,8 @@ RUN odin build main.odin -file \
     -o:speed \
     -out:howdy-odin-http
 
+RUN useradd --system --uid 10001 --no-create-home app && chown -R app:app /app
+USER app
 EXPOSE 6969
 
 CMD ["./howdy-odin-http"]

@@ -29,4 +29,5 @@ COPY lighttpd.conf /etc/lighttpd/lighttpd.conf
 # was EXPOSE 5173
 EXPOSE 8080
 
+USER lighttpd
 CMD ["lighttpd", "-D", "-f", "/etc/lighttpd/lighttpd.conf"]
