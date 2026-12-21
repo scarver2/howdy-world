@@ -9,5 +9,13 @@ services:
     working_dir: /app
     volumes:
       - .:/app
+      # Keep the crate registry and build output between runs, so a restart
+      # does not download and compile everything again.
+      - cargo-registry:/usr/local/cargo/registry
+      - target:/app/target
     ports:
       - "3000:3000"
+
+volumes:
+  cargo-registry:
+  target:

@@ -1,48 +1,39 @@
-# Howdy from [Leptos]()
+# Howdy from Rust [Leptos](https://www.leptos.dev)
 
+A client-side rendered (CSR) Leptos app. [Trunk](https://trunkrs.dev) compiles it to WebAssembly, and lighttpd serves the static `dist/` output.
 
 ## Prerequisites
 
 ```bash
-brew update
-brew install pkg-config openssl
 brew install rustup
-
-# add the path to your .zshrc file:
-echo 'export PATH="$(brew --prefix rustup)/bin:$PATH"' >> ~/.zshrc
-source ~/.zshrc
-
-# confirm rust and cargo are operational
 rustup default stable
-rustc --version
-cargo --version
-
-cargo install cargo-watch
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk --version 0.21.14
 ```
 
-
-## Run Locally   
+## Run locally
 
 ```bash
-TODO:    
+trunk serve --open --public-url /
 ```
-   
-then visit http://localhost:3000
-# Howdy from Rust [Leptos](https://www.leptos.dev)
 
-# To run
+## Run with Docker
 
-'''bash
-trunk serve --open
-'''
+Development (rebuilds on file changes):
 
-or
+```bash
+docker compose -f compose.dev.yml up --build
+```
 
-'''bash
-docker compose up --build --remove-orphans
-'''
+Then visit http://localhost:3000.
 
-then visit http://localhost:8080
+Production image:
+
+```bash
+docker compose up --build
+```
+
+Then visit http://localhost:3000/rust-leptos/ (or http://localhost:3000/). Behind the root NGINX proxy, it is served at `/rust-leptos/`.
 
 &copy;2026 [Stan Carver II](http://stancarver.com)
 
