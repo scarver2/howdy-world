@@ -36,24 +36,49 @@ pointed at a socket that does not exist.
 - **Source.** Each slot's `app.py` and marker come from that slot's approved
   commit through `source.py`, and the broker's `files_sha256` and `revision` must
   match what was sent. The two slots need different commits.
-- **Reservation.** A run first creates `<state-dir>/reservation` with an exclusive
-  create, in a directory owned by the user with mode 0700. A second run is refused
-  while it exists. The run ID is generated here; no caller-chosen run ID or
-  self-asserted approval URL is accepted. The reservation is released only when
-  the run finishes cleanly.
+- **Reservation.** Broker v1 has two fixed slots, so one reservation scope per
+  local user covers them: `~/.local/state/howdy-acceptance/atlantis-broker-v1/`
+  (from the account's passwd entry, not `$HOME`; no CLI option changes it). The
+  directory must be owned by the user with mode 0700. A run takes the scope's
+  `lock` (`flock`, non-blocking) and holds it while it sends, then creates the
+  scope's `reservation` with an exclusive create before its first request. The
+  reservation records the run ID and the run's state directory. A run with any
+  state directory is refused while another run is active (`busy`) or while a
+  reservation exists (`reserved`). The run ID is generated here; no caller-chosen
+  run ID or self-asserted approval URL is accepted. The reservation is released
+  only when the run finishes cleanly. This serializes runs on this account only:
+  exclusivity across accounts or hosts is the broker's and the G3 window's.
 - **Journal.** Each request is written to `<state-dir>/<run-id>.jsonl`, and
   fsynced, before it is sent, and its outcome after. File contents and probe
   output are never written; their SHA-256 is.
 - **Stop.** The first refusal, unavailable answer, envelope or result mismatch,
   failed expectation or unknown transport outcome stops the run. Nothing more is
   sent: no retry, no cleanup and no recovery request.
-- **Recovery.** `recover` is run by an operator. It reads the journal and can make
-  one read-only `inventory` request. Each registered resource is *owned* (its ID
-  came back to this run), *attributed* (unseen, but the only one of its kind in a
-  slot where exactly one of this run's requests went unanswered, after an empty
-  starting inventory) or *ambiguous*. Any ambiguous resource means no cleanup is
-  proposed. Proposed cleanup requests are never sent: they need separate recovery
-  authorization.
+- **Serving check.** A self HTTP probe is polled again only while it fails with
+  exit 1 and one of the probe's startup not-ready names (`URLError`,
+  `ConnectionRefusedError`, `ConnectionResetError`, `RemoteDisconnected`,
+  `TimeoutError`), at most 8 times. A successful answer that is not exactly
+  `200 howdy <slot> <marker> boots=<n>` stops the run at once (`wrong_identity`),
+  so a peer's or another revision's marker is never polled past. Any other
+  failure stops it at once too.
+- **Recovery.** `recover` is run by an operator. It takes the same scope lock and
+  holds it while it reads, so it is refused while a run (or another recovery) is
+  active, and no run can start while it reads. It recovers only the run that holds
+  the reservation, and only from the state directory that run recorded, with a
+  journal that starts with that run. A malformed journal stops it before anything
+  is sent. Otherwise it makes one read-only `inventory` request, whose rows must
+  have one of the four kinds, a fixed slot and string fields. Each registered
+  resource is:
+  - *owned*: this run got its ID back in an ok answer, for the same slot and kind.
+  - *attributed*: unseen, but the only one of its kind in a slot where exactly one
+    of this run's requests that could create that kind has an unknown outcome
+    (transport failure, malformed answer, or no recorded outcome), after an empty
+    starting inventory, with no refused or unavailable request in the run.
+  - *ambiguous*: anything else, including an ID the run saw for another slot or
+    kind, a malformed row, and any resource after a refused or unavailable request.
+
+  Any ambiguous resource means no cleanup is proposed. Proposed cleanup requests
+  are never sent: they need separate recovery authorization.
 
 The CLI's `run` always refuses with `no_transport`. A reviewed, pinned transport
 and an owner-opened G3 window are prerequisites for any live use.

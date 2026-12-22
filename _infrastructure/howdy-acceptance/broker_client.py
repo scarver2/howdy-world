@@ -11,25 +11,33 @@ from code, and the CLI passes none: a reviewed, pinned transport and an
 owner-opened G3 window are prerequisites for any live use.
 
 Fail closed:
-- One run at a time. A run reserves its state directory with an exclusive create
-  before anything is sent, and keeps the reservation unless it finishes cleanly.
-  The run ID is generated here, not chosen by the caller.
+- One run at a time against the broker's fixed slots. The reservation lives in
+  one fixed scope per user (SCOPE_DIR), not in the caller's state directory, so
+  a run with another state directory is refused too. A run holds the scope lock
+  while it sends, takes the reservation with an exclusive create before anything
+  is sent, and keeps the reservation unless it finishes cleanly. The run ID is
+  generated here, not chosen by the caller.
 - Every request is written to the run's journal (and fsynced) before it is sent,
   and its outcome after. File contents are never written, only their SHA-256.
 - The first refusal, unavailable answer, envelope or result mismatch, failed
   expectation or unknown transport outcome stops the run. Nothing more is sent:
   no retry, no cleanup, no recovery request.
-- `recover` is run by an operator, never automatically. It reads the journal,
-  can make one read-only `inventory` request, and reports which registered
-  resources the run provably owns. It proposes cleanup requests but never sends
+- `recover` is run by an operator, never automatically. It takes the same scope
+  lock, so it never reads a run that is still sending and no run can start while
+  it reads. It recovers only the run that holds the reservation, from the state
+  directory that run recorded. It reads the journal, can make one read-only
+  `inventory` request, and reports which registered resources the run provably
+  owns, matching each ID to its slot and kind. It proposes cleanup requests but never sends
   them; cleanup needs separate authorization.
 """
 import argparse
 import base64
 import datetime
+import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import stat
 import sys
@@ -49,6 +57,12 @@ FULL_ID_RE = re.compile(r"[0-9a-f]{64}")
 APP_PATH = "_infrastructure/howdy-acceptance/fixture/app.py"
 MARKER_PATH = "_infrastructure/howdy-acceptance/fixture/marker.{slot}"
 HTTP_ATTEMPTS = 8
+# The broker probe prints the exception's class name and exits 1. Only these mean the app is not up yet;
+# any other failure, and any successful answer with the wrong body, stops the run at once.
+NOT_READY = frozenset({"URLError", "ConnectionRefusedError", "ConnectionResetError", "RemoteDisconnected",
+                       "TimeoutError"})
+# The one reviewed reservation scope for broker v1's fixed slots, per local user. Not configurable from the CLI.
+SCOPE_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "howdy-acceptance" / "atlantis-broker-v1"
 # Which verbs can create a resource of each kind, for attributing unknown outcomes.
 CREATES = {"image": {"stage"}, "network": {"up"}, "volume": {"up"}, "container": {"up", "probe"}}
 
@@ -106,50 +120,82 @@ def load_sources(repo, commits):
 
 
 class Ledger:
-    """A state directory with at most one reservation and one journal per run."""
+    """The reservation scope (lock + reservation) and one run's journal directory."""
 
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, scope_dir=None):
         self.dir = Path(state_dir)
+        self.scope = Path(scope_dir) if scope_dir is not None else SCOPE_DIR
         self.journal = None
+        self.lock = None
 
-    def _check_dir(self):
-        info = os.lstat(self.dir)
+    @staticmethod
+    def _check_dir(path):
+        info = os.lstat(path)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise Stop("unsafe_state_dir", f"{self.dir} must be a directory owned by this user, mode 0700")
+            raise Stop("unsafe_state_dir", f"{path} must be a directory owned by this user, mode 0700")
 
-    def _sync_dir(self):
-        fd = os.open(self.dir, os.O_RDONLY)
+    @staticmethod
+    def _sync_dir(path):
+        fd = os.open(path, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
 
-    def reserve(self, run_id, meta):
+    def acquire(self):
+        """Take the scope lock without waiting. Held until close() or release(), or the process ends."""
+        os.makedirs(self.scope.parent, 0o700, exist_ok=True)
         try:
-            os.mkdir(self.dir, 0o700)
+            os.mkdir(self.scope, 0o700)
         except FileExistsError:
             pass
-        self._check_dir()
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        self._check_dir(self.scope)
+        fd = os.open(self.scope / "lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            os.close(fd)
+            raise Stop("unsafe_state_dir", f"{self.scope / 'lock'} must be a regular file owned by this user")
         try:
-            fd = os.open(self.dir / "reservation", flags, 0o600)
-        except FileExistsError:
-            held = self.reservation()
-            raise Stop("reserved", f"run {held.get('run_id', '?')} holds the reservation; "
-                                   "inspect it with recover, never by deleting it") from None
-        with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(dict(meta, run_id=run_id), sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        jfd = os.open(self.dir / f"{run_id}.jsonl", flags | os.O_APPEND, 0o600)
-        self.journal = os.fdopen(jfd, "a")
-        self._sync_dir()
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise Stop("busy", "another run or recovery is active in the broker scope") from None
+        self.lock = fd
+
+    def reserve(self, run_id, meta):
+        self.acquire()
+        try:
+            try:
+                os.mkdir(self.dir, 0o700)
+            except FileExistsError:
+                pass
+            self._check_dir(self.dir)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(self.scope / "reservation", flags, 0o600)
+            except FileExistsError:
+                held = self.reservation()
+                raise Stop("reserved", f"run {held.get('run_id', '?')} holds the reservation; "
+                                       "inspect it with recover, never by deleting it") from None
+            with os.fdopen(fd, "w") as fh:
+                fh.write(json.dumps(dict(meta, run_id=run_id, state_dir=str(self.dir.resolve())),
+                                    sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._sync_dir(self.scope)
+            jfd = os.open(self.dir / f"{run_id}.jsonl", flags | os.O_APPEND, 0o600)
+            self.journal = os.fdopen(jfd, "a")
+            self._sync_dir(self.dir)
+        except BaseException:
+            self.close()
+            raise
 
     def reservation(self):
         try:
-            return json.loads((self.dir / "reservation").read_text())
+            held = json.loads((self.scope / "reservation").read_text())
         except (OSError, ValueError):
             return {}
+        return held if isinstance(held, dict) else {}
 
     def entries(self, run_id):
         path = self.dir / f"{run_id}.jsonl"
@@ -161,18 +207,22 @@ class Ledger:
         os.fsync(self.journal.fileno())
 
     def open_journal(self, run_id):
-        self._check_dir()
+        self._check_dir(self.dir)
         fd = os.open(self.dir / f"{run_id}.jsonl", os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
         self.journal = os.fdopen(fd, "a")
 
     def close(self):
+        """Close the journal and drop the scope lock. A kept reservation stays."""
         if self.journal is not None and not self.journal.closed:
             self.journal.close()
+        if self.lock is not None:
+            os.close(self.lock)  # closing the descriptor releases the flock
+            self.lock = None
 
     def release(self):
+        os.unlink(self.scope / "reservation")
+        self._sync_dir(self.scope)
         self.close()
-        os.unlink(self.dir / "reservation")
-        self._sync_dir()
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +243,15 @@ def check_envelope(code, resp, request_id):
     if not resp["ok"] and not isinstance((resp.get("refusal") or {}).get("code"), str):
         return "a refusal has no code"
     return None
+
+
+def valid_row(row):
+    """An inventory row: one of the broker's four kinds, in a fixed slot, with string fields."""
+    return (isinstance(row, dict) and set(row) == {"kind", "id", "slot", "name", "role"}
+            and isinstance(row["kind"], str) and row["kind"] in CREATES
+            and isinstance(row["slot"], str) and row["slot"] in SLOTS
+            and isinstance(row["id"], str) and bool(row["id"])
+            and all(row[k] is None or isinstance(row[k], str) for k in ("name", "role")))
 
 
 def _ids(value):
@@ -229,9 +288,7 @@ def check_result(verb, req, result, files):
             return "purge returned a malformed ID list"
     elif verb == "inventory":
         rows = result.get("resources")
-        if not isinstance(rows, list) or not all(
-                isinstance(r, dict) and set(r) == {"kind", "id", "slot", "name", "role"}
-                and r["slot"] in SLOTS and isinstance(r["id"], str) for r in rows):
+        if not isinstance(rows, list) or not all(valid_row(r) for r in rows):
             return "inventory returned malformed resources"
     elif verb == "status":
         if not isinstance(result.get("containers"), dict):
@@ -310,12 +367,20 @@ class Run:
 
     def serves(self, slot, boots):
         # Polling while the app boots is not a retry: each answer is a complete, journaled response.
+        # Only a recognized not-ready answer is polled again; a wrong answer is never polled past.
         want = self.body(slot, boots)
         for attempt in range(HTTP_ATTEMPTS):
             res = self.client.call("probe", slot=slot, target="self", kind="http")
-            if res["exit_code"] == 0 and res["output"].strip() == want:
-                self.require(True, f"{slot} serves its own marker, boots={boots}")
-                return
+            output = res["output"].strip()
+            if res["exit_code"] == 0:
+                if output == want:
+                    self.require(True, f"{slot} serves its own marker, boots={boots}")
+                    return
+                raise Stop("wrong_identity", f"{slot} answered, but not with {want!r} "
+                                             f"(answer sha256 {sha256(output.encode())})")
+            if res["exit_code"] != 1 or output not in NOT_READY:
+                raise Stop("expectation_failed", f"{slot} HTTP probe failed (exit {res['exit_code']}), "
+                                                 "not with a startup not-ready answer")
             if attempt + 1 < HTTP_ATTEMPTS:
                 self.sleep(2)
         raise Stop("expectation_failed", f"{slot} never served {want!r}")
@@ -405,69 +470,124 @@ def run(transport, ledger, sources, clock=time.time, sleep=time.sleep, out=sys.s
 # Operator recovery: read-only
 
 
+# Outcomes after which the broker may have acted without telling us what it made.
+UNKNOWN_OUTCOMES = {"unknown", "mismatch"}
+# Outcomes where the broker answered that it did not act (refused), or that the owner must reconcile
+# (unavailable). Neither makes an unseen resource attributable.
+ANSWERED_NO = {"refused", "unavailable"}
+
+
 def attribute(entries, resources):
     """Classify each registered resource against the run's journal.
 
-    owned:      its ID came back to this run in a journaled ok response.
-    attributed: not seen, but exactly one unresolved request of this run (sent,
-                with no ok answer: unknown, unavailable, refused or mismatched), for the
-                same slot, could have created it, it is the only unseen resource
-                of its kind in that slot, and the run began from an empty inventory.
-    ambiguous:  anything else, including any resource when the run never
-                recorded an empty starting inventory.
+    owned:      its (slot, kind, ID) came back to this run in a journaled ok response.
+    attributed: not seen, but exactly one request of this run has an unknown
+                outcome (the transport failed, the answer was malformed, or no
+                outcome was recorded), for the same slot, and that verb could have
+                created the kind; it is the only unseen resource of its kind in
+                that slot; the run began from an empty inventory; and no request
+                of the run was refused or unavailable.
+    ambiguous:  anything else: a malformed row, an ID this run saw for another
+                slot or kind, a resource after a refused or unavailable request,
+                or any resource when the run never recorded an empty start.
+    Raises Stop("bad_journal") when the journal itself is malformed.
     """
-    outcome = {}
-    for e in entries:
-        if "seq" in e:
-            outcome.setdefault(e["seq"], {}).update({e["event"]: e})
-    seen, unresolved = set(), []
-    for seq, events in sorted(outcome.items()):
-        sent = events.get("sent")
-        ok = events.get("ok")
-        if ok is not None:
-            seen.update(_found_ids(ok["verb"], ok.get("result") or {}))
-        elif sent is not None:
-            unresolved.append(sent)
-    first = next((events["ok"] for _, events in sorted(outcome.items()) if "ok" in events), None)
-    clean_start = bool(first and first["verb"] == "inventory" and first["result"].get("resources") == [])
+    try:
+        outcome = {}
+        for e in entries:
+            if "seq" in e:
+                outcome.setdefault(int(e["seq"]), {}).update({str(e["event"]): e})
+        seen, unresolved, answered_no = {}, [], []
+        for _, events in sorted(outcome.items()):
+            sent, ok = events.get("sent"), events.get("ok")
+            if ok is not None:
+                for kind, rid in _found_ids(ok["verb"], ok.get("result", {})):
+                    seen.setdefault(rid, set()).add((ok["slot"], kind))
+            elif sent is not None:
+                if ANSWERED_NO & set(events):
+                    answered_no.append(sent)
+                else:
+                    unresolved.append(sent)
+        first = next((events["ok"] for _, events in sorted(outcome.items()) if "ok" in events), None)
+        clean_start = bool(first and first["verb"] == "inventory"
+                           and (first.get("result") or {}).get("resources") == [])
+        summary_rows = [{"seq": u["seq"], "verb": u["verb"], "slot": u["slot"]} for u in unresolved]
+    except (KeyError, TypeError, ValueError, AttributeError) as err:
+        raise Stop("bad_journal", f"the journal is malformed ({err.__class__.__name__})") from None
     report = []
     for row in resources:
-        if row["id"] in seen:
-            report.append(dict(row, ownership="owned"))
+        if not valid_row(row):
+            report.append({"row": repr(row)[:200], "ownership": "ambiguous", "reason": "malformed row"})
             continue
-        unseen_same = [r for r in resources if r["slot"] == row["slot"] and r["kind"] == row["kind"]
-                       and r["id"] not in seen]
+        if row["id"] in seen:
+            if seen[row["id"]] == {(row["slot"], row["kind"])}:
+                report.append(dict(row, ownership="owned"))
+            else:
+                report.append(dict(row, ownership="ambiguous", reason="this run saw the ID for another slot or kind"))
+            continue
+        unseen_same = [r for r in resources if valid_row(r) and r["slot"] == row["slot"]
+                       and r["kind"] == row["kind"] and r["id"] not in seen]
         makers = [u for u in unresolved if u["slot"] == row["slot"] and u["verb"] in CREATES[row["kind"]]]
-        if clean_start and len(unseen_same) == 1 and len(makers) == 1:
+        if clean_start and not answered_no and len(unresolved) == 1 and len(unseen_same) == 1 \
+                and len(makers) == 1:
             report.append(dict(row, ownership="attributed", request_seq=makers[0]["seq"]))
         else:
             report.append(dict(row, ownership="ambiguous"))
-    return {"clean_start": clean_start, "unresolved": [{"seq": u["seq"], "verb": u["verb"], "slot": u["slot"]}
-                                                      for u in unresolved], "resources": report}
+    return {"clean_start": clean_start, "unresolved": summary_rows,
+            "answered_no": [{"seq": a["seq"], "verb": a["verb"], "slot": a["slot"]} for a in answered_no],
+            "resources": report}
 
 
 def _found_ids(verb, result):
     if verb == "stage":
-        return {result.get("image_id")}
+        return {("image", result.get("image_id"))}
     if verb == "up":
-        return {(result.get("containers") or {}).get("app"), result.get("network"), result.get("volume")}
+        return {("container", (result.get("containers") or {}).get("app")),
+                ("network", result.get("network")), ("volume", result.get("volume"))}
     return set()
 
 
 def recover(ledger, transport=None, clock=time.time):
-    """A read-only report for the operator. Proposes cleanup; never sends it."""
+    """A read-only report for the operator. Proposes cleanup; never sends it.
+
+    Serialized with runs: it holds the scope lock for its whole read, refuses while a run
+    (or another recovery) holds it, and recovers only the reserved run's own journal.
+    """
+    try:
+        ledger.acquire()
+    except Stop as stop:
+        return {"reservation": None, "verdict": f"{stop.code}: {stop.detail}; nothing was read or sent"}
+    try:
+        return _recover(ledger, transport, clock)
+    finally:
+        ledger.close()
+
+
+def _recover(ledger, transport, clock):
     held = ledger.reservation()
     if not held:
         return {"reservation": None, "verdict": "nothing is reserved"}
-    run_id = held["run_id"]
+    run_id = held.get("run_id")
+    if not isinstance(run_id, str) or held.get("state_dir") != str(ledger.dir.resolve()):
+        return {"reservation": held, "verdict": "the reservation belongs to a run journaled in another state "
+                                                "directory; nothing was read or sent"}
     try:
         entries = ledger.entries(run_id)
     except OSError:
         return {"reservation": held, "verdict": "the reservation has no journal; no request was sent"}
+    except ValueError:
+        return {"reservation": held, "verdict": "the journal is malformed; the owner inspects on Atlantis"}
+    if not entries or entries[0].get("event") != "start" or entries[0].get("run_id") != run_id:
+        return {"reservation": held, "verdict": "the journal does not start with this run; the owner inspects"}
     report = {"reservation": held, "events": len(entries), "stopped": [e for e in entries if e.get("event") == "stopped"]}
-    if transport is None:
-        report["verdict"] = "journal only; no inventory was requested"
-        report.update(attribute(entries, []))
+    try:
+        if transport is None:
+            report["verdict"] = "journal only; no inventory was requested"
+            report.update(attribute(entries, []))
+            return report
+        attribute(entries, [])  # a malformed journal stops recovery before anything is sent
+    except Stop as stop:
+        report["verdict"] = f"{stop.code}: {stop.detail}; the owner inspects on Atlantis"
         return report
     ledger.open_journal(run_id)
     try:
@@ -475,8 +595,6 @@ def recover(ledger, transport=None, clock=time.time):
     except Stop as stop:
         report["verdict"] = f"inventory not available ({stop.code}: {stop.detail}); the owner inspects on Atlantis"
         return report
-    finally:
-        ledger.close()
     report.update(attribute(entries, resources))
     rows = report["resources"]
     if any(r["ownership"] == "ambiguous" for r in rows):

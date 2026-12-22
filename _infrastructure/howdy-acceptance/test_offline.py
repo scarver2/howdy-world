@@ -173,18 +173,40 @@ class Harness(unittest.TestCase):
         self.repo, self.commits = make_repo(self.tmp)
         self.sources = bc.load_sources(self.repo, self.commits)
         self.state = Path(self.tmp) / "state"
+        self.scope = Path(self.tmp) / "scope"
         self.broker = FakeBroker()
         self.out = io.StringIO()
 
-    def run_client(self, transport=None):
-        return bc.run(transport or self.broker, bc.Ledger(self.state), self.sources,
+    def ledger(self, state=None):
+        return bc.Ledger(state or self.state, self.scope)
+
+    def run_client(self, transport=None, state=None):
+        return bc.run(transport or self.broker, self.ledger(state), self.sources,
                       sleep=lambda _: None, out=self.out)
 
     def journal(self):
-        run_id = bc.Ledger(self.state).reservation().get("run_id")
+        run_id = self.ledger().reservation().get("run_id")
         if run_id is None:
             run_id = next(p.stem for p in self.state.glob("*.jsonl"))
-        return bc.Ledger(self.state).entries(run_id)
+        return self.ledger().entries(run_id)
+
+    def ok(self, req, result):
+        return 0, {"ok": True, "v": 1, "request_id": req["request_id"], "result": result}
+
+    def on_self_http(self, slot, answers):
+        """Answer the first self HTTP probes of a slot with (exit_code, output) pairs, then behave normally."""
+        queue = list(answers)
+
+        def hook(b, r):
+            if r["target"] == "self" and r["kind"] == "http" and queue:
+                code, output = queue.pop(0)
+                return self.ok(r, {"target": "self", "kind": "http", "exit_code": code, "output": output})
+            return self.ok(r, b.v_probe(r))
+        self.broker.fail[("probe", slot)] = hook
+
+    def self_http(self, slot):
+        return [r for r in self.broker.sent if r["verb"] == "probe" and r["slot"] == slot
+                and r["target"] == "self" and r["kind"] == "http"]
 
 
 class SourceTests(Harness):
@@ -263,7 +285,7 @@ class SourceTests(Harness):
 class LifecycleTests(Harness):
     def test_full_two_slot_lifecycle(self):
         self.assertEqual(self.run_client(), 0)
-        self.assertFalse((self.state / "reservation").exists(), "a clean run releases its reservation")
+        self.assertFalse((self.scope / "reservation").exists(), "a clean run releases its reservation")
         events = [e["event"] for e in self.journal()]
         self.assertEqual(events[0], "start")
         self.assertEqual(events[-1], "complete")
@@ -286,8 +308,9 @@ class LifecycleTests(Harness):
 
     def test_no_transport_refuses_before_reserving(self):
         with self.assertRaisesRegex(bc.Stop, "no live transport"):
-            bc.run(None, bc.Ledger(self.state), self.sources, out=self.out)
+            bc.run(None, self.ledger(), self.sources, out=self.out)
         self.assertFalse(self.state.exists())
+        self.assertFalse(self.scope.exists())
 
     def test_cli_run_has_no_transport(self):
         argv = ["run", "--repo", str(self.repo), "--commit-w1", self.commits["w1"],
@@ -301,7 +324,7 @@ class LifecycleTests(Harness):
 class StopTests(Harness):
     def assert_stopped(self, code, last_verb, last_slot=None):
         self.assertEqual(self.run_client(), 1)
-        self.assertTrue((self.state / "reservation").exists(), "a stopped run keeps its reservation")
+        self.assertTrue((self.scope / "reservation").exists(), "a stopped run keeps its reservation")
         last = self.broker.sent[-1]
         self.assertEqual((last["verb"], last.get("slot")), (last_verb, last_slot), "nothing is sent after the stop")
         stopped = [e for e in self.journal() if e["event"] == "stopped"]
@@ -369,6 +392,43 @@ class StopTests(Harness):
         self.broker.peer_reachable = True
         self.assert_stopped("expectation_failed", "probe", "w1")
 
+    def test_a_wrong_marker_stops_at_once_even_if_the_next_answer_is_right(self):
+        self.on_self_http("w1", [(0, "200 howdy w1 w2-changed boots=1\n")])
+        self.assert_stopped("wrong_identity", "probe", "w1")
+        self.assertEqual(len(self.self_http("w1")), 1, "a wrong answer is never polled past")
+        self.assertNotIn("w2-changed", "".join(json.dumps(e) for e in self.journal()))
+
+    def test_a_peer_identity_stops_at_once(self):
+        self.on_self_http("w1", [(0, "200 howdy w2 w2-baseline boots=1\n")])
+        self.assert_stopped("wrong_identity", "probe", "w1")
+
+    def test_a_wrong_boot_count_stops_at_once(self):
+        self.on_self_http("w1", [(0, "200 howdy w1 w1-changed boots=7\n")])
+        self.assert_stopped("wrong_identity", "probe", "w1")
+
+    def test_not_ready_answers_are_polled_until_the_right_one(self):
+        self.on_self_http("w1", [(1, "URLError\n"), (1, "ConnectionRefusedError\n")])
+        self.assertEqual(self.run_client(), 0)
+        self.assertGreaterEqual(len(self.self_http("w1")), 3)
+
+    def test_an_unrecognized_http_failure_stops_at_once(self):
+        for answer in ((1, "HTTPError\n"), (1, "URLError extra\n"), (2, "URLError\n"), (137, "")):
+            with self.subTest(answer=answer):
+                self.tearDown_state()
+                self.on_self_http("w1", [answer])
+                self.assert_stopped("expectation_failed", "probe", "w1")
+                self.assertEqual(len(self.self_http("w1")), 1)
+
+    def test_never_ready_stops_after_the_last_poll(self):
+        self.on_self_http("w1", [(1, "TimeoutError\n")] * bc.HTTP_ATTEMPTS)
+        self.assert_stopped("expectation_failed", "probe", "w1")
+        self.assertEqual(len(self.self_http("w1")), bc.HTTP_ATTEMPTS)
+
+    def tearDown_state(self):
+        for path in (self.state, self.scope):
+            shutil.rmtree(path, ignore_errors=True)
+        self.broker = FakeBroker()
+
     def test_non_empty_starting_inventory(self):
         self.broker.extra.append({"kind": "image", "id": "sha256:" + "e" * 64, "slot": "w1",
                                   "name": None, "role": "image"})
@@ -390,7 +450,7 @@ class ReservationTests(Harness):
         barrier, results = threading.Barrier(8), []
 
         def attempt(i):
-            ledger = bc.Ledger(self.state)
+            ledger = self.ledger()
             barrier.wait()
             try:
                 ledger.reserve(f"run-{i}", {})
@@ -405,6 +465,50 @@ class ReservationTests(Harness):
         for t in threads:
             t.join()
         self.assertEqual(sorted(results), ["refused"] * 7 + ["won"])
+
+    def test_another_state_directory_is_refused_while_reserved(self):
+        self.broker.fail[("stage", "w1")] = lambda b, r: b.refuse(r, "base_image_mismatch")
+        self.run_client()
+        sent = len(self.broker.sent)
+        with self.assertRaisesRegex(bc.Stop, "holds the reservation"):
+            self.run_client(state=Path(self.tmp) / "other-state")
+        self.assertEqual(len(self.broker.sent), sent)
+        self.assertFalse(any((Path(self.tmp) / "other-state").glob("*.jsonl")), "the refused run journals nothing")
+
+    def test_another_state_directory_is_refused_while_a_run_is_active(self):
+        other, refused = FakeBroker(), []
+
+        def mid_run(b, r):
+            try:
+                self.run_client(transport=other, state=Path(self.tmp) / "other-state")
+            except bc.Stop as stop:
+                refused.append(stop.code)
+            return self.ok(r, b.v_stage(r))
+        self.broker.fail[("stage", "w1")] = mid_run
+        self.assertEqual(self.run_client(), 0)
+        self.assertEqual(refused, ["busy"])
+        self.assertEqual(other.sent, [])
+
+    def test_a_reservation_left_in_a_state_directory_does_not_scope_runs(self):
+        # Only the fixed scope reserves; a file named "reservation" in a state directory means nothing.
+        os.mkdir(self.state, 0o700)
+        (self.state / "reservation").write_text("{}")
+        self.assertEqual(self.run_client(), 0)
+
+    def test_the_default_scope_is_fixed_per_user(self):
+        self.assertEqual(bc.Ledger(self.state).scope, bc.SCOPE_DIR)
+        self.assertTrue(str(bc.SCOPE_DIR).endswith(".local/state/howdy-acceptance/atlantis-broker-v1"))
+        for cmd in ("run", "recover"):
+            with self.subTest(cmd), mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                bc.main([cmd, "--state-dir", str(self.state), "--scope", str(self.scope)]
+                        + (["--commit-w1", self.commits["w1"], "--commit-w2", self.commits["w2"]] if cmd == "run" else []))
+
+    def test_unsafe_scope_directory(self):
+        os.mkdir(self.scope)
+        os.chmod(self.scope, 0o755)  # nosemgrep: insecure-file-permissions -- the unsafe scope the client must refuse
+        with self.assertRaisesRegex(bc.Stop, "mode 0700"):
+            self.run_client()
+        self.assertEqual(self.broker.sent, [])
 
     def test_unsafe_state_directory(self):
         os.mkdir(self.state)
@@ -426,7 +530,10 @@ class RecoveryTests(Harness):
         self.sent_before = len(self.broker.sent)
 
     def recover(self, transport="broker"):
-        return bc.recover(bc.Ledger(self.state), self.broker if transport == "broker" else transport)
+        return bc.recover(self.ledger(), self.broker if transport == "broker" else transport)
+
+    def inventories(self):
+        return sum(1 for r in self.broker.sent if r["verb"] == "inventory")
 
     def test_interrupted_build_image_is_attributed_and_nothing_is_sent_but_inventory(self):
         self.interrupt_stage()
@@ -437,7 +544,7 @@ class RecoveryTests(Harness):
         self.assertEqual((row["kind"], row["slot"], row["ownership"]), ("image", "w1", "attributed"))
         self.assertEqual(report["proposed"], [{"verb": "down", "slot": "w1"}, {"verb": "purge", "slot": "w1"}])
         self.assertIn("not sent", report["note"])
-        self.assertTrue((self.state / "reservation").exists(), "recover does not release the reservation")
+        self.assertTrue((self.scope / "reservation").exists(), "recover does not release the reservation")
 
     def test_two_unseen_images_are_ambiguous(self):
         self.interrupt_stage()
@@ -488,6 +595,169 @@ class RecoveryTests(Harness):
         report = self.recover()
         self.assertEqual({r["ownership"] for r in report["resources"]}, {"owned"})
         self.assertEqual(len(report["proposed"]), 4)
+
+    def test_recover_refuses_while_a_run_is_active(self):
+        reports = []
+
+        def mid_run(b, r):
+            before = self.inventories()
+            reports.append(self.recover())
+            self.assertEqual(self.inventories(), before, "recover sent nothing during the run")
+            return self.ok(r, b.v_stage(r))
+        self.broker.fail[("stage", "w1")] = mid_run
+        self.assertEqual(self.run_client(), 0)
+        (report,) = reports
+        self.assertIn("busy", report["verdict"])
+        self.assertNotIn("proposed", report)
+
+    def test_a_run_cannot_start_while_recovery_reads(self):
+        self.interrupt_stage()
+        started = []
+        real = self.broker
+
+        def inventory_then_try_a_run(payload):
+            try:
+                bc.run(FakeBroker(), self.ledger(Path(self.tmp) / "other"), self.sources, out=io.StringIO())
+            except bc.Stop as stop:
+                started.append(stop.code)
+            return real(payload)
+        bc.recover(self.ledger(), inventory_then_try_a_run)
+        self.assertEqual(started, ["busy"])
+
+    def test_recover_from_another_state_directory_reads_nothing(self):
+        self.interrupt_stage()
+        other = Path(self.tmp) / "other-state"
+        os.mkdir(other, 0o700)
+        report = bc.recover(self.ledger(other), self.broker)
+        self.assertIn("another state directory", report["verdict"])
+        self.assertEqual(len(self.broker.sent), self.sent_before)
+
+    def test_a_refused_stage_then_an_unrelated_resource_is_ambiguous(self):
+        self.broker.fail[("stage", "w1")] = lambda b, r: b.refuse(r, "base_image_mismatch")
+        self.assertEqual(self.run_client(), 1)
+        del self.broker.fail[("stage", "w1")]
+        self.broker.extra.append({"kind": "image", "id": "sha256:" + "9" * 64, "slot": "w1",
+                                  "name": None, "role": "image"})
+        report = self.recover()
+        self.assertEqual(report["unresolved"], [])
+        self.assertEqual([a["verb"] for a in report["answered_no"]], ["stage"])
+        self.assertEqual({r["ownership"] for r in report["resources"]}, {"ambiguous"})
+        self.assertEqual(report["proposed"], [])
+
+    def test_an_unavailable_up_then_a_resource_is_ambiguous(self):
+        def partly(b, r):
+            b.slots["w1"]["container"] = "8" * 64
+            return b.refuse(r, "reconcile_required", 4)
+        self.broker.fail[("up", "w1")] = partly
+        self.assertEqual(self.run_client(), 1)
+        report = self.recover()
+        by_kind = {r["kind"]: r["ownership"] for r in report["resources"]}
+        self.assertEqual(by_kind, {"image": "owned", "container": "ambiguous"})
+        self.assertEqual(report["proposed"], [])
+
+    def test_an_id_seen_for_another_slot_or_kind_is_ambiguous(self):
+        image = "sha256:" + "a" * 64
+        entries = [
+            {"seq": 1, "event": "sent", "verb": "inventory", "slot": None},
+            {"seq": 1, "event": "ok", "verb": "inventory", "slot": None, "result": {"resources": []}},
+            {"seq": 2, "event": "sent", "verb": "stage", "slot": "w1"},
+            {"seq": 2, "event": "ok", "verb": "stage", "slot": "w1", "result": {"image_id": image}},
+        ]
+        def row(slot, kind):
+            return {"kind": kind, "id": image, "slot": slot, "name": None, "role": kind}
+        self.assertEqual(bc.attribute(entries, [row("w1", "image")])["resources"][0]["ownership"], "owned")
+        for slot, kind in (("w2", "image"), ("w1", "volume")):
+            with self.subTest(slot=slot, kind=kind):
+                (got,) = bc.attribute(entries, [row(slot, kind)])["resources"]
+                self.assertEqual(got["ownership"], "ambiguous")
+
+    def test_a_wrong_slot_id_in_inventory_is_not_cleaned_up(self):
+        self.broker.peer_reachable = True
+        self.run_client()
+        self.broker.peer_reachable = False
+        w1_image = self.broker.slots["w1"]["image"]
+        self.broker.slots["w2"]["image"] = w1_image  # the broker reports w1's image under w2
+        report = self.recover()
+        by = {(r["slot"], r["kind"]): r["ownership"] for r in report["resources"]}
+        self.assertEqual(by[("w2", "image")], "ambiguous")
+        self.assertEqual(report["proposed"], [])
+
+    def test_malformed_inventory_rows_fail_closed(self):
+        bad_rows = [
+            {"kind": "secret", "id": "x", "slot": "w1", "name": None, "role": "x"},
+            {"kind": ["image"], "id": "x", "slot": "w1", "name": None, "role": "x"},
+            {"kind": "image", "id": 5, "slot": "w1", "name": None, "role": "x"},
+            {"kind": "image", "id": "", "slot": "w1", "name": None, "role": "x"},
+            {"kind": "image", "id": "x", "slot": "w3", "name": None, "role": "x"},
+            {"kind": "image", "id": "x", "slot": "w1", "name": 3, "role": "x"},
+            {"kind": "image", "id": "x", "slot": "w1", "name": None},
+            "image",
+        ]
+        self.interrupt_stage()
+        for bad in bad_rows:
+            with self.subTest(bad=bad):
+                self.broker.extra[:] = [bad]
+                before = len(self.broker.sent)
+                report = self.recover()
+                self.assertIn("inventory not available", report["verdict"])
+                self.assertNotIn("proposed", report)
+                self.assertEqual(len(self.broker.sent), before + 1)
+                (got,) = [r for r in bc.attribute(self.journal(), [bad])["resources"]]
+                self.assertEqual(got["ownership"], "ambiguous")
+
+    def test_malformed_inventory_response_types_fail_closed(self):
+        self.interrupt_stage()
+        for result in ({"resources": "none"}, {"resources": None}, {}, {"resources": [None]}):
+            with self.subTest(result=result):
+                self.broker.fail[("inventory", None)] = lambda b, r, result=result: self.ok(r, result)
+                report = self.recover()
+                self.assertIn("inventory not available", report["verdict"])
+                self.assertNotIn("proposed", report)
+        self.broker.fail[("inventory", None)] = lambda b, r: (0, {"ok": True, "v": 1,
+                                                                  "request_id": r["request_id"], "result": []})
+        self.assertIn("inventory not available", self.recover()["verdict"])
+
+    def test_a_malformed_journal_fails_closed(self):
+        with self.assertRaisesRegex(bc.Stop, "journal is malformed"):
+            bc.attribute([{"seq": "x", "event": "sent"}], [])
+        with self.assertRaisesRegex(bc.Stop, "journal is malformed"):
+            bc.attribute([{"seq": 1, "event": "ok", "verb": "stage", "slot": "w1", "result": []}], [])
+        self.interrupt_stage()
+        run_id = self.ledger().reservation()["run_id"]
+        with open(self.state / f"{run_id}.jsonl", "a") as fh:
+            fh.write(json.dumps({"seq": 9, "event": "ok"}) + "\n")
+        before = len(self.broker.sent)
+        report = self.recover()
+        self.assertIn("journal is malformed", report["verdict"])
+        self.assertEqual(len(self.broker.sent), before, "nothing is sent for a malformed journal")
+
+    def test_any_refused_or_unavailable_request_blocks_attribution(self):
+        row = {"kind": "image", "id": "sha256:" + "a" * 64, "slot": "w1", "name": None, "role": "image"}
+        entries = [
+            {"seq": 1, "event": "sent", "verb": "inventory", "slot": None},
+            {"seq": 1, "event": "ok", "verb": "inventory", "slot": None, "result": {"resources": []}},
+            {"seq": 2, "event": "sent", "verb": "stage", "slot": "w1"},
+            {"seq": 2, "event": "unknown", "verb": "stage", "slot": "w1"},
+        ]
+        self.assertEqual(bc.attribute(entries, [row])["resources"][0]["ownership"], "attributed")
+        for event in ("refused", "unavailable"):
+            with self.subTest(event=event):
+                more = entries + [{"seq": 3, "event": "sent", "verb": "stage", "slot": "w2"},
+                                  {"seq": 3, "event": event, "verb": "stage", "slot": "w2"}]
+                self.assertEqual(bc.attribute(more, [row])["resources"][0]["ownership"], "ambiguous")
+
+    def test_a_journal_that_is_not_the_reserved_run_reads_nothing(self):
+        self.interrupt_stage()
+        run_id = self.ledger().reservation()["run_id"]
+        path = self.state / f"{run_id}.jsonl"
+        lines = path.read_text().splitlines()
+        first = json.loads(lines[0])
+        for changed in (dict(first, run_id="another-run"), dict(first, event="pass")):
+            with self.subTest(changed=changed):
+                path.write_text("\n".join([json.dumps(changed)] + lines[1:]) + "\n")
+                report = self.recover()
+                self.assertIn("does not start with this run", report["verdict"])
+                self.assertEqual(len(self.broker.sent), self.sent_before)
 
     def test_without_a_transport_recover_reads_the_journal_only(self):
         self.interrupt_stage()
