@@ -750,6 +750,47 @@ class RecoveryTests(Harness):
                 self.assertEqual(len(self.broker.sent), before, "nothing is sent for a malformed journal")
                 self.assertEqual(path.read_text(), good + extra + "\n", "nothing is appended either")
 
+    def test_a_truncated_recovery_journal_fails_closed(self):
+        self.interrupt_stage()
+        self.recover()
+        run_id = self.ledger().reservation()["run_id"]
+        path = self.state / f"{run_id}.jsonl"
+        lines = path.read_text().splitlines(keepends=True)
+        self.assertEqual([json.loads(x)["event"] for x in lines[-3:]], ["recover", "sent", "ok"])
+        cut = "".join(lines[:-1])  # the process died after recovery sent its inventory
+        path.write_text(cut)
+        before = len(self.broker.sent)
+        report = self.recover()
+        self.assertIn("journal is malformed", report["verdict"])
+        self.assertIn("recovery's request had no outcome", report["verdict"])
+        self.assertEqual(len(self.broker.sent), before, "nothing is sent for a truncated recovery")
+        self.assertEqual(path.read_text(), cut, "nothing is appended either")
+
+    def test_malformed_field_types_fail_closed_through_recover(self):
+        self.interrupt_stage()
+        run_id = self.ledger().reservation()["run_id"]
+        path = self.state / f"{run_id}.jsonl"
+        good = [json.loads(x) for x in path.read_text().splitlines()]
+        sent2 = next(i for i, e in enumerate(good) if e["event"] == "sent" and e["seq"] == 2)
+        out1 = next(i for i, e in enumerate(good) if e["event"] == "ok" and e["seq"] == 1)
+        for label, (i, change) in {
+            "a list verb": (sent2, {"verb": ["stage"]}),
+            "a dict verb": (sent2, {"verb": {"stage": 1}}),
+            "a list slot": (sent2, {"slot": ["w1"]}),
+            "a dict slot": (sent2, {"slot": {"w1": 1}}),
+            "a boolean outcome number": (out1, {"seq": True}),
+            "a float outcome number": (out1, {"seq": 1.0}),
+        }.items():
+            with self.subTest(label):
+                entries = [dict(e, **change) if n == i else e for n, e in enumerate(good)]
+                text = "".join(json.dumps(e, sort_keys=True) + "\n" for e in entries)
+                path.write_text(text)
+                before = len(self.broker.sent)
+                report = self.recover()
+                self.assertIn("journal is malformed", report["verdict"])
+                self.assertEqual(len(self.broker.sent), before)
+                self.assertEqual(path.read_text(), text)
+
     def test_any_refused_or_unavailable_request_blocks_attribution(self):
         row = {"kind": "image", "id": "sha256:" + "b" * 64, "slot": "w1", "name": None, "role": "image"}
         self.assertEqual(bc.attribute(journal_of([EMPTY, ("stage", "w1", "unknown", None)]), [row])
@@ -808,6 +849,8 @@ class RecoveryTests(Harness):
             "a skipped number": base[:3] + [dict(sent2, seq=3), dict(ok2, seq=3)],
             "a non-integer number": base[:3] + [dict(sent2, seq="2"), dict(ok2, seq="2")],
             "a boolean number": [base[0], dict(base[1], seq=True), dict(base[2], seq=True)],
+            "a boolean send number": [base[0], dict(base[1], seq=True), base[2]],
+            "a boolean final unanswered send": [base[0], dict(base[1], seq=True)],
             "an outcome before its send": base[:3] + [ok2, sent2],
             "two starts": base + [base[0]],
             "a start that is not first": base[1:],
@@ -830,6 +873,13 @@ class RecoveryTests(Harness):
         }.items():
             with self.subTest(label):
                 self.assert_bad(base[:4] + [changed], "differs from its send|another run|no matching")
+        for seq in (True, 1.0):
+            with self.subTest(outcome_seq=seq):
+                self.assert_bad(base[:2] + [dict(base[2], seq=seq)], "no matching")
+        for label, change in {"list verb": {"verb": ["stage"]}, "dict verb": {"verb": {}},
+                              "list slot": {"slot": ["w1"]}, "dict slot": {"slot": {}}}.items():
+            with self.subTest(label):
+                self.assert_bad(base[:3] + [dict(base[3], **change)], "verb or slot is invalid")
         bad_revision = dict(ok2, result=dict(ok2["result"], revision="b" * 40))
         self.assert_bad(base[:4] + [bad_revision], "another revision")
 
@@ -870,6 +920,8 @@ class RecoveryTests(Harness):
                                        + journal_of([EMPTY, staged()])[3:],
             "a recovery's unanswered inventory": journal_of([EMPTY], tail=[{"event": "recover", "at": "t"}])
                                                   + [journal_of([EMPTY, EMPTY])[3], {"run_id": RUN_ID, "event": "recover", "at": "t"}],
+            "a recovery's unanswered inventory at the end": journal_of([EMPTY], tail=[{"event": "recover", "at": "t"}])
+                                                            + [journal_of([EMPTY, EMPTY])[3]],
             "complete after a refusal": journal_of([EMPTY, ("stage", "w1", "refused", None)],
                                                    tail=[{"event": "complete"}]),
             "a pass after a refusal": journal_of([EMPTY, ("stage", "w1", "refused", None)],

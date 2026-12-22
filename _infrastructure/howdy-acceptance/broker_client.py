@@ -563,7 +563,8 @@ def validate_journal(entries, run_id):
                 _bad(n, f"expected request number {next_seq}")
             if not isinstance(e["request_id"], str) or not UUID4_RE.fullmatch(e["request_id"]):
                 _bad(n, "the request ID is not a UUID4")
-            if verb not in VERBS or (slot is None) != (verb == "inventory") or (slot is not None and slot not in SLOTS):
+            if not isinstance(verb, str) or verb not in VERBS or (slot is None) != (verb == "inventory") \
+                    or (slot is not None and (not isinstance(slot, str) or slot not in SLOTS)):
                 _bad(n, "the verb or slot is invalid")
             if not isinstance(e["fields"], dict):
                 _bad(n, "the sent fields are not an object")
@@ -577,7 +578,7 @@ def validate_journal(entries, run_id):
                        "outcome": None, "result": None, "sent": e}
             next_seq += 1
         elif event in OUTCOMES:
-            if pending is None or e["seq"] != pending["seq"]:
+            if pending is None or type(e["seq"]) is not int or e["seq"] != pending["seq"]:
                 _bad(n, "an outcome with no matching unanswered send")
             if (e["request_id"], e["verb"], e["slot"]) != (pending["request_id"], pending["verb"], pending["slot"]):
                 _bad(n, "the outcome's request ID, verb or slot differs from its send")
@@ -607,8 +608,10 @@ def validate_journal(entries, run_id):
                 requests.append(pending)  # the run's final send, left without an outcome
                 ended, pending = True, None
             phase = "recovery"
-    if pending is not None and phase == "run":
-        requests.append(pending)
+    if pending is not None:
+        if phase != "run":
+            _bad(len(entries), "a recovery's request had no outcome")
+        requests.append(pending)  # the run's final send, left without an outcome
     for r in requests:
         r.pop("sent")
     return requests
