@@ -477,11 +477,151 @@ UNKNOWN_OUTCOMES = {"unknown", "mismatch"}
 ANSWERED_NO = {"refused", "unavailable"}
 
 
-def attribute(entries, resources):
+VERBS = ("stage", "up", "probe", "stop", "start", "down", "purge", "inventory", "status")
+UUID4_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+BASE_KEYS = {"seq", "run_id", "request_id", "verb", "slot", "event"}
+EVENT_KEYS = {
+    "sent": BASE_KEYS | {"at", "fields", "request_sha256"},
+    "ok": BASE_KEYS | {"result"},
+    "unknown": BASE_KEYS | {"error"},
+    "mismatch": BASE_KEYS | {"exit", "problem"},
+    "refused": BASE_KEYS | {"exit", "refusal"},
+    "unavailable": BASE_KEYS | {"exit", "refusal"},
+    "start": {"run_id", "event", "sources"},
+    "pass": {"run_id", "event", "label"},
+    "stopped": {"run_id", "event", "code", "detail"},
+    "complete": {"run_id", "event"},
+    "recover": {"run_id", "event", "at"},
+}
+OUTCOMES = {"ok"} | UNKNOWN_OUTCOMES | ANSWERED_NO
+
+
+def _bad(line, why):
+    raise Stop("bad_journal", f"the journal is malformed at line {line}: {why}")
+
+
+def _summary_problem(verb, result, sent):
+    """None when a journaled ok result has the shape `summary` writes for this verb."""
+    if not isinstance(result, dict):
+        return "the result is not an object"
+    if verb == "inventory":
+        rows = result.get("resources")
+        if not isinstance(rows, list) or not all(valid_row(r) for r in rows):
+            return "the inventory result is malformed"
+    elif verb == "stage":
+        if not IMAGE_ID_RE.fullmatch(str(result.get("image_id"))):
+            return "the stage result has no full image ID"
+        if result.get("revision") != sent["fields"].get("revision"):
+            return "the stage result is for another revision than was sent"
+    elif verb == "up":
+        app = result.get("containers").get("app") if isinstance(result.get("containers"), dict) else None
+        if not FULL_ID_RE.fullmatch(str(app)) or not FULL_ID_RE.fullmatch(str(result.get("network"))) \
+                or not isinstance(result.get("volume"), str) or not result["volume"]:
+            return "the up result has malformed IDs"
+    elif verb == "probe":
+        if not isinstance(result.get("exit_code"), int) or not isinstance(result.get("output_sha256"), str):
+            return "the probe result is malformed"
+    return None
+
+
+def validate_journal(entries, run_id):
+    """Check the whole journal, line by line, and return the run's requests in order.
+
+    The journal must be exactly what `run` and `recover` write: one `start` line for
+    `run_id` first; request events numbered 1, 2, 3 ... with one `sent` then at most one
+    outcome per number, carrying the same request ID, verb and slot; one request at a time;
+    no request of the run after a non-ok outcome; `pass`, `stopped` and `complete` only
+    where the run writes them; and after a `recover` line only read-only inventory requests.
+    Only the run's final request may be left without an outcome (the process died after
+    sending it). Anything else raises Stop("bad_journal").
+
+    Each returned request is {seq, verb, slot, request_id, outcome, result}; outcome is
+    None for that final unanswered send.
+    """
+    if not isinstance(entries, list) or not entries:
+        _bad(1, "the journal is empty")
+    phase, requests, pending, ended, next_seq = "run", [], None, False, 1
+    for n, e in enumerate(entries, 1):
+        if not isinstance(e, dict):
+            _bad(n, "the line is not an object")
+        event = e.get("event")
+        if not isinstance(event, str) or event not in EVENT_KEYS:
+            _bad(n, "unknown event")
+        if set(e) != EVENT_KEYS[event]:
+            _bad(n, f"a {event} line has the wrong fields")
+        if e["run_id"] != run_id:
+            _bad(n, "the line belongs to another run")
+        if (n == 1) != (event == "start"):
+            _bad(n, "the journal must begin with exactly one start line")
+        if event == "start":
+            continue
+        if event == "sent":
+            seq, verb, slot = e["seq"], e["verb"], e["slot"]
+            if pending is not None:
+                _bad(n, "a request was sent while another had no outcome")
+            if type(seq) is not int or seq != next_seq:
+                _bad(n, f"expected request number {next_seq}")
+            if not isinstance(e["request_id"], str) or not UUID4_RE.fullmatch(e["request_id"]):
+                _bad(n, "the request ID is not a UUID4")
+            if verb not in VERBS or (slot is None) != (verb == "inventory") or (slot is not None and slot not in SLOTS):
+                _bad(n, "the verb or slot is invalid")
+            if not isinstance(e["fields"], dict):
+                _bad(n, "the sent fields are not an object")
+            if phase == "run" and ended:
+                _bad(n, "a request after the run's final outcome")
+            if phase == "recovery" and verb != "inventory":
+                _bad(n, "recovery sends only inventory")
+            if phase in ("stopped", "complete"):
+                _bad(n, "a request after the run ended")
+            pending = {"seq": seq, "verb": verb, "slot": slot, "request_id": e["request_id"],
+                       "outcome": None, "result": None, "sent": e}
+            next_seq += 1
+        elif event in OUTCOMES:
+            if pending is None or e["seq"] != pending["seq"]:
+                _bad(n, "an outcome with no matching unanswered send")
+            if (e["request_id"], e["verb"], e["slot"]) != (pending["request_id"], pending["verb"], pending["slot"]):
+                _bad(n, "the outcome's request ID, verb or slot differs from its send")
+            if event == "ok":
+                problem = _summary_problem(pending["verb"], e["result"], pending["sent"])
+                if problem:
+                    _bad(n, problem)
+                pending["result"] = e["result"]
+            pending["outcome"] = event
+            if phase == "run":
+                requests.append(pending)
+                ended = ended or event != "ok"
+            pending = None
+        elif event == "pass":
+            if phase != "run" or pending is not None or ended or not isinstance(e["label"], str):
+                _bad(n, "a pass line out of place")
+        elif event in ("stopped", "complete"):
+            if phase != "run" or pending is not None or (event == "complete" and ended):
+                _bad(n, f"a {event} line out of place")
+            phase = event
+        elif event == "recover":
+            if phase == "complete":
+                _bad(n, "recovery after a complete run")
+            if pending is not None:
+                if phase != "run":
+                    _bad(n, "an earlier recovery's request had no outcome")
+                requests.append(pending)  # the run's final send, left without an outcome
+                ended, pending = True, None
+            phase = "recovery"
+    if pending is not None and phase == "run":
+        requests.append(pending)
+    for r in requests:
+        r.pop("sent")
+    return requests
+
+
+def attribute(entries, resources, run_id=None):
     """Classify each registered resource against the run's journal.
 
+    The whole journal is validated first (validate_journal); a malformed one raises
+    Stop("bad_journal") and nothing is classified.
+
     owned:      its (slot, kind, ID) came back to this run in a journaled ok response.
-    attributed: not seen, but exactly one request of this run has an unknown
+    attributed: not seen, but the run's single final request has an unknown
                 outcome (the transport failed, the answer was malformed, or no
                 outcome was recorded), for the same slot, and that verb could have
                 created the kind; it is the only unseen resource of its kind in
@@ -490,30 +630,22 @@ def attribute(entries, resources):
     ambiguous:  anything else: a malformed row, an ID this run saw for another
                 slot or kind, a resource after a refused or unavailable request,
                 or any resource when the run never recorded an empty start.
-    Raises Stop("bad_journal") when the journal itself is malformed.
     """
-    try:
-        outcome = {}
-        for e in entries:
-            if "seq" in e:
-                outcome.setdefault(int(e["seq"]), {}).update({str(e["event"]): e})
-        seen, unresolved, answered_no = {}, [], []
-        for _, events in sorted(outcome.items()):
-            sent, ok = events.get("sent"), events.get("ok")
-            if ok is not None:
-                for kind, rid in _found_ids(ok["verb"], ok.get("result", {})):
-                    seen.setdefault(rid, set()).add((ok["slot"], kind))
-            elif sent is not None:
-                if ANSWERED_NO & set(events):
-                    answered_no.append(sent)
-                else:
-                    unresolved.append(sent)
-        first = next((events["ok"] for _, events in sorted(outcome.items()) if "ok" in events), None)
-        clean_start = bool(first and first["verb"] == "inventory"
-                           and (first.get("result") or {}).get("resources") == [])
-        summary_rows = [{"seq": u["seq"], "verb": u["verb"], "slot": u["slot"]} for u in unresolved]
-    except (KeyError, TypeError, ValueError, AttributeError) as err:
-        raise Stop("bad_journal", f"the journal is malformed ({err.__class__.__name__})") from None
+    if run_id is None:
+        run_id = entries[0].get("run_id") if isinstance(entries, list) and entries and isinstance(entries[0], dict) else None
+    requests = validate_journal(entries, run_id)
+    seen, unresolved, answered_no = {}, [], []
+    for r in requests:
+        if r["outcome"] == "ok":
+            for kind, rid in _found_ids(r["verb"], r["result"]):
+                seen.setdefault(rid, set()).add((r["slot"], kind))
+        elif r["outcome"] in ANSWERED_NO:
+            answered_no.append(r)
+        else:
+            unresolved.append(r)
+    first = requests[0] if requests else None
+    clean_start = bool(first and first["verb"] == "inventory" and first["outcome"] == "ok"
+                       and first["result"]["resources"] == [])
     report = []
     for row in resources:
         if not valid_row(row):
@@ -533,8 +665,9 @@ def attribute(entries, resources):
             report.append(dict(row, ownership="attributed", request_seq=makers[0]["seq"]))
         else:
             report.append(dict(row, ownership="ambiguous"))
-    return {"clean_start": clean_start, "unresolved": summary_rows,
-            "answered_no": [{"seq": a["seq"], "verb": a["verb"], "slot": a["slot"]} for a in answered_no],
+    def brief(rows):
+        return [{"seq": r["seq"], "verb": r["verb"], "slot": r["slot"]} for r in rows]
+    return {"clean_start": clean_start, "unresolved": brief(unresolved), "answered_no": brief(answered_no),
             "resources": report}
 
 
@@ -577,25 +710,26 @@ def _recover(ledger, transport, clock):
         return {"reservation": held, "verdict": "the reservation has no journal; no request was sent"}
     except ValueError:
         return {"reservation": held, "verdict": "the journal is malformed; the owner inspects on Atlantis"}
-    if not entries or entries[0].get("event") != "start" or entries[0].get("run_id") != run_id:
-        return {"reservation": held, "verdict": "the journal does not start with this run; the owner inspects"}
-    report = {"reservation": held, "events": len(entries), "stopped": [e for e in entries if e.get("event") == "stopped"]}
+    # The whole journal is validated before it is opened for append or anything is sent.
     try:
-        if transport is None:
-            report["verdict"] = "journal only; no inventory was requested"
-            report.update(attribute(entries, []))
-            return report
-        attribute(entries, [])  # a malformed journal stops recovery before anything is sent
+        journal_only = attribute(entries, [], run_id)
     except Stop as stop:
-        report["verdict"] = f"{stop.code}: {stop.detail}; the owner inspects on Atlantis"
+        return {"reservation": held, "verdict": f"{stop.code}: {stop.detail}; nothing was sent; "
+                                                "the owner inspects on Atlantis"}
+    report = {"reservation": held, "events": len(entries),
+              "stopped": [e for e in entries if e["event"] == "stopped"]}
+    if transport is None:
+        report["verdict"] = "journal only; no inventory was requested"
+        report.update(journal_only)
         return report
     ledger.open_journal(run_id)
+    ledger.record({"run_id": run_id, "event": "recover", "at": iso(clock())})
     try:
         resources = Client(transport, ledger, run_id, clock).call("inventory")["resources"]
     except Stop as stop:
         report["verdict"] = f"inventory not available ({stop.code}: {stop.detail}); the owner inspects on Atlantis"
         return report
-    report.update(attribute(entries, resources))
+    report.update(attribute(entries, resources, run_id))
     rows = report["resources"]
     if any(r["ownership"] == "ambiguous" for r in rows):
         report["verdict"] = "ambiguous ownership: no cleanup is proposed; the owner inspects on Atlantis"

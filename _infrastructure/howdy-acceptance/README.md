@@ -64,9 +64,17 @@ pointed at a socket that does not exist.
 - **Recovery.** `recover` is run by an operator. It takes the same scope lock and
   holds it while it reads, so it is refused while a run (or another recovery) is
   active, and no run can start while it reads. It recovers only the run that holds
-  the reservation, and only from the state directory that run recorded, with a
-  journal that starts with that run. A malformed journal stops it before anything
-  is sent. Otherwise it makes one read-only `inventory` request, whose rows must
+  the reservation, and only from the state directory that run recorded. Before it
+  opens the journal for append or sends anything, it validates the whole journal
+  (`validate_journal`): every line is an object for that run with exactly the
+  fields its event has; one `start` line comes first; requests are numbered 1, 2,
+  3 … with one `sent` and then at most one outcome each, with the same request ID,
+  verb and slot, one at a time; ok results have the shape the client writes (a
+  stage result names the revision that was sent); nothing of the run follows a
+  non-ok outcome or `stopped`; and after a `recover` line only inventory requests
+  appear. Only the run's final send may lack an outcome. Any other journal stops
+  recovery with nothing sent or appended. Otherwise it writes a `recover` line and
+  makes one read-only `inventory` request, whose rows must
   have one of the four kinds, a fixed slot and string fields. Each registered
   resource is:
   - *owned*: this run got its ID back in an ok answer, for the same slot and kind.

@@ -78,6 +78,36 @@ def validate_v1(raw):
     return req
 
 
+RUN_ID = "11111111-1111-4111-8111-111111111111"
+
+
+def journal_of(steps, run_id=RUN_ID, tail=()):
+    """A journal as the client writes it. Each step is (verb, slot, outcome, result); outcome None = no outcome."""
+    lines = [{"run_id": run_id, "event": "start", "sources": {}}]
+    for seq, (verb, slot, outcome, result) in enumerate(steps, 1):
+        base = {"seq": seq, "run_id": run_id, "request_id": f"00000000-0000-4000-8000-{seq:012d}",
+                "verb": verb, "slot": slot}
+        fields = {"revision": "a" * 40} if verb == "stage" else {}
+        lines.append(dict(base, event="sent", at="2026-12-22T00:00:00Z", fields=fields, request_sha256="0" * 64))
+        if outcome == "ok":
+            lines.append(dict(base, event="ok", result=result))
+        elif outcome == "unknown":
+            lines.append(dict(base, event="unknown", error="TimeoutError"))
+        elif outcome == "mismatch":
+            lines.append(dict(base, event="mismatch", exit=0, problem="x"))
+        elif outcome in ("refused", "unavailable"):
+            lines.append(dict(base, event=outcome, exit=3 if outcome == "refused" else 4, refusal="x"))
+    return lines + [dict(t, run_id=run_id) for t in tail]
+
+
+EMPTY = ("inventory", None, "ok", {"resources": []})
+IMAGE = "sha256:" + "a" * 64
+
+
+def staged(slot="w1", image=IMAGE):
+    return ("stage", slot, "ok", {"image_id": image, "revision": "a" * 40, "files_sha256": {}})
+
+
 class FakeBroker:
     """An in-memory broker with the v1 result shapes. Slots are isolated."""
 
@@ -575,18 +605,12 @@ class RecoveryTests(Harness):
         self.assertEqual({r["ownership"] for r in report["resources"]}, {"ambiguous"})
 
     def test_attribution_needs_an_empty_starting_inventory(self):
-        image = "sha256:" + "a" * 64
-        entries = [
-            {"seq": 1, "event": "sent", "verb": "inventory", "slot": None},
-            {"seq": 1, "event": "ok", "verb": "inventory", "slot": None,
-             "result": {"resources": [{"kind": "volume", "id": "v", "slot": "w2", "name": None, "role": "volume"}]}},
-            {"seq": 2, "event": "sent", "verb": "stage", "slot": "w1"},
-            {"seq": 2, "event": "unknown", "verb": "stage", "slot": "w1"},
-        ]
-        row = {"kind": "image", "id": image, "slot": "w1", "name": None, "role": "image"}
-        self.assertEqual(bc.attribute(entries, [row])["resources"][0]["ownership"], "ambiguous")
-        entries[1]["result"]["resources"] = []
-        self.assertEqual(bc.attribute(entries, [row])["resources"][0]["ownership"], "attributed")
+        other = {"kind": "volume", "id": "v", "slot": "w2", "name": None, "role": "volume"}
+        row = {"kind": "image", "id": IMAGE, "slot": "w1", "name": None, "role": "image"}
+        not_empty = journal_of([("inventory", None, "ok", {"resources": [other]}), ("stage", "w1", "unknown", None)])
+        self.assertEqual(bc.attribute(not_empty, [row])["resources"][0]["ownership"], "ambiguous")
+        empty = journal_of([EMPTY, ("stage", "w1", "unknown", None)])
+        self.assertEqual(bc.attribute(empty, [row])["resources"][0]["ownership"], "attributed")
 
     def test_owned_resources_after_a_later_stop(self):
         self.broker.peer_reachable = True
@@ -656,15 +680,10 @@ class RecoveryTests(Harness):
         self.assertEqual(report["proposed"], [])
 
     def test_an_id_seen_for_another_slot_or_kind_is_ambiguous(self):
-        image = "sha256:" + "a" * 64
-        entries = [
-            {"seq": 1, "event": "sent", "verb": "inventory", "slot": None},
-            {"seq": 1, "event": "ok", "verb": "inventory", "slot": None, "result": {"resources": []}},
-            {"seq": 2, "event": "sent", "verb": "stage", "slot": "w1"},
-            {"seq": 2, "event": "ok", "verb": "stage", "slot": "w1", "result": {"image_id": image}},
-        ]
+        entries = journal_of([EMPTY, staged("w1")])
+
         def row(slot, kind):
-            return {"kind": kind, "id": image, "slot": slot, "name": None, "role": kind}
+            return {"kind": kind, "id": IMAGE, "slot": slot, "name": None, "role": kind}
         self.assertEqual(bc.attribute(entries, [row("w1", "image")])["resources"][0]["ownership"], "owned")
         for slot, kind in (("w2", "image"), ("w1", "volume")):
             with self.subTest(slot=slot, kind=kind):
@@ -718,33 +737,34 @@ class RecoveryTests(Harness):
         self.assertIn("inventory not available", self.recover()["verdict"])
 
     def test_a_malformed_journal_fails_closed(self):
-        with self.assertRaisesRegex(bc.Stop, "journal is malformed"):
-            bc.attribute([{"seq": "x", "event": "sent"}], [])
-        with self.assertRaisesRegex(bc.Stop, "journal is malformed"):
-            bc.attribute([{"seq": 1, "event": "ok", "verb": "stage", "slot": "w1", "result": []}], [])
         self.interrupt_stage()
         run_id = self.ledger().reservation()["run_id"]
-        with open(self.state / f"{run_id}.jsonl", "a") as fh:
-            fh.write(json.dumps({"seq": 9, "event": "ok"}) + "\n")
-        before = len(self.broker.sent)
-        report = self.recover()
-        self.assertIn("journal is malformed", report["verdict"])
-        self.assertEqual(len(self.broker.sent), before, "nothing is sent for a malformed journal")
+        path = self.state / f"{run_id}.jsonl"
+        good = path.read_text()
+        for extra in ('{"seq": 9, "event": "ok"}', "5", '"text"', "null", "[1, 2]"):
+            with self.subTest(extra=extra):
+                path.write_text(good + extra + "\n")
+                before = len(self.broker.sent)
+                report = self.recover()
+                self.assertIn("journal is malformed", report["verdict"])
+                self.assertEqual(len(self.broker.sent), before, "nothing is sent for a malformed journal")
+                self.assertEqual(path.read_text(), good + extra + "\n", "nothing is appended either")
 
     def test_any_refused_or_unavailable_request_blocks_attribution(self):
-        row = {"kind": "image", "id": "sha256:" + "a" * 64, "slot": "w1", "name": None, "role": "image"}
-        entries = [
-            {"seq": 1, "event": "sent", "verb": "inventory", "slot": None},
-            {"seq": 1, "event": "ok", "verb": "inventory", "slot": None, "result": {"resources": []}},
-            {"seq": 2, "event": "sent", "verb": "stage", "slot": "w1"},
-            {"seq": 2, "event": "unknown", "verb": "stage", "slot": "w1"},
-        ]
-        self.assertEqual(bc.attribute(entries, [row])["resources"][0]["ownership"], "attributed")
+        row = {"kind": "image", "id": "sha256:" + "b" * 64, "slot": "w1", "name": None, "role": "image"}
+        self.assertEqual(bc.attribute(journal_of([EMPTY, ("stage", "w1", "unknown", None)]), [row])
+                         ["resources"][0]["ownership"], "attributed")
         for event in ("refused", "unavailable"):
             with self.subTest(event=event):
-                more = entries + [{"seq": 3, "event": "sent", "verb": "stage", "slot": "w2"},
-                                  {"seq": 3, "event": event, "verb": "stage", "slot": "w2"}]
-                self.assertEqual(bc.attribute(more, [row])["resources"][0]["ownership"], "ambiguous")
+                # Hand-checked attribution logic, bypassing the journal's one-final-outcome rule.
+                requests = [{"seq": 1, "verb": "inventory", "slot": None, "outcome": "ok",
+                             "result": {"resources": []}, "request_id": "r1"},
+                            {"seq": 2, "verb": "stage", "slot": "w2", "outcome": event, "result": None,
+                             "request_id": "r2"},
+                            {"seq": 3, "verb": "stage", "slot": "w1", "outcome": "unknown", "result": None,
+                             "request_id": "r3"}]
+                with mock.patch.object(bc, "validate_journal", return_value=requests):
+                    self.assertEqual(bc.attribute([], [row])["resources"][0]["ownership"], "ambiguous")
 
     def test_a_journal_that_is_not_the_reserved_run_reads_nothing(self):
         self.interrupt_stage()
@@ -756,8 +776,107 @@ class RecoveryTests(Harness):
             with self.subTest(changed=changed):
                 path.write_text("\n".join([json.dumps(changed)] + lines[1:]) + "\n")
                 report = self.recover()
-                self.assertIn("does not start with this run", report["verdict"])
+                self.assertIn("journal is malformed", report["verdict"])
                 self.assertEqual(len(self.broker.sent), self.sent_before)
+
+    def assert_bad(self, entries, why):
+        with self.assertRaisesRegex(bc.Stop, why):
+            bc.validate_journal(entries, RUN_ID)
+
+    def test_the_client_journal_validates(self):
+        self.interrupt_stage()
+        run_id = self.ledger().reservation()["run_id"]
+        requests = bc.validate_journal(self.journal(), run_id)
+        self.assertEqual([(r["verb"], r["outcome"]) for r in requests], [("inventory", "ok"), ("stage", "unknown")])
+        self.recover()
+        self.recover()  # recovery lines are valid journal lines for the next recovery
+        self.assertEqual(len(bc.validate_journal(self.journal(), run_id)), 2)
+
+    def test_scalar_and_non_object_lines_are_rejected(self):
+        for line in (5, "text", None, [1], True):
+            with self.subTest(line=line):
+                self.assert_bad(journal_of([EMPTY]) + [line], "not an object")
+                self.assert_bad([line] + journal_of([EMPTY])[1:], "not an object")
+
+    def test_duplicate_or_conflicting_sequence_events_are_rejected(self):
+        base = journal_of([EMPTY, staged()])
+        sent2, ok2 = base[3], base[4]
+        cases = {
+            "duplicate send": base[:4] + [sent2] + base[4:],
+            "duplicate outcome": base + [ok2],
+            "a reused number": base + [dict(sent2, request_id="00000000-0000-4000-8000-000000000099")],
+            "a skipped number": base[:3] + [dict(sent2, seq=3), dict(ok2, seq=3)],
+            "a non-integer number": base[:3] + [dict(sent2, seq="2"), dict(ok2, seq="2")],
+            "a boolean number": [base[0], dict(base[1], seq=True), dict(base[2], seq=True)],
+            "an outcome before its send": base[:3] + [ok2, sent2],
+            "two starts": base + [base[0]],
+            "a start that is not first": base[1:],
+        }
+        unknown2 = {k: v for k, v in ok2.items() if k != "result"}
+        cases["a second, conflicting outcome"] = base + [dict(unknown2, event="unknown", error="x")]
+        for label, entries in cases.items():
+            with self.subTest(label):
+                self.assert_bad(entries, "malformed")
+
+    def test_mismatched_outcome_bindings_are_rejected(self):
+        base = journal_of([EMPTY, staged()])
+        ok2 = base[4]
+        for label, changed in {
+            "request ID": dict(ok2, request_id="00000000-0000-4000-8000-000000000077"),
+            "verb": dict(ok2, verb="up"),
+            "slot": dict(ok2, slot="w2"),
+            "run": dict(ok2, run_id="22222222-2222-4222-8222-222222222222"),
+            "sequence number": dict(ok2, seq=3),
+        }.items():
+            with self.subTest(label):
+                self.assert_bad(base[:4] + [changed], "differs from its send|another run|no matching")
+        bad_revision = dict(ok2, result=dict(ok2["result"], revision="b" * 40))
+        self.assert_bad(base[:4] + [bad_revision], "another revision")
+
+    def test_a_fabricated_owned_resource_or_clean_start_is_rejected(self):
+        fabricated = {
+            "an ok with no send": journal_of([EMPTY]) + [{"seq": 2, "run_id": RUN_ID, "event": "ok", "verb": "stage",
+                                                         "slot": "w1", "request_id": "00000000-0000-4000-8000-000000000002",
+                                                         "result": {"image_id": IMAGE, "revision": "a" * 40}}],
+            "an ok after a refusal": journal_of([EMPTY, ("stage", "w1", "refused", None), staged("w2")]),
+            "a clean start after the fact": journal_of([("stage", "w1", "unknown", None), EMPTY]),
+            "a malformed ok result": journal_of([EMPTY, ("stage", "w1", "ok", {"image_id": "nope", "revision": "a" * 40})]),
+            "a non-object result": journal_of([EMPTY, ("up", "w1", "ok", [])]),
+            "inventory with a bad row": journal_of([("inventory", None, "ok", {"resources": [{"kind": "x"}]})]),
+            "an extra field": [dict(e, extra=1) if e.get("event") == "ok" else e for e in journal_of([EMPTY])],
+            "a stage sent with no slot": journal_of([EMPTY, ("stage", None, "unknown", None)]),
+            "an unknown verb": journal_of([EMPTY, ("exec", "w1", "unknown", None)]),
+            "an unknown event": journal_of([EMPTY]) + [{"run_id": RUN_ID, "event": "cleanup"}],
+            "a non-UUID request ID": [dict(e, request_id="x") if "request_id" in e else e for e in journal_of([EMPTY])],
+        }
+        for label, entries in fabricated.items():
+            with self.subTest(label):
+                self.assert_bad(entries, "malformed")
+
+    def test_only_the_final_send_may_be_unanswered(self):
+        self.assertEqual(bc.validate_journal(journal_of([EMPTY, ("stage", "w1", None, None)]), RUN_ID)[-1]["outcome"],
+                         None)
+        self.assertEqual(len(bc.validate_journal(journal_of([EMPTY, ("stage", "w1", None, None)],
+                                                            tail=[{"event": "recover", "at": "t"}]), RUN_ID)), 2)
+        for label, entries in {
+            "two unanswered sends": journal_of([EMPTY, ("stage", "w1", None, None), ("stage", "w2", None, None)]),
+            "an unanswered send then a pass": journal_of([EMPTY, ("stage", "w1", None, None)],
+                                                         tail=[{"event": "pass", "label": "x"}]),
+            "an unanswered send then stopped": journal_of([EMPTY, ("stage", "w1", None, None)],
+                                                          tail=[{"event": "stopped", "code": "x", "detail": "x"}]),
+            "a run request after recovery": journal_of([EMPTY], tail=[{"event": "recover", "at": "t"}])
+                                            + journal_of([EMPTY, staged()])[3:],
+            "a request after stopped": journal_of([EMPTY], tail=[{"event": "stopped", "code": "x", "detail": "x"}])
+                                       + journal_of([EMPTY, staged()])[3:],
+            "a recovery's unanswered inventory": journal_of([EMPTY], tail=[{"event": "recover", "at": "t"}])
+                                                  + [journal_of([EMPTY, EMPTY])[3], {"run_id": RUN_ID, "event": "recover", "at": "t"}],
+            "complete after a refusal": journal_of([EMPTY, ("stage", "w1", "refused", None)],
+                                                   tail=[{"event": "complete"}]),
+            "a pass after a refusal": journal_of([EMPTY, ("stage", "w1", "refused", None)],
+                                                 tail=[{"event": "pass", "label": "x"}]),
+        }.items():
+            with self.subTest(label):
+                self.assert_bad(entries, "malformed")
 
     def test_without_a_transport_recover_reads_the_journal_only(self):
         self.interrupt_stage()
