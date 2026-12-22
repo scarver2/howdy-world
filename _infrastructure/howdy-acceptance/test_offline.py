@@ -1,0 +1,574 @@
+# _infrastructure/howdy-acceptance/test_offline.py
+"""Offline regression tests: no Docker daemon, SSH or network is used.
+
+- Source: immutable Git object reads, inert replace refs, hash binding.
+- Broker client: the v1 lifecycle against an in-memory broker, every stop
+  condition, the reservation, and read-only recovery after an interrupted build.
+- Isolation: the Clojure, dashboard and NGINX slot projects.
+"""
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import broker_client as bc
+import isolation
+import source
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+APP = (HERE / "fixture" / "app.py").read_bytes()
+UUID4_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+VERB_FIELDS = {"stage": {"slot", "files", "revision"}, "up": {"slot", "image_id"},
+               "probe": {"slot", "target", "kind", "peer_slot"}, "stop": {"slot"}, "start": {"slot"},
+               "down": {"slot"}, "purge": {"slot"}, "inventory": set(), "status": {"slot"}}
+
+
+def git(repo, *args, env=None):
+    base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    base.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, **(env or {}))
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture",
+                           "-c", "user.email=fixture@example.invalid", *args],
+                          env=base, check=True, capture_output=True, timeout=30).stdout
+
+
+def make_repo(root):
+    """A synthetic repository with one commit per worker slot."""
+    repo = Path(root) / "repo"
+    (repo / "_infrastructure/howdy-acceptance/fixture").mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "fixture")
+    fixture = repo / "_infrastructure/howdy-acceptance/fixture"
+    (fixture / "app.py").write_bytes(APP)
+    commits = {}
+    for slot in bc.SLOTS:
+        for s in bc.SLOTS:
+            (fixture / f"marker.{s}").write_text(f"{s}-{'changed' if s == slot else 'baseline'}\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", f"worker {slot}")
+        commits[slot] = git(repo, "rev-parse", "HEAD").decode().strip()
+    return repo, commits
+
+
+def validate_v1(raw):
+    """The broker v1 framing rules a request must meet."""
+    req = json.loads(raw)
+    verb = req["verb"]
+    assert req["v"] == 1 and verb in VERB_FIELDS, req
+    allowed = {"v", "request_id", "issued_at", "verb"} | VERB_FIELDS[verb]
+    required = allowed - ({"peer_slot"} if verb == "probe" else set())
+    assert required <= set(req) <= allowed, req
+    assert UUID4_RE.fullmatch(req["request_id"]) and ISO_RE.fullmatch(req["issued_at"]), req
+    assert req.get("slot", "w1") in bc.SLOTS
+    if verb == "stage":
+        assert set(req["files"]) == {"app.py", "marker"} and re.fullmatch(r"[0-9a-f]{40}", req["revision"])
+        for value in req["files"].values():
+            base64.b64decode(value, validate=True)
+    if verb == "probe":
+        assert (req["target"] == "peer") == ("peer_slot" in req)
+    return req
+
+
+class FakeBroker:
+    """An in-memory broker with the v1 result shapes. Slots are isolated."""
+
+    def __init__(self):
+        self.sent, self.slots, self.extra = [], {}, []
+        self.fail = {}  # (verb, slot) -> callable(req) returning (code, resp) or raising
+        self.peer_reachable = False
+        self.n = 0
+
+    def _id(self):
+        self.n += 1
+        return hashlib.sha256(str(self.n).encode()).hexdigest()
+
+    def __call__(self, payload):
+        req = validate_v1(payload)
+        self.sent.append(req)
+        hook = self.fail.get((req["verb"], req.get("slot")))
+        if hook:
+            return hook(self, req)
+        result = getattr(self, "v_" + req["verb"])(req)
+        return 0, {"ok": True, "v": 1, "request_id": req["request_id"], "result": result}
+
+    def refuse(self, req, code, exit_code=3):
+        return exit_code, {"ok": False, "v": 1, "request_id": req["request_id"],
+                           "refusal": {"code": code, "message": code}}
+
+    def v_inventory(self, req):
+        rows = []
+        for slot, s in sorted(self.slots.items()):
+            for kind in ("image", "network", "volume", "container"):
+                if s.get(kind):
+                    rows.append({"kind": kind, "id": s[kind], "slot": slot, "name": None, "role": kind})
+        return {"resources": rows + self.extra}
+
+    def v_stage(self, req):
+        files = {k: base64.b64decode(v) for k, v in req["files"].items()}
+        image = "sha256:" + self._id()
+        self.slots.setdefault(req["slot"], {}).update(image=image, files=files, boots=0)
+        return {"image_id": image, "revision": req["revision"],
+                "files_sha256": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(files.items())}}
+
+    def v_up(self, req):
+        s = self.slots[req["slot"]]
+        assert s["image"] == req["image_id"]
+        s.setdefault("volume", f"cora-{req['slot']}-data")
+        s.update(container=self._id(), network=self._id(), state="running")
+        s["boots"] += 1
+        return {"containers": {"app": s["container"]}, "network": s["network"], "volume": s["volume"],
+                "state": "running"}
+
+    def v_probe(self, req):
+        target = req.get("peer_slot", req["slot"])
+        out = {"target": req["target"], "kind": req["kind"]}
+        if req["target"] == "peer" and not self.peer_reachable:
+            return dict(out, exit_code=1, output="gaierror\n" if req["kind"] == "dns" else "TimeoutError\n")
+        s = self.slots[target]
+        if s.get("state") != "running":
+            return dict(out, exit_code=1, output="ConnectionRefusedError\n")
+        marker = s["files"]["marker"].decode().strip()
+        body = {"http": f"200 howdy {target} {marker} boots={s['boots']}\n",
+                "dns": "['172.30.0.2']\n", "tcp": "connected\n"}[req["kind"]]
+        return dict(out, exit_code=0, output=body)
+
+    def v_stop(self, req):
+        self.slots[req["slot"]]["state"] = "exited"
+        return {"state": "exited"}
+
+    def v_start(self, req):
+        s = self.slots[req["slot"]]
+        s["state"] = "running"
+        s["boots"] += 1
+        return {"state": "running"}
+
+    def v_status(self, req):
+        s = self.slots[req["slot"]]
+        return {"containers": {"app": {"id": s["container"], "state": s["state"]}} if s.get("container") else {}}
+
+    def v_down(self, req):
+        s = self.slots[req["slot"]]
+        removed = [s.pop("container"), s.pop("network")]
+        s["state"] = None
+        return {"removed": removed, "retained": [s["volume"], s["image"]]}
+
+    def v_purge(self, req):
+        s = self.slots.pop(req["slot"])
+        return {"removed": [s["volume"], s["image"]]}
+
+
+class Harness(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="howdy-acc-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo, self.commits = make_repo(self.tmp)
+        self.sources = bc.load_sources(self.repo, self.commits)
+        self.state = Path(self.tmp) / "state"
+        self.broker = FakeBroker()
+        self.out = io.StringIO()
+
+    def run_client(self, transport=None):
+        return bc.run(transport or self.broker, bc.Ledger(self.state), self.sources,
+                      sleep=lambda _: None, out=self.out)
+
+    def journal(self):
+        run_id = bc.Ledger(self.state).reservation().get("run_id")
+        if run_id is None:
+            run_id = next(p.stem for p in self.state.glob("*.jsonl"))
+        return bc.Ledger(self.state).entries(run_id)
+
+
+class SourceTests(Harness):
+    def test_exports_the_commit_bytes_and_binds_them_to_blob_ids(self):
+        path = "_infrastructure/howdy-acceptance/fixture/marker.w1"
+        files, receipt = source.export(self.repo, self.commits["w1"], [path])
+        self.assertEqual(files[path], b"w1-changed\n")
+        blob = git(self.repo, "rev-parse", f"{self.commits['w1']}:{path}").decode().strip()
+        self.assertEqual(receipt["blobs"][path], blob)
+        self.assertEqual(receipt["sha256"][path], hashlib.sha256(b"w1-changed\n").hexdigest())
+        self.assertEqual(receipt["replace_refs_present"], 0)
+
+    def test_replace_refs_are_inert(self):
+        path = "_infrastructure/howdy-acceptance/fixture/marker.w1"
+        blob = git(self.repo, "rev-parse", f"{self.commits['w1']}:{path}").decode().strip()
+        evil = Path(self.tmp) / "evil"
+        evil.write_text("w1-replaced\n")
+        evil_blob = git(self.repo, "hash-object", "-w", str(evil)).decode().strip()
+        git(self.repo, "replace", blob, evil_blob)
+        # The replacement is live for ordinary Git reads...
+        self.assertEqual(git(self.repo, "show", f"{self.commits['w1']}:{path}"), b"w1-replaced\n")
+        # ...and inert here.
+        files, receipt = source.export(self.repo, self.commits["w1"], [path])
+        self.assertEqual(files[path], b"w1-changed\n")
+        self.assertEqual(receipt["replace_refs_present"], 1)
+
+    def test_a_replaced_commit_is_inert(self):
+        git(self.repo, "replace", self.commits["w1"], self.commits["w2"])
+        sources = bc.load_sources(self.repo, self.commits)
+        self.assertEqual(sources["w1"]["marker"], "w1-changed")
+
+    def test_inherited_git_environment_is_ignored(self):
+        other = Path(self.tmp) / "other"
+        git(self.tmp, "init", "-q", str(other))  # an empty repository: none of the commits exist there
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_OBJECT_DIRECTORY": str(other),
+                                          "GIT_REPLACE_REF_BASE": "refs/heads/"}):
+            files, _ = source.export(self.repo, self.commits["w1"], ["_infrastructure/howdy-acceptance/fixture/app.py"])
+        self.assertEqual(files["_infrastructure/howdy-acceptance/fixture/app.py"], APP)
+
+    def test_bytes_that_do_not_hash_to_their_id_are_refused(self):
+        real = source.git
+
+        def tampered(repo, *args):
+            data = real(repo, *args)
+            return data + b"#" if args[:2] == ("cat-file", "blob") else data
+
+        with mock.patch.object(source, "git", tampered):
+            with self.assertRaisesRegex(source.SourceError, "does not hash"):
+                source.export(self.repo, self.commits["w1"], ["_infrastructure/howdy-acceptance/fixture/app.py"])
+
+    def test_refuses_short_ids_tags_unsafe_paths_and_non_regular_files(self):
+        fixture = self.repo / "_infrastructure/howdy-acceptance/fixture"
+        os.symlink("app.py", fixture / "link")
+        (fixture / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(fixture / "run.sh", 0o755)  # nosemgrep: insecure-file-permissions -- an executable the export must refuse
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "odd files")
+        head = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        git(self.repo, "tag", "-a", "-m", "t", "t1")
+        tag = git(self.repo, "rev-parse", "t1").decode().strip()
+        for commit, path in ((head[:12], "x"), (tag, "_infrastructure/howdy-acceptance/fixture/app.py"),
+                             (head, "../etc/passwd"), (head, "_infrastructure//x"),
+                             (head, "_infrastructure/howdy-acceptance/fixture/link"),
+                             (head, "_infrastructure/howdy-acceptance/fixture/run.sh"),
+                             (head, "_infrastructure/howdy-acceptance/fixture"),
+                             (head, "_infrastructure/howdy-acceptance/fixture/missing")):
+            with self.subTest(commit=commit[:12], path=path):
+                with self.assertRaises(source.SourceError):
+                    source.export(self.repo, commit, [path])
+
+    def test_load_sources_refuses_one_commit_for_both_slots(self):
+        with self.assertRaisesRegex(bc.Stop, "different worker commits"):
+            bc.load_sources(self.repo, {"w1": self.commits["w1"], "w2": self.commits["w1"]})
+
+
+class LifecycleTests(Harness):
+    def test_full_two_slot_lifecycle(self):
+        self.assertEqual(self.run_client(), 0)
+        self.assertFalse((self.state / "reservation").exists(), "a clean run releases its reservation")
+        events = [e["event"] for e in self.journal()]
+        self.assertEqual(events[0], "start")
+        self.assertEqual(events[-1], "complete")
+        self.assertEqual(events.count("sent"), events.count("ok"))
+        verbs = [r["verb"] for r in self.broker.sent]
+        self.assertEqual(verbs[0], "inventory")
+        self.assertEqual(verbs[-1], "inventory")
+        self.assertEqual(verbs.count("stage"), 2)
+        self.assertEqual(sum(1 for r in self.broker.sent if r.get("target") == "peer"), 6)
+        self.assertEqual(self.broker.slots, {})
+        self.assertIn("PASS w1 back up on its retained volume", self.out.getvalue())
+        self.assertIn("PASS w1 serves its own marker, boots=3", self.out.getvalue())
+
+    def test_journal_never_holds_file_contents_or_probe_output(self):
+        self.run_client()
+        text = "".join(json.dumps(e) for e in self.journal())
+        self.assertNotIn(base64.b64encode(APP).decode()[:40], text)
+        self.assertNotIn("w1-changed", text)
+        self.assertNotIn("howdy w1", text)
+
+    def test_no_transport_refuses_before_reserving(self):
+        with self.assertRaisesRegex(bc.Stop, "no live transport"):
+            bc.run(None, bc.Ledger(self.state), self.sources, out=self.out)
+        self.assertFalse(self.state.exists())
+
+    def test_cli_run_has_no_transport(self):
+        argv = ["run", "--repo", str(self.repo), "--commit-w1", self.commits["w1"],
+                "--commit-w2", self.commits["w2"], "--state-dir", str(self.state)]
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(bc.main(argv), 2)
+        self.assertIn("no_transport", err.getvalue())
+        self.assertFalse(self.state.exists())
+
+
+class StopTests(Harness):
+    def assert_stopped(self, code, last_verb, last_slot=None):
+        self.assertEqual(self.run_client(), 1)
+        self.assertTrue((self.state / "reservation").exists(), "a stopped run keeps its reservation")
+        last = self.broker.sent[-1]
+        self.assertEqual((last["verb"], last.get("slot")), (last_verb, last_slot), "nothing is sent after the stop")
+        stopped = [e for e in self.journal() if e["event"] == "stopped"]
+        self.assertEqual([s["code"] for s in stopped], [code])
+        for verb in ("down", "purge"):
+            self.assertNotIn(verb, [r["verb"] for r in self.broker.sent], "no automatic cleanup")
+
+    def test_refusal(self):
+        self.broker.fail[("stage", "w2")] = lambda b, r: b.refuse(r, "base_image_mismatch")
+        self.assert_stopped("refused", "stage", "w2")
+
+    def test_unavailable(self):
+        self.broker.fail[("up", "w1")] = lambda b, r: b.refuse(r, "reconcile_required", 4)
+        self.assert_stopped("unavailable", "up", "w1")
+
+    def test_unknown_transport_outcome(self):
+        def lost(b, r):
+            raise TimeoutError("ssh timed out")
+        self.broker.fail[("stage", "w1")] = lost
+        self.assert_stopped("unknown_outcome", "stage", "w1")
+        self.assertEqual(self.journal()[-2]["event"], "unknown")
+
+    def test_response_for_another_request(self):
+        def other(b, r):
+            code, resp = 0, {"ok": True, "v": 1, "request_id": "00000000-0000-4000-8000-000000000000",
+                             "result": {"resources": []}}
+            return code, resp
+        self.broker.fail[("inventory", None)] = other
+        self.assert_stopped("response_mismatch", "inventory")
+
+    def test_exit_code_disagrees_with_ok(self):
+        self.broker.fail[("stop", "w1")] = lambda b, r: (3, {"ok": True, "v": 1, "request_id": r["request_id"],
+                                                             "result": {"state": "exited"}})
+        self.assert_stopped("response_mismatch", "stop", "w1")
+
+    def test_stage_built_other_bytes(self):
+        def wrong(b, r):
+            code, resp = 0, {"ok": True, "v": 1, "request_id": r["request_id"], "result": b.v_stage(r)}
+            resp["result"]["files_sha256"]["app.py"] = "0" * 64
+            return code, resp
+        self.broker.fail[("stage", "w1")] = wrong
+        self.assert_stopped("response_mismatch", "stage", "w1")
+
+    def test_stage_built_another_revision(self):
+        def wrong(b, r):
+            result = b.v_stage(r)
+            result["revision"] = "f" * 40
+            return 0, {"ok": True, "v": 1, "request_id": r["request_id"], "result": result}
+        self.broker.fail[("stage", "w1")] = wrong
+        self.assert_stopped("response_mismatch", "stage", "w1")
+
+    def test_a_failed_send_is_never_repeated(self):
+        real, calls = self.broker, []
+
+        def flaky(payload):
+            calls.append(json.loads(payload)["verb"])
+            if calls.count("stage") == 1 and calls[-1] == "stage":
+                raise BrokenPipeError
+            return real(payload)
+
+        self.assertEqual(self.run_client(flaky), 1)
+        self.assertEqual(calls, ["inventory", "stage"], "the run stops at the failed send")
+
+    def test_isolation_failure(self):
+        self.broker.peer_reachable = True
+        self.assert_stopped("expectation_failed", "probe", "w1")
+
+    def test_non_empty_starting_inventory(self):
+        self.broker.extra.append({"kind": "image", "id": "sha256:" + "e" * 64, "slot": "w1",
+                                  "name": None, "role": "image"})
+        self.assert_stopped("expectation_failed", "inventory")
+        self.assertEqual(len(self.broker.sent), 1)
+
+
+class ReservationTests(Harness):
+    def test_a_second_run_is_refused_while_reserved(self):
+        self.broker.fail[("stage", "w1")] = lambda b, r: b.refuse(r, "base_image_mismatch")
+        self.run_client()
+        sent = len(self.broker.sent)
+        with self.assertRaisesRegex(bc.Stop, "holds the reservation"):
+            self.run_client()
+        self.assertEqual(len(self.broker.sent), sent)
+
+    def test_concurrent_reservations_have_one_winner(self):
+        os.mkdir(self.state, 0o700)
+        barrier, results = threading.Barrier(8), []
+
+        def attempt(i):
+            ledger = bc.Ledger(self.state)
+            barrier.wait()
+            try:
+                ledger.reserve(f"run-{i}", {})
+                results.append("won")
+                ledger.close()
+            except bc.Stop:
+                results.append("refused")
+
+        threads = [threading.Thread(target=attempt, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(results), ["refused"] * 7 + ["won"])
+
+    def test_unsafe_state_directory(self):
+        os.mkdir(self.state)
+        os.chmod(self.state, 0o755)  # nosemgrep: insecure-file-permissions -- the unsafe directory the client must refuse
+        with self.assertRaisesRegex(bc.Stop, "mode 0700"):
+            self.run_client()
+        self.assertEqual(self.broker.sent, [])
+
+
+class RecoveryTests(Harness):
+    def interrupt_stage(self, slot="w1"):
+        """The broker builds and registers the image, then the transport dies before the answer."""
+        def built_then_lost(b, r):
+            b.v_stage(r)
+            raise ConnectionResetError("lost before the image ID came back")
+        self.broker.fail[("stage", slot)] = built_then_lost
+        self.assertEqual(self.run_client(), 1)
+        del self.broker.fail[("stage", slot)]
+        self.sent_before = len(self.broker.sent)
+
+    def recover(self, transport="broker"):
+        return bc.recover(bc.Ledger(self.state), self.broker if transport == "broker" else transport)
+
+    def test_interrupted_build_image_is_attributed_and_nothing_is_sent_but_inventory(self):
+        self.interrupt_stage()
+        report = self.recover()
+        self.assertEqual([r["verb"] for r in self.broker.sent[self.sent_before:]], ["inventory"])
+        self.assertTrue(report["clean_start"])
+        (row,) = report["resources"]
+        self.assertEqual((row["kind"], row["slot"], row["ownership"]), ("image", "w1", "attributed"))
+        self.assertEqual(report["proposed"], [{"verb": "down", "slot": "w1"}, {"verb": "purge", "slot": "w1"}])
+        self.assertIn("not sent", report["note"])
+        self.assertTrue((self.state / "reservation").exists(), "recover does not release the reservation")
+
+    def test_two_unseen_images_are_ambiguous(self):
+        self.interrupt_stage()
+        self.broker.extra.append({"kind": "image", "id": "sha256:" + "d" * 64, "slot": "w1",
+                                  "name": None, "role": "image"})
+        report = self.recover()
+        self.assertEqual({r["ownership"] for r in report["resources"]}, {"ambiguous"})
+        self.assertEqual(report["proposed"], [])
+
+    def test_a_resource_in_an_untouched_slot_is_ambiguous(self):
+        self.interrupt_stage()
+        self.broker.extra.append({"kind": "image", "id": "sha256:" + "c" * 64, "slot": "w2",
+                                  "name": None, "role": "image"})
+        report = self.recover()
+        by_slot = {r["slot"]: r["ownership"] for r in report["resources"]}
+        self.assertEqual(by_slot, {"w1": "attributed", "w2": "ambiguous"})
+        self.assertEqual(report["proposed"], [])
+
+    def test_no_clean_start_means_nothing_is_attributed(self):
+        def lost(b, r):
+            b.slots["w1"] = {"image": "sha256:" + "b" * 64}
+            raise TimeoutError
+        self.broker.fail[("inventory", None)] = lost
+        self.assertEqual(self.run_client(), 1)
+        del self.broker.fail[("inventory", None)]
+        report = self.recover()
+        self.assertFalse(report["clean_start"])
+        self.assertEqual({r["ownership"] for r in report["resources"]}, {"ambiguous"})
+
+    def test_attribution_needs_an_empty_starting_inventory(self):
+        image = "sha256:" + "a" * 64
+        entries = [
+            {"seq": 1, "event": "sent", "verb": "inventory", "slot": None},
+            {"seq": 1, "event": "ok", "verb": "inventory", "slot": None,
+             "result": {"resources": [{"kind": "volume", "id": "v", "slot": "w2", "name": None, "role": "volume"}]}},
+            {"seq": 2, "event": "sent", "verb": "stage", "slot": "w1"},
+            {"seq": 2, "event": "unknown", "verb": "stage", "slot": "w1"},
+        ]
+        row = {"kind": "image", "id": image, "slot": "w1", "name": None, "role": "image"}
+        self.assertEqual(bc.attribute(entries, [row])["resources"][0]["ownership"], "ambiguous")
+        entries[1]["result"]["resources"] = []
+        self.assertEqual(bc.attribute(entries, [row])["resources"][0]["ownership"], "attributed")
+
+    def test_owned_resources_after_a_later_stop(self):
+        self.broker.peer_reachable = True
+        self.run_client()
+        self.broker.peer_reachable = False
+        report = self.recover()
+        self.assertEqual({r["ownership"] for r in report["resources"]}, {"owned"})
+        self.assertEqual(len(report["proposed"]), 4)
+
+    def test_without_a_transport_recover_reads_the_journal_only(self):
+        self.interrupt_stage()
+        report = self.recover(transport=None)
+        self.assertEqual(len(self.broker.sent), self.sent_before)
+        self.assertEqual(report["unresolved"], [{"seq": 2, "verb": "stage", "slot": "w1"}])
+
+    def test_a_blocked_broker_stops_recovery(self):
+        self.interrupt_stage()
+        self.broker.fail[("inventory", None)] = lambda b, r: b.refuse(r, "reconcile_required", 4)
+        report = self.recover()
+        self.assertIn("owner inspects", report["verdict"])
+        self.assertNotIn("proposed", report)
+
+
+class IsolationTests(unittest.TestCase):
+    def configs(self):
+        return {slot: isolation.project(slot, str(ROOT)) for slot in isolation.SLOTS}
+
+    def test_slot_projects_are_isolated(self):
+        configs = self.configs()
+        for slot, config in configs.items():
+            self.assertEqual(isolation.problems(config, slot), [], slot)
+        self.assertNotEqual(configs["w1"]["name"], configs["w2"]["name"])
+
+    def test_problems_catch_pins_and_exposure(self):
+        config = self.configs()["w1"]
+        cases = {
+            "container_name": lambda c: c["services"]["clojure"].update(container_name="clojure"),
+            "fixed port": lambda c: c["services"][isolation.PROXY].update(ports=["127.0.0.1:80:80"]),
+            "every interface": lambda c: c["services"][isolation.PROXY].update(ports=["0.0.0.0::80"]),
+            "endpoint port": lambda c: c["services"]["clojure"].update(ports=["127.0.0.1::3000"]),
+            "bind": lambda c: c["services"]["dashboard"].update(volumes=["/:/host"]),
+            "name": lambda c: c.update(name="howdy-world"),
+            "external net": lambda c: c.update(networks={"default": {"external": True}}),
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                bad = json.loads(json.dumps(config))
+                change(bad)
+                self.assertTrue(isolation.problems(bad, "w1"))
+
+    def test_refuses_relative_or_incomplete_worktrees(self):
+        with self.assertRaises(ValueError):
+            isolation.project("w1", "relative/path")
+        with tempfile.TemporaryDirectory() as empty, self.assertRaises(ValueError):
+            isolation.project("w1", empty)
+        with self.assertRaises(ValueError):
+            isolation.project("w3", str(ROOT))
+
+    def test_scope_images_run_as_non_root(self):
+        # NGINX is exempt: its master needs root for port 80 and drops workers (bin/contracts/non_root.sh).
+        for context in ("clojure", "_dashboard"):
+            with self.subTest(context):
+                out = subprocess.run(["bash", "-c", 'source bin/contracts/non_root.sh && non_root_problem "$1"',
+                                      "-", f"{context}/Dockerfile"], cwd=ROOT, capture_output=True, text=True,
+                                     check=True)
+                self.assertEqual(out.stdout, "")
+
+    @unittest.skipUnless(shutil.which("docker") and subprocess.run(
+        ["docker", "compose", "version"], capture_output=True, check=False).returncode == 0,
+        "docker compose is not installed")
+    def test_compose_normalized_configs(self):
+        # Compose config is client-side; point Docker at a socket that does not exist so nothing is contacted.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("DOCKER_", "COMPOSE_"))}
+        env["DOCKER_HOST"] = "unix:///nonexistent/howdy-acceptance.sock"
+
+        def normalized(*files, cwd=ROOT):
+            argv = ["docker", "compose"] + [a for f in files for a in ("-f", f)] + ["config", "--format", "json"]
+            return json.loads(subprocess.run(argv, cwd=cwd, env=env, capture_output=True, check=True).stdout)
+
+        root = normalized("compose.yml")
+        self.assertTrue(isolation.pinned(root), "the root project pins names or ports for the scope services")
+        with tempfile.TemporaryDirectory() as tmp:
+            for slot, config in self.configs().items():
+                path = Path(tmp) / f"{slot}.json"
+                path.write_text(json.dumps(config))
+                result = normalized(str(path), cwd=tmp)
+                self.assertEqual(isolation.problems(result, slot), [], slot)
+                self.assertEqual(isolation.pinned(result), [], slot)
+
+
+if __name__ == "__main__":
+    unittest.main()

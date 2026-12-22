@@ -1,0 +1,32 @@
+# .github/workflows/howdy-acceptance.yml
+name: Howdy acceptance (offline)
+
+on:
+  pull_request:
+    paths:
+      - '_infrastructure/howdy-acceptance/**'
+      - '.github/workflows/howdy-acceptance.yml'
+      - 'compose.yml'
+      - 'clojure/**'
+      - '_dashboard/**'
+      - '_infrastructure/proxy/nginx/**'
+      - 'bin/contracts/non_root.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Offline acceptance tests (no daemon, SSH or network)
+        run: |
+          git rev-parse HEAD
+          python3 --version
+          docker compose version || true
+          python3 -B _infrastructure/howdy-acceptance/worktrees.py
+          python3 -B -m unittest discover -s _infrastructure/howdy-acceptance -p 'test_offline.py' -v
