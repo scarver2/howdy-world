@@ -202,7 +202,7 @@ class Ledger:
             text = path.read_text()
         except FileNotFoundError:
             return "absent", {}
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return "unreadable", {}
         try:
             held = json.loads(text)
@@ -467,13 +467,15 @@ def run(transport, ledger, sources, clock=time.time, sleep=time.sleep, out=sys.s
                                    "and an owner-opened G3 window are required")
     run_id = str(uuid.uuid4())
     ledger.reserve(run_id, {"created_at": iso(clock()), "commits": {s: sources[s]["commit"] for s in SLOTS}})
-    ledger.record({"run_id": run_id, "event": "start", "sources": {s: sources[s]["receipt"] for s in SLOTS}})
-    client = Client(transport, ledger, run_id, clock)
     try:
+        ledger.record({"run_id": run_id, "event": "start", "sources": {s: sources[s]["receipt"] for s in SLOTS}})
+        client = Client(transport, ledger, run_id, clock)
         Run(client, sources, sleep, out).run()
     except Stop as stop:
-        ledger.record({"run_id": run_id, "event": "stopped", "code": stop.code, "detail": stop.detail})
-        ledger.close()
+        try:
+            ledger.record({"run_id": run_id, "event": "stopped", "code": stop.code, "detail": stop.detail})
+        finally:
+            ledger.close()
         print(f"STOP {stop.code}: {stop.detail}", file=out, flush=True)
         print(f"Run {run_id} keeps its reservation. Inspect with: recover --state-dir {ledger.dir}",
               file=out, flush=True)
@@ -481,7 +483,11 @@ def run(transport, ledger, sources, clock=time.time, sleep=time.sleep, out=sys.s
     except BaseException:
         ledger.close()  # the reservation stays: an unexpected error is not a clean finish
         raise
-    ledger.record({"run_id": run_id, "event": "complete"})
+    try:
+        ledger.record({"run_id": run_id, "event": "complete"})
+    except BaseException:
+        ledger.close()  # the reservation stays: completion was not recorded
+        raise
     ledger.release()
     print(f"COMPLETE run {run_id}", file=out, flush=True)
     return 0
@@ -748,11 +754,17 @@ def _recover(ledger, transport, clock):
     report = {"reservation": held, "events": len(entries),
               "stopped": [e for e in entries if e["event"] == "stopped"]}
     if entries[-1]["event"] == "complete":
-        # The run finished and recorded an empty final inventory, but its release did not happen.
-        # Nothing is appended or sent, so this report can be repeated; releasing is the owner's step.
+        # Nothing is appended or sent for a completed run, so this report can be repeated;
+        # releasing its reservation is the owner's step.
         report.update(journal_only)
-        report["verdict"] = ("the run completed with an empty final inventory, but its reservation was "
-                             "not released; nothing was appended or sent; the owner releases it")
+        requests = validate_journal(entries, run_id)
+        last = requests[-1] if requests else None
+        if last and last["verb"] == "inventory" and last["outcome"] == "ok" and last["result"]["resources"] == []:
+            report["verdict"] = ("the run completed with an empty final inventory, but its reservation was "
+                                 "not released; nothing was appended or sent; the owner releases it")
+        else:
+            report["verdict"] = ("the journal records complete but does not end with an empty inventory; "
+                                 "nothing was appended or sent; the owner inspects on Atlantis")
         return report
     if transport is None:
         report["verdict"] = "journal only; no inventory was requested"

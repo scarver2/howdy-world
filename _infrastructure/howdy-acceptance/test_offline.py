@@ -207,6 +207,11 @@ class Harness(unittest.TestCase):
         self.broker = FakeBroker()
         self.out = io.StringIO()
 
+    def tearDown_state(self):
+        for path in (self.state, self.scope):
+            shutil.rmtree(path, ignore_errors=True)
+        self.broker = FakeBroker()
+
     def ledger(self, state=None):
         return bc.Ledger(state or self.state, self.scope)
 
@@ -279,10 +284,8 @@ class SourceTests(Harness):
     def test_a_partial_clone_never_fetches_a_missing_object(self):
         git(self.repo, "config", "uploadpack.allowFilter", "true")
         clone = Path(self.tmp) / "partial"
-        subprocess.run(["git", "clone", "-q", "--no-checkout", "--filter=blob:none",
-                        self.repo.resolve().as_uri(), str(clone)],
-                       env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-                       check=True, capture_output=True, timeout=60)
+        git(self.tmp, "-c", "protocol.file.allow=always", "clone", "-q", "--no-checkout", "--filter=blob:none",
+            self.repo.resolve().as_uri(), str(clone))
         packs = sorted((clone / ".git/objects/pack").iterdir())
         with self.assertRaises(source.SourceError):
             source.export(clone, self.commits["w1"], ["_infrastructure/howdy-acceptance/fixture/app.py"])
@@ -507,11 +510,6 @@ class StopTests(Harness):
         self.assertEqual(len(self.self_http("w1")), bc.HTTP_ATTEMPTS)
         self.assertNotIn("w1-changed", "".join(json.dumps(e) for e in self.journal()))
 
-    def tearDown_state(self):
-        for path in (self.state, self.scope):
-            shutil.rmtree(path, ignore_errors=True)
-        self.broker = FakeBroker()
-
     def test_non_empty_starting_inventory(self):
         self.broker.extra.append({"kind": "image", "id": "sha256:" + "e" * 64, "slot": "w1",
                                   "name": None, "role": "image"})
@@ -530,15 +528,15 @@ class ReservationTests(Harness):
 
     def test_an_unreadable_reservation_blocks_runs_and_is_reported(self):
         os.mkdir(self.scope, 0o700)
-        for text in ("", "{", "[1]"):
+        for text in (b"", b"{", b"[1]", b"\xff"):
             with self.subTest(text=text):
-                (self.scope / "reservation").write_text(text)
+                (self.scope / "reservation").write_bytes(text)
                 with self.assertRaisesRegex(bc.Stop, "unreadable reservation file holds the reservation"):
                     self.run_client()
                 report = bc.recover(self.ledger(), self.broker)
                 self.assertIn("unreadable", report["verdict"])
                 self.assertEqual(self.broker.sent, [])
-                self.assertEqual((self.scope / "reservation").read_text(), text)
+                self.assertEqual((self.scope / "reservation").read_bytes(), text)
 
     def test_concurrent_reservations_have_one_winner(self):
         os.mkdir(self.state, 0o700)
@@ -870,6 +868,47 @@ class RecoveryTests(Harness):
             self.assertEqual(path.read_text(), before)
         with self.assertRaisesRegex(bc.Stop, "holds the reservation"):
             self.run_client()
+
+    def test_a_complete_line_without_an_empty_final_inventory_is_not_called_complete(self):
+        with mock.patch.object(bc.Ledger, "release", lambda ledger: ledger.close()):
+            self.assertEqual(self.run_client(), 0)
+        run_id = self.ledger().reservation()["run_id"]
+        path = self.state / f"{run_id}.jsonl"
+        tail = [{"event": "complete"}]
+        row = {"kind": "image", "id": IMAGE, "slot": "w1", "name": None, "role": "image"}
+        for label, steps in {
+            "no requests": [],
+            "a non-empty final inventory": [("inventory", None, "ok", {"resources": [row]})],
+            "a stage after the empty inventory": [EMPTY, staged()],
+        }.items():
+            with self.subTest(label):
+                text = "".join(json.dumps(e, sort_keys=True) + "\n" for e in journal_of(steps, run_id, tail))
+                path.write_text(text)
+                sent = len(self.broker.sent)
+                report = bc.recover(self.ledger(), self.broker)
+                self.assertIn("does not end with an empty inventory", report["verdict"])
+                self.assertEqual(len(self.broker.sent), sent)
+                self.assertEqual(path.read_text(), text)
+
+    def test_a_failed_journal_write_releases_the_scope_lock(self):
+        real = bc.Ledger.record
+        for event in ("start", "stopped", "complete"):
+            with self.subTest(event=event):
+                self.tearDown_state()
+                if event == "stopped":
+                    self.broker.fail[("stage", "w1")] = lambda b, r: b.refuse(r, "base_image_mismatch")
+
+                def failing(ledger, entry, event=event):
+                    if entry.get("event") == event:
+                        raise OSError("disk full")
+                    return real(ledger, entry)
+                ledger = self.ledger()
+                with mock.patch.object(bc.Ledger, "record", failing):
+                    with self.assertRaises(OSError):
+                        bc.run(self.broker, ledger, self.sources, sleep=lambda _: None, out=self.out)
+                # The caller keeps `ledger` open, yet the lock is free: recovery is not refused as busy.
+                self.assertNotIn("busy", bc.recover(self.ledger())["verdict"])
+                self.assertTrue((self.scope / "reservation").exists(), "the reservation stays")
 
     def test_any_refused_or_unavailable_request_blocks_attribution(self):
         row = {"kind": "image", "id": "sha256:" + "b" * 64, "slot": "w1", "name": None, "role": "image"}
