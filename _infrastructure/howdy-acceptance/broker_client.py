@@ -746,7 +746,8 @@ def _recover(ledger, transport, clock):
     try:
         entries = ledger.entries(run_id)
     except FileNotFoundError:
-        return {"reservation": held, "verdict": "the reservation has no journal; no request was sent"}
+        return {"reservation": held, "verdict": "the reservation has no journal; requests may have been sent; "
+                                                "nothing was sent now; the owner inspects on Atlantis"}
     except OSError as exc:
         return {"reservation": held, "verdict": f"the journal exists but cannot be read ({exc.__class__.__name__}); "
                                                 "requests may have been sent; nothing was sent now; "

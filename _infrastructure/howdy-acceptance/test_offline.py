@@ -961,7 +961,11 @@ class RecoveryTests(Harness):
         self.assertEqual(len(self.broker.sent), sent)
         os.chmod(path, 0o600)
         path.unlink()
-        self.assertIn("has no journal", bc.recover(self.ledger(), self.broker)["verdict"])
+        verdict = bc.recover(self.ledger(), self.broker)["verdict"]
+        self.assertIn("has no journal", verdict)
+        self.assertIn("requests may have been sent", verdict)
+        self.assertNotIn("no request was sent", verdict)
+        self.assertEqual(len(self.broker.sent), sent, "nothing is sent for a missing journal either")
 
     def test_any_refused_or_unavailable_request_blocks_attribution(self):
         row = {"kind": "image", "id": "sha256:" + "b" * 64, "slot": "w1", "name": None, "role": "image"}
