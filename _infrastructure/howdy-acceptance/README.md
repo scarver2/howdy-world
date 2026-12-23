@@ -79,7 +79,8 @@ pointed at a socket that does not exist.
   inventory, even as the last line, is refused. Any other journal stops
   recovery with nothing sent or appended. A reservation file that exists but
   can't be read still refuses every run, and recovery reports it as unreadable
-  rather than absent. A run that recorded `complete` after an empty final
+  rather than absent. Likewise, a journal that exists but can't be read is
+  reported as unreadable (requests may have been sent), never as missing. A run that recorded `complete` after an empty final
   inventory but whose reservation was not released is reported as such, with
   nothing appended or sent; releasing it is the owner's step. A `complete` line
   that does not follow an empty inventory is reported for the owner to inspect. Without a transport (as the CLI runs it), a valid journal

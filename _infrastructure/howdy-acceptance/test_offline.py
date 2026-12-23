@@ -910,6 +910,59 @@ class RecoveryTests(Harness):
                 self.assertNotIn("busy", bc.recover(self.ledger())["verdict"])
                 self.assertTrue((self.scope / "reservation").exists(), "the reservation stays")
 
+    def test_a_failing_journal_close_still_releases_the_scope_lock(self):
+        ledger = self.ledger()
+        ledger.reserve(RUN_ID, {})
+        real = ledger.journal
+        broken = mock.Mock(closed=False)
+        broken.close.side_effect = OSError("flush failed")
+        ledger.journal = broken
+        with self.assertRaises(OSError):
+            ledger.close()
+        real.close()
+        self.assertNotIn("busy", bc.recover(self.ledger())["verdict"])
+        self.assertTrue((self.scope / "reservation").exists(), "the reservation stays")
+
+    def test_a_failing_release_still_releases_the_scope_lock(self):
+        real_unlink, real_sync = os.unlink, bc.Ledger._sync_dir
+        for where in ("unlink", "sync"):
+            with self.subTest(where=where):
+                self.tearDown_state()
+                unlinked = []
+
+                def unlink(path, *a, **k):
+                    if where == "unlink":
+                        raise OSError("read-only")
+                    real_unlink(path, *a, **k)
+                    unlinked.append(path)
+
+                def sync(path):
+                    if unlinked:
+                        raise OSError("fsync failed")
+                    return real_sync(path)
+                ledger = self.ledger()
+                with mock.patch.object(bc.os, "unlink", unlink), mock.patch.object(bc.Ledger, "_sync_dir", staticmethod(sync)):
+                    with self.assertRaises(OSError):
+                        bc.run(self.broker, ledger, self.sources, sleep=lambda _: None, out=self.out)
+                self.assertNotIn("busy", bc.recover(self.ledger())["verdict"])
+
+    def test_an_unreadable_journal_is_not_reported_as_absent(self):
+        self.interrupt_stage()
+        run_id = self.ledger().reservation()["run_id"]
+        path = self.state / f"{run_id}.jsonl"
+        os.chmod(path, 0)
+        if os.access(path, os.R_OK):
+            os.chmod(path, 0o600)
+            self.skipTest("running with privileges that ignore file modes")
+        sent = len(self.broker.sent)
+        report = bc.recover(self.ledger(), self.broker)
+        self.assertIn("cannot be read", report["verdict"])
+        self.assertNotIn("no request was sent", report["verdict"])
+        self.assertEqual(len(self.broker.sent), sent)
+        os.chmod(path, 0o600)
+        path.unlink()
+        self.assertIn("has no journal", bc.recover(self.ledger(), self.broker)["verdict"])
+
     def test_any_refused_or_unavailable_request_blocks_attribution(self):
         row = {"kind": "image", "id": "sha256:" + "b" * 64, "slot": "w1", "name": None, "role": "image"}
         self.assertEqual(bc.attribute(journal_of([EMPTY, ("stage", "w1", "unknown", None)]), [row])

@@ -226,16 +226,20 @@ class Ledger:
 
     def close(self):
         """Close the journal and drop the scope lock. A kept reservation stays."""
-        if self.journal is not None and not self.journal.closed:
-            self.journal.close()
-        if self.lock is not None:
-            os.close(self.lock)  # closing the descriptor releases the flock
-            self.lock = None
+        try:
+            if self.journal is not None and not self.journal.closed:
+                self.journal.close()
+        finally:
+            if self.lock is not None:
+                os.close(self.lock)  # closing the descriptor releases the flock
+                self.lock = None
 
     def release(self):
-        os.unlink(self.scope / "reservation")
-        self._sync_dir(self.scope)
-        self.close()
+        try:
+            os.unlink(self.scope / "reservation")
+            self._sync_dir(self.scope)
+        finally:
+            self.close()
 
 
 # ---------------------------------------------------------------------------
@@ -741,8 +745,12 @@ def _recover(ledger, transport, clock):
                                                 "directory; nothing was read or sent"}
     try:
         entries = ledger.entries(run_id)
-    except OSError:
+    except FileNotFoundError:
         return {"reservation": held, "verdict": "the reservation has no journal; no request was sent"}
+    except OSError as exc:
+        return {"reservation": held, "verdict": f"the journal exists but cannot be read ({exc.__class__.__name__}); "
+                                                "requests may have been sent; nothing was sent now; "
+                                                "the owner inspects on Atlantis"}
     except ValueError:
         return {"reservation": held, "verdict": "the journal is malformed; the owner inspects on Atlantis"}
     # The whole journal is validated before it is opened for append or anything is sent.
