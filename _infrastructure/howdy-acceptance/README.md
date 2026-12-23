@@ -1,3 +1,4 @@
+<!-- _infrastructure/howdy-acceptance/README.md -->
 # Howdy World concurrent development acceptance (offline)
 
 WO-HW-065-R1 rebuild of [#65](https://github.com/scarver2/howdy-world/pull/65)'s
@@ -25,7 +26,7 @@ pointed at a socket that does not exist.
 
 | File | Purpose |
 | --- | --- |
-| `source.py` | Reads fixture files from an approved commit. Each commit, tree and blob read is hashed and compared with its ID; replacement objects are disabled and inert; inherited `GIT_*`, config and hooks are dropped; only regular files are exported. |
+| `source.py` | Reads fixture files from an approved commit. Each commit, tree and blob read is hashed and compared with its ID; replacement objects and lazy fetching are disabled, so a partial clone's missing object is an error, never fetched; inherited `GIT_*`, config and hooks are dropped; only regular files are exported. |
 | `broker_client.py` | The lifecycle as broker v1 requests for the fixed slots `w1` and `w2`: empty starting inventory, stage each slot from its own worker commit, up, self and cross-slot probes, stop/start, down/re-up, down, purge, empty final inventory. |
 | `isolation.py` | Per-worker Compose projects for the initial scope: Clojure, the dashboard and the NGINX proxy. |
 | `fixture/` | The fixture app the broker stages, and one marker per slot. |
@@ -50,7 +51,8 @@ pointed at a socket that does not exist.
   exclusivity across accounts or hosts is the broker's and the G3 window's.
 - **Journal.** Each request is written to `<state-dir>/<run-id>.jsonl`, and
   fsynced, before it is sent, and its outcome after. File contents and probe
-  output are never written; their SHA-256 is.
+  output are never written; their SHA-256 is. That includes stop details: a
+  wrong or missing marker answer names the expected body only by its hash.
 - **Stop.** The first refusal, unavailable answer, envelope or result mismatch,
   failed expectation or unknown transport outcome stops the run. Nothing more is
   sent: no retry, no cleanup and no recovery request.
@@ -70,12 +72,18 @@ pointed at a socket that does not exist.
   fields its event has; one `start` line comes first; requests are numbered 1, 2,
   3 … (plain integers) with one `sent` and then at most one outcome each, with the
   same request number, request ID, verb and slot (strings from the fixed sets), one
-  at a time; ok results have the shape the client writes (a
-  stage result names the revision that was sent); nothing of the run follows a
+  at a time; ok results have the shape the client checks for each verb (a
+  stage result names the revision and file digests that were sent); nothing of the run follows a
   non-ok outcome or `stopped`; and after a `recover` line only inventory requests
   appear. Only the run's final send may lack an outcome; a recovery's unanswered
   inventory, even as the last line, is refused. Any other journal stops
-  recovery with nothing sent or appended. Otherwise it writes a `recover` line and
+  recovery with nothing sent or appended. A reservation file that exists but
+  can't be read still refuses every run, and recovery reports it as unreadable
+  rather than absent. A run that recorded `complete` but whose reservation was not
+  released is reported as such, with nothing appended or sent; releasing it is
+  the owner's step. Without a transport (as the CLI runs it), a valid journal
+  gives a journal-only report: no `recover` line and no inventory request. With
+  a transport supplied from code, it writes a `recover` line and
   makes one read-only `inventory` request, whose rows must
   have one of the four kinds, a fixed slot and string fields. Each registered
   resource is:
@@ -85,7 +93,9 @@ pointed at a socket that does not exist.
     (transport failure, malformed answer, or no recorded outcome), after an empty
     starting inventory, with no refused or unavailable request in the run.
   - *ambiguous*: anything else, including an ID the run saw for another slot or
-    kind, a malformed row, and any resource after a refused or unavailable request.
+    kind, a malformed row, and any unseen resource after a refused or
+    unavailable request. A resource that is *owned* stays owned after a later
+    refusal, because its ID, slot and kind came back in an ok answer.
 
   Any ambiguous resource means no cleanup is proposed. Proposed cleanup requests
   are never sent: they need separate recovery authorization.

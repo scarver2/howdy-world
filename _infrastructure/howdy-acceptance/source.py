@@ -9,6 +9,8 @@ repository's refs, replacements or configuration say.
 - Replacement objects are disabled twice: `--no-replace-objects` on every call
   and GIT_NO_REPLACE_OBJECTS=1 in its environment. A refs/replace/ entry is
   inert, and its presence is reported, not trusted.
+- Lazy fetching is disabled (`--no-lazy-fetch` and GIT_NO_LAZY_FETCH=1): in a
+  partial clone a missing object is an error, never fetched from a remote.
 - Inherited GIT_* variables, system and global config, hooks and fsmonitor are
   dropped, so the environment cannot point Git at another object store.
 - Paths are read from trees directly. Only regular files are exported:
@@ -32,12 +34,14 @@ class SourceError(RuntimeError):
 def git_env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
-               GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+               GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     return env
 
 
 def git(repo, *args):
-    argv = ["git", "--no-replace-objects", "-C", str(repo),
+    # --no-lazy-fetch: a partial clone's missing object is an error, never fetched from its remote.
+    # Git that lacks the option refuses it, so the read fails closed.
+    argv = ["git", "--no-replace-objects", "--no-lazy-fetch", "-C", str(repo),
             "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", *args]
     proc = subprocess.run(argv, env=git_env(), capture_output=True, timeout=30, check=False)
     if proc.returncode != 0:

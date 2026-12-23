@@ -87,7 +87,7 @@ def journal_of(steps, run_id=RUN_ID, tail=()):
     for seq, (verb, slot, outcome, result) in enumerate(steps, 1):
         base = {"seq": seq, "run_id": run_id, "request_id": f"00000000-0000-4000-8000-{seq:012d}",
                 "verb": verb, "slot": slot}
-        fields = {"revision": "a" * 40} if verb == "stage" else {}
+        fields = {"revision": "a" * 40, "files_sha256": {}} if verb == "stage" else {}
         lines.append(dict(base, event="sent", at="2026-12-22T00:00:00Z", fields=fields, request_sha256="0" * 64))
         if outcome == "ok":
             lines.append(dict(base, event="ok", result=result))
@@ -276,6 +276,18 @@ class SourceTests(Harness):
             files, _ = source.export(self.repo, self.commits["w1"], ["_infrastructure/howdy-acceptance/fixture/app.py"])
         self.assertEqual(files["_infrastructure/howdy-acceptance/fixture/app.py"], APP)
 
+    def test_a_partial_clone_never_fetches_a_missing_object(self):
+        git(self.repo, "config", "uploadpack.allowFilter", "true")
+        clone = Path(self.tmp) / "partial"
+        subprocess.run(["git", "clone", "-q", "--no-checkout", "--filter=blob:none",
+                        self.repo.resolve().as_uri(), str(clone)],
+                       env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                       check=True, capture_output=True, timeout=60)
+        packs = sorted((clone / ".git/objects/pack").iterdir())
+        with self.assertRaises(source.SourceError):
+            source.export(clone, self.commits["w1"], ["_infrastructure/howdy-acceptance/fixture/app.py"])
+        self.assertEqual(sorted((clone / ".git/objects/pack").iterdir()), packs, "nothing was fetched")
+
     def test_bytes_that_do_not_hash_to_their_id_are_refused(self):
         real = source.git
 
@@ -418,6 +430,43 @@ class StopTests(Harness):
         self.assertEqual(self.run_client(flaky), 1)
         self.assertEqual(calls, ["inventory", "stage"], "the run stops at the failed send")
 
+    def test_a_refusal_that_is_not_an_object_is_a_mismatch(self):
+        for refusal in (["bad"], "bad", None, {"message": "no code"}):
+            with self.subTest(refusal=refusal):
+                self.tearDown_state()
+                self.broker.fail[("stage", "w2")] = lambda b, r, f=refusal: (
+                    3, {"ok": False, "v": 1, "request_id": r["request_id"], "refusal": f})
+                self.assert_stopped("response_mismatch", "stage", "w2")
+                self.assertEqual(self.journal()[-2]["event"], "mismatch")
+
+    def test_malformed_up_and_status_results_are_mismatches(self):
+        def up_with(**change):
+            def hook(b, r):
+                result = b.v_up(r)
+                for k, v in change.items():
+                    if v is None:
+                        result.pop(k)
+                    else:
+                        result[k] = v
+                return self.ok(r, result)
+            return hook
+        cases = {
+            "up containers not an object": (("up", "w1"), up_with(containers=["bad"])),
+            "up without a state": (("up", "w1"), up_with(state=None)),
+            "status container not an object": (("status", "w2"),
+                                               lambda b, r: self.ok(r, {"containers": {"app": 1}})),
+            "status container without a state": (("status", "w2"),
+                                                 lambda b, r: self.ok(r, {"containers": {"app": {"id": "x"}}})),
+        }
+        for label, ((verb, slot), hook) in cases.items():
+            with self.subTest(label):
+                self.tearDown_state()
+                self.broker.fail[(verb, slot)] = hook
+                self.assert_stopped("response_mismatch", verb, slot)
+
+    def test_an_empty_status_is_still_valid(self):
+        self.assertIsNone(bc.check_result("status", {}, {"containers": {}}, {}))
+
     def test_isolation_failure(self):
         self.broker.peer_reachable = True
         self.assert_stopped("expectation_failed", "probe", "w1")
@@ -427,6 +476,9 @@ class StopTests(Harness):
         self.assert_stopped("wrong_identity", "probe", "w1")
         self.assertEqual(len(self.self_http("w1")), 1, "a wrong answer is never polled past")
         self.assertNotIn("w2-changed", "".join(json.dumps(e) for e in self.journal()))
+        self.assertNotIn("w1-changed", "".join(json.dumps(e) for e in self.journal()),
+                         "the expected marker is kept as a hash too")
+        self.assertNotIn("w1-changed", self.out.getvalue())
 
     def test_a_peer_identity_stops_at_once(self):
         self.on_self_http("w1", [(0, "200 howdy w2 w2-baseline boots=1\n")])
@@ -453,6 +505,7 @@ class StopTests(Harness):
         self.on_self_http("w1", [(1, "TimeoutError\n")] * bc.HTTP_ATTEMPTS)
         self.assert_stopped("expectation_failed", "probe", "w1")
         self.assertEqual(len(self.self_http("w1")), bc.HTTP_ATTEMPTS)
+        self.assertNotIn("w1-changed", "".join(json.dumps(e) for e in self.journal()))
 
     def tearDown_state(self):
         for path in (self.state, self.scope):
@@ -474,6 +527,18 @@ class ReservationTests(Harness):
         with self.assertRaisesRegex(bc.Stop, "holds the reservation"):
             self.run_client()
         self.assertEqual(len(self.broker.sent), sent)
+
+    def test_an_unreadable_reservation_blocks_runs_and_is_reported(self):
+        os.mkdir(self.scope, 0o700)
+        for text in ("", "{", "[1]"):
+            with self.subTest(text=text):
+                (self.scope / "reservation").write_text(text)
+                with self.assertRaisesRegex(bc.Stop, "unreadable reservation file holds the reservation"):
+                    self.run_client()
+                report = bc.recover(self.ledger(), self.broker)
+                self.assertIn("unreadable", report["verdict"])
+                self.assertEqual(self.broker.sent, [])
+                self.assertEqual((self.scope / "reservation").read_text(), text)
 
     def test_concurrent_reservations_have_one_winner(self):
         os.mkdir(self.state, 0o700)
@@ -791,6 +856,21 @@ class RecoveryTests(Harness):
                 self.assertEqual(len(self.broker.sent), before)
                 self.assertEqual(path.read_text(), text)
 
+    def test_a_completed_run_whose_release_was_lost_is_reported_without_sending(self):
+        with mock.patch.object(bc.Ledger, "release", lambda ledger: ledger.close()):
+            self.assertEqual(self.run_client(), 0)
+        run_id = self.ledger().reservation()["run_id"]
+        path = self.state / f"{run_id}.jsonl"
+        before, sent = path.read_text(), len(self.broker.sent)
+        for _ in range(2):  # repeatable: nothing is appended
+            report = bc.recover(self.ledger(), self.broker)
+            self.assertIn("completed", report["verdict"])
+            self.assertNotIn("proposed", report)
+            self.assertEqual(len(self.broker.sent), sent)
+            self.assertEqual(path.read_text(), before)
+        with self.assertRaisesRegex(bc.Stop, "holds the reservation"):
+            self.run_client()
+
     def test_any_refused_or_unavailable_request_blocks_attribution(self):
         row = {"kind": "image", "id": "sha256:" + "b" * 64, "slot": "w1", "name": None, "role": "image"}
         self.assertEqual(bc.attribute(journal_of([EMPTY, ("stage", "w1", "unknown", None)]), [row])
@@ -882,6 +962,17 @@ class RecoveryTests(Harness):
                 self.assert_bad(base[:3] + [dict(base[3], **change)], "verb or slot is invalid")
         bad_revision = dict(ok2, result=dict(ok2["result"], revision="b" * 40))
         self.assert_bad(base[:4] + [bad_revision], "another revision")
+        for files in ({"app.py": "0" * 64}, None):
+            with self.subTest(files_sha256=files):
+                changed = dict(ok2, result=dict(ok2["result"], files_sha256=files))
+                self.assert_bad(base[:4] + [changed], "other file bytes")
+        stopped = journal_of([EMPTY, staged(), ("stop", "w1", "ok", {"state": "exited"})])
+        self.assertEqual(len(bc.validate_journal(stopped, RUN_ID)), 3)
+        for verb, result in (("stop", {}), ("start", {"state": 1}), ("down", {"removed": [1], "retained": []}),
+                             ("purge", {}), ("status", {"containers": {"app": 1}}),
+                             ("up", {"containers": {"app": "x"}})):
+            with self.subTest(verb=verb):
+                self.assert_bad(journal_of([EMPTY, (verb, "w1", "ok", result)]), "result is malformed")
 
     def test_a_fabricated_owned_resource_or_clean_start_is_rejected(self):
         fabricated = {

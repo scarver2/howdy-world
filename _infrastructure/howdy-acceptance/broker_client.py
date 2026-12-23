@@ -174,8 +174,9 @@ class Ledger:
             try:
                 fd = os.open(self.scope / "reservation", flags, 0o600)
             except FileExistsError:
-                held = self.reservation()
-                raise Stop("reserved", f"run {held.get('run_id', '?')} holds the reservation; "
+                status, held = self.reservation_status()
+                who = f"run {held.get('run_id', '?')}" if status == "held" else "an unreadable reservation file"
+                raise Stop("reserved", f"{who} holds the reservation; "
                                        "inspect it with recover, never by deleting it") from None
             with os.fdopen(fd, "w") as fh:
                 fh.write(json.dumps(dict(meta, run_id=run_id, state_dir=str(self.dir.resolve())),
@@ -191,11 +192,23 @@ class Ledger:
             raise
 
     def reservation(self):
+        return self.reservation_status()[1]
+
+    def reservation_status(self):
+        """("absent", {}), ("unreadable", {}) or ("held", reservation). A file that exists but
+        cannot be read as an object is unreadable, not absent: it still blocks every run."""
+        path = self.scope / "reservation"
         try:
-            held = json.loads((self.scope / "reservation").read_text())
-        except (OSError, ValueError):
-            return {}
-        return held if isinstance(held, dict) else {}
+            text = path.read_text()
+        except FileNotFoundError:
+            return "absent", {}
+        except OSError:
+            return "unreadable", {}
+        try:
+            held = json.loads(text)
+        except ValueError:
+            return "unreadable", {}
+        return ("held", held) if isinstance(held, dict) else ("unreadable", {})
 
     def entries(self, run_id):
         path = self.dir / f"{run_id}.jsonl"
@@ -240,7 +253,7 @@ def check_envelope(code, resp, request_id):
         return f"exit code {code} disagrees with ok={resp['ok']}"
     if resp["ok"] and not isinstance(resp.get("result"), dict):
         return "an ok response has no result"
-    if not resp["ok"] and not isinstance((resp.get("refusal") or {}).get("code"), str):
+    if not resp["ok"] and not (isinstance(resp.get("refusal"), dict) and isinstance(resp["refusal"].get("code"), str)):
         return "a refusal has no code"
     return None
 
@@ -268,10 +281,13 @@ def check_result(verb, req, result, files):
         if result.get("files_sha256") != {k: sha256(v) for k, v in files.items()}:
             return "stage built different file bytes"
     elif verb == "up":
-        app = (result.get("containers") or {}).get("app")
+        containers = result.get("containers")
+        app = containers.get("app") if isinstance(containers, dict) else None
         if not FULL_ID_RE.fullmatch(str(app)) or not FULL_ID_RE.fullmatch(str(result.get("network"))) \
                 or not isinstance(result.get("volume"), str) or not result["volume"]:
             return "up returned malformed resource IDs"
+        if not isinstance(result.get("state"), str):
+            return "up returned no state"
     elif verb == "probe":
         if not isinstance(result.get("exit_code"), int) or not isinstance(result.get("output"), str):
             return "probe returned no exit code or output"
@@ -291,8 +307,11 @@ def check_result(verb, req, result, files):
         if not isinstance(rows, list) or not all(valid_row(r) for r in rows):
             return "inventory returned malformed resources"
     elif verb == "status":
-        if not isinstance(result.get("containers"), dict):
-            return "status returned no containers"
+        containers = result.get("containers")
+        if not isinstance(containers, dict) or not all(
+                isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("state"), str)
+                for c in containers.values()):
+            return "status returned malformed containers"
     return None
 
 
@@ -376,14 +395,16 @@ class Run:
                 if output == want:
                     self.require(True, f"{slot} serves its own marker, boots={boots}")
                     return
-                raise Stop("wrong_identity", f"{slot} answered, but not with {want!r} "
-                                             f"(answer sha256 {sha256(output.encode())})")
+                raise Stop("wrong_identity", f"{slot} answered, but not with its own marker for boots={boots} "
+                                             f"(expected sha256 {sha256(want.encode())}, "
+                                             f"answer sha256 {sha256(output.encode())})")
             if res["exit_code"] != 1 or output not in NOT_READY:
                 raise Stop("expectation_failed", f"{slot} HTTP probe failed (exit {res['exit_code']}), "
                                                  "not with a startup not-ready answer")
             if attempt + 1 < HTTP_ATTEMPTS:
                 self.sleep(2)
-        raise Stop("expectation_failed", f"{slot} never served {want!r}")
+        raise Stop("expectation_failed", f"{slot} never served its own marker for boots={boots} "
+                                         f"(expected sha256 {sha256(want.encode())})")
 
     def state(self, slot):
         app = (self.client.call("status", slot=slot)["containers"].get("app") or {})
@@ -513,11 +534,13 @@ def _summary_problem(verb, result, sent):
             return "the stage result has no full image ID"
         if result.get("revision") != sent["fields"].get("revision"):
             return "the stage result is for another revision than was sent"
-    elif verb == "up":
-        app = result.get("containers").get("app") if isinstance(result.get("containers"), dict) else None
-        if not FULL_ID_RE.fullmatch(str(app)) or not FULL_ID_RE.fullmatch(str(result.get("network"))) \
-                or not isinstance(result.get("volume"), str) or not result["volume"]:
-            return "the up result has malformed IDs"
+        if not isinstance(result.get("files_sha256"), dict) \
+                or result["files_sha256"] != sent["fields"].get("files_sha256"):
+            return "the stage result is for other file bytes than were sent"
+    elif verb in ("up", "stop", "start", "down", "purge", "status"):
+        problem = check_result(verb, sent["fields"], result, {})
+        if problem:
+            return f"the {verb} result is malformed ({problem})"
     elif verb == "probe":
         if not isinstance(result.get("exit_code"), int) or not isinstance(result.get("output_sha256"), str):
             return "the probe result is malformed"
@@ -631,7 +654,7 @@ def attribute(entries, resources, run_id=None):
                 that slot; the run began from an empty inventory; and no request
                 of the run was refused or unavailable.
     ambiguous:  anything else: a malformed row, an ID this run saw for another
-                slot or kind, a resource after a refused or unavailable request,
+                slot or kind, an unseen resource after a refused or unavailable request,
                 or any resource when the run never recorded an empty start.
     """
     if run_id is None:
@@ -700,7 +723,10 @@ def recover(ledger, transport=None, clock=time.time):
 
 
 def _recover(ledger, transport, clock):
-    held = ledger.reservation()
+    status, held = ledger.reservation_status()
+    if status == "unreadable":
+        return {"reservation": None, "verdict": "the reservation file exists but is unreadable, so every run "
+                                                "is still refused; nothing was read or sent; the owner inspects it"}
     if not held:
         return {"reservation": None, "verdict": "nothing is reserved"}
     run_id = held.get("run_id")
@@ -721,6 +747,13 @@ def _recover(ledger, transport, clock):
                                                 "the owner inspects on Atlantis"}
     report = {"reservation": held, "events": len(entries),
               "stopped": [e for e in entries if e["event"] == "stopped"]}
+    if entries[-1]["event"] == "complete":
+        # The run finished and recorded an empty final inventory, but its release did not happen.
+        # Nothing is appended or sent, so this report can be repeated; releasing is the owner's step.
+        report.update(journal_only)
+        report["verdict"] = ("the run completed with an empty final inventory, but its reservation was "
+                             "not released; nothing was appended or sent; the owner releases it")
+        return report
     if transport is None:
         report["verdict"] = "journal only; no inventory was requested"
         report.update(journal_only)
