@@ -101,3 +101,13 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual(plan["already_merged"], [104])
             with self.assertRaises(stack.Refusal):
                 stack.recovery_plan({"schema_version": 2})
+
+class RepairPlanTests(unittest.TestCase):
+    def test_guarded_repair(self):
+        plan = stack.repair_plan("feature/105", "a" * 40, "b" * 40,
+                                 "c" * 40, "b" * 40, "refs/howdy/backups/run/105")
+        self.assertIn("--force-with-lease=refs/heads/feature/105:" + "b" * 40,
+                      plan["push_command"])
+        with self.assertRaises(stack.Refusal):
+            stack.repair_plan("feature/105", "a" * 40, "b" * 40,
+                              "c" * 40, "d" * 40, "refs/howdy/backups/run/105")
