@@ -137,4 +137,4 @@ https://stancarver.com
 
 ## Selective stack merges
 
-Run `bin/github stack merge --only PR --dry-run` or `--plan=json` first. Preserve exact heads and the requested merge set. Stop on ambiguous topology, stale state, conflicts or failed verification. Never use the web merge button for selective merges. Report partial merges honestly. The current planner is read-only.
+Run `bin/github stack merge --only PR --dry-run` or `--plan=json` first. Preserve exact heads and the requested merge set. Stop on ambiguous topology, stale state, conflicts or failed verification. Never use the web merge button for selective merges. Report partial merges honestly. Review the dry-run plan before execution. Noninteractive execution requires `--yes`; possible history repair requires `--repair-branches`. Recover only from verified transaction receipts and do not automatically continue a partially failed merge.
