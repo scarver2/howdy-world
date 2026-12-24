@@ -71,6 +71,53 @@ def plan(stack, selected):
             "refusals": [], "receipt": None}
 
 
+def run_transaction(plan, adapter, receipt_path, authorized=False, repair_authorized=False):
+    """Coordinate a verified adapter. The adapter must enforce remote SHA guards.
+
+    No production adapter is enabled by the CLI until its integration tests pass.
+    """
+    if not authorized:
+        raise Refusal("Explicit transaction authorization required")
+    if plan.get("repairs") and not repair_authorized:
+        raise Refusal("Explicit branch repair authorization required")
+    receipt = {"schema_version": 1, "plan": plan, "merged": [], "pending": list(plan["merge_order"]),
+               "backup_refs": [], "events": [], "state": "preflight"}
+    adapter.validate(plan)
+    save_receipt(receipt_path, receipt)
+    def record(event, **details):
+        receipt["events"].append({"event": event, **details})
+        save_receipt(receipt_path, receipt)
+    try:
+        # Backups precede any history changes or dissolution of stack metadata.
+        receipt["backup_refs"] = adapter.backup(plan)
+        record("backups")
+        record("dissolve_intent")
+        adapter.dissolve(plan)
+        record("dissolved")
+        for number in plan["merge_order"]:
+            adapter.revalidate(number, plan)
+            record("merge_intent", number=number)
+            result = adapter.merge(number, plan)
+            if not result.get("merged"):
+                raise Refusal(f"Merge failed for #{number}")
+            receipt["merged"].append(number)
+            receipt["pending"].remove(number)
+            record("merged", number=number, sha=result.get("sha"))
+        record("repair_intent")
+        adapter.repair_and_retarget(plan, repair_authorized)
+        record("relink_intent")
+        adapter.relink(plan)
+        adapter.verify(plan)
+        receipt["state"] = "complete"
+        record("verified")
+    except Exception as exc:
+        receipt["state"] = "interrupted"
+        # Do not persist exception text, which may contain credentials.
+        record("interrupted", error_type=type(exc).__name__)
+        raise Refusal("Transaction interrupted; inspect receipt and remote state before recovery") from exc
+    return receipt
+
+
 def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
     """Return guarded commands for a proposed linear descendant repair."""
     if remote_head != old_head:
