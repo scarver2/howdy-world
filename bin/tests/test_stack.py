@@ -2,6 +2,8 @@
 # bin/tests/test_stack.py
 import importlib.util
 import pathlib
+import subprocess
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location("stack", pathlib.Path(__file__).parents[1] / "stack.py")
@@ -58,3 +60,28 @@ class PlannerTests(unittest.TestCase):
                        {"statusCheckRollup": []}, {"statusCheckRollup": [{"state": "PENDING"}]}):
             with self.assertRaises(stack.Refusal):
                 stack.validate_merge_gate(dict(remote, **change), "a" * 40, "b" * 40)
+
+class PatchTests(unittest.TestCase):
+    def test_rebased_patch_and_changed_patch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            def commit(name, content):
+                pathlib.Path(directory, name).write_text(content)
+                git("add", name)
+                git("commit", "-m", name)
+                return git("rev-parse", "HEAD")
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            base = commit("base", "base")
+            head = commit("feature", "feature")
+            git("checkout", "--detach", base)
+            new_base = commit("other", "other")
+            git("cherry-pick", head)
+            new_head = git("rev-parse", "HEAD")
+            self.assertTrue(stack.verify_surviving_patch(base, head, new_base, new_head, directory)["verified"])
+            changed = commit("feature", "changed")
+            with self.assertRaises(stack.Refusal):
+                stack.verify_surviving_patch(base, head, new_base, changed, directory)
