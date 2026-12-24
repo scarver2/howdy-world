@@ -9,4 +9,8 @@ bin/github stack merge --through 104 --plan=json
 bin/github stack merge --from 102 --to 104 --dry-run
 ```
 
-The planner reports the requested selection, proposed surviving chain, retargets and possible ancestry repairs. It records a snapshot of PR state and worktrees. Execution, transaction receipts, repair and recovery are not implemented yet. The command refuses execution.
+The planner reports the requested selection, proposed surviving chain, retargets and possible ancestry repairs. It checks exact PR identities, predecessor SHAs, the paginated open-PR inventory and selected PR merge gates. Out-of-stack dependents and mismatched snapshots are refused.
+
+The transaction coordinator records intent, completed merges, backups and interruption details in an atomic receipt. Recovery is read-only and cannot undo published merges. Receipt creation refuses to overwrite an existing transaction. The fictional #104 extraction is tested with actual local Git commits, squash, descendant rebase and patch verification using a simulated host.
+
+Production execution remains disabled until the native stack adapter, remote rules and review revalidation are verified. No live stack operation is performed by these tests.
