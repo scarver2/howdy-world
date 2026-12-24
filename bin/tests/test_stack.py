@@ -562,3 +562,178 @@ class ConstraintTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             stack.print_plan(result, quiet=True)
         self.assertIn("Refusal: Queue required", out.getvalue())
+
+
+class SingleExtractionAdapterTests(unittest.TestCase):
+    """Exercise the production-shaped adapter using actual Git and a simulated GitHub API."""
+
+    def test_interior_extraction_and_receipt_with_real_local_remote(self):
+        import json
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            repo = root / "repo"
+            origin = root / "origin.git"
+            repo.mkdir()
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+
+            def git(*args, cwd=repo):
+                return subprocess.check_output(["git", "-C", str(cwd), *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("remote", "add", "origin", str(origin))
+            git("commit", "--allow-empty", "-m", "trunk")
+            branches = {}
+            base = "main"
+            for number in range(101, 111):
+                branch = f"feature/{number}"
+                git("checkout", "-b", branch)
+                (repo / f"layer-{number}").write_text(f"layer {number}\n")
+                git("add", f"layer-{number}")
+                git("commit", "-m", f"layer {number}")
+                branches[number] = {"branch": branch, "base": base, "state": "OPEN",
+                                    "head": git("rev-parse", "HEAD")}
+                base = branch
+            git("checkout", "main")
+            git("push", "--all", "origin")
+
+            def remote_head(name):
+                return git("rev-parse", "refs/heads/" + name, cwd=origin)
+
+            initial = {n: (remote_head(p["branch"]), remote_head(p["base"])) for n, p in branches.items()}
+
+            class Host:
+                def __init__(self):
+                    self.members = list(branches)
+                    self.stack_number = 42
+                    self.writes = []
+
+                def pr(self, number):
+                    p = branches[number]
+                    head, base_sha = remote_head(p["branch"]), remote_head(p["base"])
+                    unchanged = (head, base_sha) == initial[number]
+                    return {"number": number, "headRefName": p["branch"], "headRefOid": head,
+                            "baseRefName": p["base"], "baseRefOid": base_sha,
+                            "state": p["state"], "isDraft": False, "isCrossRepository": False,
+                            "reviewDecision": "APPROVED" if unchanged else "REVIEW_REQUIRED",
+                            "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
+                            "labels": [], "author": {"login": "author"},
+                            "statusCheckRollup": [{"conclusion": "SUCCESS" if unchanged else "PENDING"}],
+                            "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
+
+                def native(self):
+                    return {"number": self.stack_number, "open": True, "base": {"ref": "main"},
+                            "pull_requests": [
+                                {"number": n, "state": "open", "merged_at": None,
+                                 "head": {"ref": branches[n]["branch"], "sha": remote_head(branches[n]["branch"])},
+                                 "base": {"ref": branches[n]["base"], "sha": remote_head(branches[n]["base"])}}
+                                for n in self.members]}
+
+                def fake(self, *args):
+                    if args[:3] == ("gh", "repo", "view"):
+                        return json.dumps({"nameWithOwner": "example/repo", "defaultBranchRef": {"name": "main"},
+                                           "deleteBranchOnMerge": False, "squashMergeAllowed": True})
+                    if args[:3] == ("gh", "pr", "view"):
+                        return json.dumps(self.pr(int(args[3])))
+                    if "graphql" in args:
+                        number = int(next(a.split("=")[1] for a in args if a.startswith("number=")))
+                        p = self.pr(number)
+                        return json.dumps({"data": {"repository": {"pullRequest": {
+                            "number": number, "headRefOid": p["headRefOid"], "baseRefOid": p["baseRefOid"],
+                            "mergeQueueEntry": None, "autoMergeRequest": None}}}})
+                    if any("/rules/branches/" in a for a in args):
+                        return ""
+                    if any("/reviews?" in a for a in args):
+                        path = next(a for a in args if "/reviews?" in a)
+                        number = int(path.split("/pulls/")[1].split("/")[0])
+                        return json.dumps({"id": number, "user": {"login": "reviewer"},
+                                           "state": "APPROVED", "commit_id": initial[number][0],
+                                           "author_association": "MEMBER"})
+                    if "--method" in args:
+                        method = args[args.index("--method") + 1]
+                        path = args[args.index("--method") + 2]
+                        self.writes.append((method, path))
+                        if path.endswith("/unstack"):
+                            self.members = []
+                            return ""
+                        if path.endswith("/merge"):
+                            number = int(path.split("/pulls/")[1].split("/")[0])
+                            p = branches[number]
+                            self.assert_expected_head(args, number)
+                            with tempfile.TemporaryDirectory() as tmp:
+                                worktree = pathlib.Path(tmp) / "merge"
+                                git("worktree", "add", "--detach", str(worktree), remote_head(p["base"]))
+                                try:
+                                    git("merge", "--squash", p["head"], cwd=worktree)
+                                    git("commit", "-m", f"squash {number}", cwd=worktree)
+                                    sha = git("rev-parse", "HEAD", cwd=worktree)
+                                    git("push", "origin", "HEAD:refs/heads/" + p["base"], cwd=worktree)
+                                finally:
+                                    git("worktree", "remove", "--force", str(worktree))
+                            p["state"], p["merge"] = "MERGED", sha
+                            return json.dumps({"merged": True, "sha": sha})
+                        if method == "PATCH":
+                            number = int(path.split("/pulls/")[1])
+                            new_base = next(a.split("=", 1)[1] for a in args if a.startswith("base="))
+                            branches[number]["base"] = new_base
+                            return json.dumps({"number": number, "base": {"ref": new_base}})
+                        if path.endswith("/stacks"):
+                            self.members = [int(a.split("=")[1]) for a in args if a.startswith("pull_requests[]=")]
+                            self.stack_number = 43
+                            return json.dumps(self.native())
+                    if any("/stacks/" in a for a in args):
+                        return json.dumps(self.native())
+                    raise AssertionError(f"Unexpected mocked command: {args}")
+
+                def assert_expected_head(self, args, number):
+                    if "sha=" + initial[number][0] not in args:
+                        raise AssertionError("Merge omitted expected head")
+
+            host = Host()
+            native = stack.discover_stack("example/repo", number=42, run=host.fake)
+            for b in native["branches"]:
+                b["remote"] = host.pr(b["pr"]["number"])
+                b["remote"]["reviews"] = [{"id": 1, "user": {"login": "reviewer"},
+                                           "state": "APPROVED", "commit_id": b["native_head"],
+                                           "author_association": "MEMBER"}]
+            config = {"defaultBranchRef": {"name": "main"}}
+            inventory = [{"number": n, "baseRefName": p["base"]} for n, p in branches.items()]
+            plan = stack.validate_snapshot(native, config, [104], inventory)
+            plan.update(repository="example/repo", stack_number=42, default_branch="main", merge_method="squash")
+            adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake)
+            # The fixture's origin is a temporary bare repository, never a live GitHub remote.
+            with patch.object(stack, "check_origin"):
+                receipt = stack.run_transaction(plan, adapter, root / "receipt.json",
+                                                authorized=True, repair_authorized=True)
+            self.assertEqual(receipt["merged"], [104])
+            self.assertEqual(receipt["state"], "complete")
+            self.assertEqual(host.members, [101, 102, 103, 105, 106, 107, 108, 109, 110])
+            self.assertEqual([p for p in host.writes if p[1].endswith("/merge")],
+                             [("PUT", "repos/example/repo/pulls/104/merge")])
+            self.assertEqual(remote_head("feature/104"), initial[104][0])
+            self.assertEqual(branches[105]["base"], "feature/103")
+            self.assertEqual(git("show", "refs/heads/feature/103:layer-104", cwd=origin), "layer 104")
+            self.assertEqual(len(receipt["backup_refs"]), 10)
+            self.assertTrue(receipt["verification"]["fresh_review_required_on_changed_heads"])
+            self.assertTrue(any(e["event"] == "repair_branch_verified" for e in receipt["events"]))
+            self.assertEqual(json.loads((root / "receipt.json").read_text()), receipt)
+
+
+class RecoveryPlanTests(unittest.TestCase):
+    def test_uncertain_published_merge_and_guarded_restore(self):
+        receipt = {"schema_version": 1, "merged": [104], "pending": [106],
+                   "plan": {"repository": "example/repo", "default_branch": "main",
+                            "before": [{"number": 105, "branch": "feature/105"}]},
+                   "events": [{"event": "merge_intent", "number": 106},
+                              {"event": "backup_created", "number": 105,
+                               "ref": "refs/howdy/backups/test/105"},
+                              {"event": "repair_branch_verified", "number": 105, "head": "a" * 40}]}
+        result = stack.recovery_plan(receipt)
+        self.assertEqual(result["unconfirmed_merge_intents"], [106])
+        self.assertEqual(result["already_merged"], [104])
+        self.assertIn("--force-with-lease=refs/heads/feature/105:" + "a" * 40,
+                      result["restore_candidates"][0]["command"])
+        self.assertEqual(result["inspection_commands"][0][:4], ["gh", "pr", "view", "105"])
