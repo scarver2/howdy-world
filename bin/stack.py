@@ -71,6 +71,27 @@ def plan(stack, selected):
             "refusals": [], "receipt": None}
 
 
+def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
+    """Return guarded commands for a proposed linear descendant repair."""
+    if remote_head != old_head:
+        raise Refusal("Remote branch moved since the snapshot")
+    for sha in (old_base, old_head, new_base):
+        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise Refusal("Repair requires full commit SHAs")
+    if not branch or branch.startswith("-") or not backup_ref.startswith("refs/howdy/backups/"):
+        raise Refusal("Invalid branch or backup reference")
+    return {
+        "branch": branch, "expected_head": old_head, "old_base": old_base,
+        "new_base": new_base, "backup_ref": backup_ref,
+        "backup_command": ["git", "update-ref", backup_ref, old_head, "0" * 40],
+        "rebase_command": ["git", "rebase", "--onto", new_base, old_base],
+        "push_command": ["git", "push", "--force-with-lease=refs/heads/" + branch + ":" + old_head,
+                         "origin", "HEAD:refs/heads/" + branch],
+        "requires": ["explicit repair authorization", "clean worktree",
+                     "verify patch identity before push"],
+    }
+
+
 def save_receipt(path, receipt):
     """Atomically persist a transaction journal outside disposable worktrees."""
     if receipt.get("schema_version") != 1:
