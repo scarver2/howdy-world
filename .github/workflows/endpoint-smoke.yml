@@ -46,7 +46,7 @@ jobs:
           grep -F '<h1>Howdy, World!</h1>' response.html
           docker image inspect "$(docker compose images -q "$SERVICE")" --format '{{.Id}}' > image.txt
           sha256sum response.html image.txt > checksums.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: smoke-${{ matrix.service }}-amd64
           path: |
