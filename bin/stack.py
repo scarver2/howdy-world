@@ -389,6 +389,10 @@ def discover_stack(repository, number=None, anchor=None, run=command):
     if type(number) is not int or number < 1:
         raise Refusal("Invalid native stack number")
     native = json.loads(stack_api(f"repos/{repository}/stacks/{number}", run=run))
+    return normalize_native_stack(native, number, anchor)
+
+
+def normalize_native_stack(native, number, anchor=None):
     if native.get("number") != number or native.get("open") is not True:
         raise Refusal("Native stack identity changed or is closed")
     trunk = native["base"]["ref"]
@@ -406,6 +410,67 @@ def discover_stack(repository, number=None, anchor=None, run=command):
     data = {"number": number, "trunk": trunk, "branches": branches}
     plan(data, [])
     return data
+
+
+def unstack_native(repository, captured, authorized=False, run=command):
+    """Dissolve only the observed stack. A partial unstack is a hard stop."""
+    if not authorized:
+        raise Refusal("Explicit unstack authorization required")
+    observed = discover_stack(repository, number=captured["number"], run=run)
+    if observed != captured:
+        raise Refusal("Native stack changed before dissolution")
+    for branch in observed["branches"]:
+        queue = queue_snapshot(repository, branch["pr"]["number"], run=run)
+        if (queue["headRefOid"] != branch["native_head"]
+                or queue["baseRefOid"] != branch["native_base"]
+                or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
+            raise Refusal("Stack member changed or is queued before dissolution")
+    response = stack_api("--method", "POST",
+                         f"repos/{repository}/stacks/{captured['number']}/unstack", run=run)
+    # GitHub returns 204 with no payload only when every member is detached.
+    if response:
+        raise Refusal("Native stack was not fully dissolved; inspect the transaction")
+    return {"dissolved": True, "stack_number": captured["number"]}
+
+
+def relink_native(repository, survivors, authorized=False, run=command):
+    """Create native grouping from the exact surviving PRs and verified refs."""
+    if not authorized:
+        raise Refusal("Explicit relink authorization required")
+    if len(survivors) < 2:
+        return {"relinked": False, "reason": "Fewer than two surviving PRs"}
+    numbers = [entry["number"] for entry in survivors]
+    if len(set(numbers)) != len(numbers) or any(type(n) is not int or n < 1 for n in numbers):
+        raise Refusal("Invalid surviving PR list")
+    prev = survivors[0]["base"]
+    previous_head = None
+    for entry in survivors:
+        if entry["base"] != prev or (previous_head is not None and entry["base_sha"] != previous_head):
+            raise Refusal("Surviving chain is non-linear")
+        remote = json.loads(run("gh", "pr", "view", str(entry["number"]),
+                                "--repo", repository, "--json",
+                                "number,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository"))
+        validate_remote(remote, entry["branch"], entry["base"])
+        if (remote["number"] != entry["number"] or remote["headRefOid"] != entry["head_sha"]
+                or remote["baseRefOid"] != entry["base_sha"]):
+            raise Refusal("Surviving PR changed before relink")
+        queue = queue_snapshot(repository, entry["number"], run=run)
+        if (queue["headRefOid"] != entry["head_sha"] or queue["baseRefOid"] != entry["base_sha"]
+                or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
+            raise Refusal("Surviving PR changed or is queued before relink")
+        prev = entry["branch"]
+        previous_head = entry["head_sha"]
+    args = ["--method", "POST", f"repos/{repository}/stacks"]
+    for number in numbers:
+        args.extend(["-F", f"pull_requests[]={number}"])
+    native = json.loads(stack_api(*args, run=run))
+    result = normalize_native_stack(native, native["number"])
+    actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"])
+              for b in result["branches"]]
+    expected = [(e["number"], e["branch"], e["base"], e["head_sha"], e["base_sha"]) for e in survivors]
+    if actual != expected:
+        raise Refusal("Relink response differs from verified surviving chain")
+    return {"relinked": True, "stack_number": result["number"], "pull_requests": numbers}
 
 
 def queue_snapshot(repository, number, run=command):
