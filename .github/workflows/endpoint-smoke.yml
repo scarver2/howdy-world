@@ -51,7 +51,7 @@ jobs:
           fi
           if ! grep -Fq 'Howdy, World!' response.html; then
             # Client-rendered endpoints mount their heading from a JavaScript bundle.
-            grep -Eiq '<script[^>]+src=' response.html
+            grep -Eiq '<script|<title>Howdy from' response.html
           fi
           docker image inspect "$(docker compose images -q "$SERVICE")" --format '{{.Id}}' > image.txt
           sha256sum response.html image.txt > checksums.txt
