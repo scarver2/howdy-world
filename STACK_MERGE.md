@@ -1,16 +1,17 @@
 <!-- STACK_MERGE.md -->
 # Selective stack merge
 
-The read-only planner uses the active `gh stack` stack. Stack order runs from trunk toward the top.
+The read-only planner uses the [GitHub Stacks REST API](https://docs.github.com/en/rest/pulls/stacks) through authenticated `gh api`. It discovers the stack from the selected PR (or the current PR for verify), or accepts an explicit `--stack-number`. Stack order runs from trunk toward the top.
 
 ```bash
 bin/github stack merge --only 104 --dry-run
 bin/github stack merge --through 104 --plan=json
 bin/github stack merge --from 102 --to 104 --dry-run
+bin/github stack verify --stack-number 42
 ```
 
-The planner reports the requested selection, proposed surviving chain, retargets and possible ancestry repairs. It checks exact PR identities, predecessor SHAs, the paginated open-PR inventory and selected PR merge gates. Out-of-stack dependents and mismatched snapshots are refused.
+The planner reports the requested selection, proposed surviving chain, retargets and possible ancestry repairs. It checks exact PR identities, predecessor SHAs, the paginated open-PR inventory and selected PR merge gates, including trusted independent approval on the exact head. It queries queue and auto-merge state before accepting the snapshot. Out-of-stack dependents and mismatched snapshots are refused.
 
 The transaction coordinator records intent, completed merges, backups and interruption details in an atomic receipt. Recovery is read-only and cannot undo published merges. Receipt creation refuses to overwrite an existing transaction. The fictional #104 extraction is tested with actual local Git commits, squash, descendant rebase and patch verification using a simulated host. A separate disposable bare remote test exercises the repair helper’s actual detached-worktree rebase, patch verification, backup ref, and exact force-with-lease push.
 
-Production execution remains disabled until the native stack adapter, remote rules and review revalidation are verified. No live stack operation is performed by these tests.
+Production execution remains disabled until native stack mutations, remote rules and review revalidation are verified. The read-only discovery tests use mocked API data. No live stack operation is performed by these tests.
