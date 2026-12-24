@@ -149,6 +149,71 @@ def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
     }
 
 
+def git_at(repository, *args):
+    """Run Git without exposing remote URLs or command output in failures."""
+    result = subprocess.run(["git", "-C", str(repository), *args], capture_output=True,
+                            text=True, check=False)
+    if result.returncode:
+        raise Refusal(f"Git {args[0]} failed; inspect the repository before continuing")
+    return result.stdout.strip()
+
+
+def remote_branch_head(repository, branch):
+    ref = "refs/heads/" + branch
+    git_at(repository, "check-ref-format", ref)
+    rows = git_at(repository, "ls-remote", "--exit-code", "--heads", "origin", ref).splitlines()
+    if len(rows) != 1:
+        raise Refusal("Expected exactly one remote branch")
+    sha, observed_ref = rows[0].split()
+    if observed_ref != ref:
+        raise Refusal("Remote branch identity differs from requested ref")
+    return sha
+
+
+def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_base,
+                  backup_ref, authorized=False):
+    """Repair one descendant in a disposable worktree and push with an exact lease.
+
+    The caller owns the transaction receipt, topology and review revalidation.
+    A failed comparison or push leaves the backup ref available.
+    """
+    if not authorized:
+        raise Refusal("Explicit branch repair authorization required")
+    if branch in {"main", "master"} or branch == new_base_branch:
+        raise Refusal("Refusing to rewrite trunk or replacement base")
+    remote_head = remote_branch_head(repository, branch)
+    proposal = repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref)
+    git_at(repository, "check-ref-format", backup_ref)
+    if remote_branch_head(repository, new_base_branch) != new_base:
+        raise Refusal("Replacement base changed")
+    if git_at(repository, "status", "--porcelain"):
+        raise Refusal("Current worktree is dirty")
+    affected = "branch refs/heads/" + branch
+    if affected in git_at(repository, "worktree", "list", "--porcelain").splitlines():
+        raise Refusal("Repair branch is checked out in a worktree")
+    git_at(repository, "merge-base", "--is-ancestor", old_base, old_head)
+    git_at(repository, "cat-file", "-e", new_base + "^{commit}")
+    git_at(repository, *proposal["backup_command"][1:])
+    with tempfile.TemporaryDirectory(prefix="howdy-stack-repair-") as directory:
+        worktree = Path(directory) / "checkout"
+        git_at(repository, "worktree", "add", "--detach", str(worktree), old_head)
+        try:
+            git_at(worktree, *proposal["rebase_command"][1:])
+            result_head = git_at(worktree, "rev-parse", "HEAD")
+            verification = verify_surviving_patch(old_base, old_head, new_base,
+                                                  result_head, worktree)
+            if (remote_branch_head(worktree, branch) != old_head
+                    or remote_branch_head(worktree, new_base_branch) != new_base):
+                raise Refusal("Remote head or replacement base changed during repair")
+            git_at(worktree, *proposal["push_command"][1:])
+            if remote_branch_head(worktree, branch) != result_head:
+                raise Refusal("Remote branch differs after guarded push")
+            return {**verification, "backup_ref": backup_ref, "head": result_head}
+        finally:
+            # Remove only the disposable worktree created by this invocation.
+            git_at(repository, "worktree", "remove", "--force", str(worktree))
+
+
 def save_receipt(path, receipt, create=False):
     """Atomically persist a transaction journal outside disposable worktrees."""
     if receipt.get("schema_version") != 1:
@@ -197,7 +262,7 @@ def patch_identity(base, head, cwd=None):
             raise Refusal("Patch comparison requires full commit SHAs")
     diff = subprocess.run(["git", "diff", "--binary", "--full-index", base, head, "--"],
                           cwd=cwd, capture_output=True, check=True).stdout
-    result = subprocess.run(["git", "patch-id", "--stable"], input=diff,
+    result = subprocess.run(["git", "patch-id", "--verbatim"], input=diff,
                             capture_output=True, check=True).stdout.split()
     if not result:
         raise Refusal("Cannot verify an empty patch")
