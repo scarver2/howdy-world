@@ -144,3 +144,131 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(receipt["pending"], [105, 106])
             self.assertEqual(receipt["state"], "interrupted")
             self.assertEqual(adapter.calls, [104, 105])
+
+
+class SnapshotTests(unittest.TestCase):
+    setUp = PlannerTests.setUp
+
+    def test_snapshot_checks_topology_and_gates(self):
+        repository = {"defaultBranchRef": {"name": "main"}}
+        previous = "0" * 40
+        inventory = []
+        for i, branch in enumerate(self.stack["branches"], 1):
+            head = str(i) * 40
+            branch["remote"] = dict(number=branch["pr"]["number"],
+                                    headRefName=branch["name"], baseRefName=branch["base"],
+                                    headRefOid=head, baseRefOid=previous, state="OPEN",
+                                    reviewDecision="APPROVED", mergeStateStatus="CLEAN",
+                                    mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}])
+            inventory.append(dict(number=branch["pr"]["number"], baseRefName=branch["base"]))
+            previous = head
+        result = stack.validate_snapshot(self.stack, repository, [104], inventory)
+        self.assertEqual(result["refusals"], [])
+        with self.assertRaises(stack.Refusal):
+            stack.validate_snapshot(self.stack, repository, [104],
+                                    inventory + [{"number": 999, "baseRefName": "feature/104"}])
+        with self.assertRaises(stack.Refusal):
+            stack.validate_snapshot(self.stack, repository, [104], inventory[:-1])
+        remote = self.stack["branches"][3]["remote"]
+        remote["reviewDecision"] = "REVIEW_REQUIRED"
+        result = stack.validate_snapshot(self.stack, repository, [104], inventory)
+        self.assertEqual(len(result["refusals"]), 1)
+        remote["baseRefOid"] = "9" * 40
+        with self.assertRaises(stack.Refusal):
+            stack.validate_snapshot(self.stack, repository, [104], inventory)
+
+
+class InteriorExtractionTests(unittest.TestCase):
+    """Exercise the fictional #104 extraction with real local commits and a fake host."""
+
+    def test_squash_interior_and_verify_survivors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git("init", "-b", "main")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("commit", "--allow-empty", "-m", "trunk")
+            data = {"trunk": "main", "branches": []}
+            heads = {}
+            bases = {}
+            parent = "main"
+            for number in range(101, 111):
+                name = f"feature/{number}"
+                bases[number] = git("rev-parse", parent)
+                git("checkout", "-b", name)
+                (repo / f"feature-{number}").write_text(f"feature {number}\n")
+                git("add", f"feature-{number}")
+                git("commit", "-m", f"feature {number}")
+                heads[number] = git("rev-parse", "HEAD")
+                data["branches"].append({"name": name, "base": parent,
+                                         "pr": {"number": number, "state": "OPEN"}})
+                parent = name
+            plan = stack.plan(data, [104])
+            class Adapter:
+                def __init__(self):
+                    self.metadata = list(range(101, 111))
+                    self.repaired = {}
+                def validate(self, plan):
+                    for number in heads:
+                        if git("rev-parse", f"feature/{number}") != heads[number]:
+                            raise stack.Refusal("Fixture head changed")
+                def backup(self, plan):
+                    refs = []
+                    for number, head in heads.items():
+                        ref = f"refs/howdy/backups/test/{number}"
+                        git("update-ref", ref, head, "0" * 40)
+                        refs.append(ref)
+                    return refs
+                def dissolve(self, plan):
+                    self.metadata = []
+                def revalidate(self, number, plan):
+                    if number != 104 or git("rev-parse", "feature/104") != heads[104]:
+                        raise stack.Refusal("Unexpected merge target")
+                    if git("rev-parse", "feature/103") != bases[104]:
+                        raise stack.Refusal("Unexpected merge base")
+                def merge(self, number, plan):
+                    git("checkout", "feature/103")
+                    git("merge", "--squash", f"feature/{number}")
+                    git("commit", "-m", "squash 104")
+                    return {"merged": True, "sha": git("rev-parse", "HEAD")}
+                def repair_and_retarget(self, plan, authorized):
+                    if not authorized:
+                        raise stack.Refusal("Repair not authorized")
+                    for number in range(105, 111):
+                        branch = f"feature/{number}"
+                        parent = "feature/103" if number == 105 else f"feature/{number - 1}"
+                        new_base = git("rev-parse", parent)
+                        git("checkout", branch)
+                        git("rebase", "--onto", new_base, bases[number])
+                        new_head = git("rev-parse", "HEAD")
+                        self.repaired[number] = stack.verify_surviving_patch(
+                            bases[number], heads[number], new_base, new_head, repo)
+                def relink(self, plan):
+                    self.metadata = [entry["number"] for entry in plan["after"]]
+                def verify(self, plan):
+                    if self.metadata != [101, 102, 103, 105, 106, 107, 108, 109, 110]:
+                        raise stack.Refusal("Unexpected survivors")
+                    if len(self.repaired) != 6:
+                        raise stack.Refusal("Missing verification")
+                    for entry in plan["after"]:
+                        git("merge-base", "--is-ancestor", entry["base"], entry["branch"])
+            adapter = Adapter()
+            receipt_path = root / "receipt.json"
+            receipt = stack.run_transaction(plan, adapter, receipt_path,
+                                            authorized=True, repair_authorized=True)
+            self.assertEqual(receipt["merged"], [104])
+            self.assertEqual(receipt["pending"], [])
+            self.assertEqual(receipt["state"], "complete")
+            self.assertEqual(git("rev-parse", "feature/104"), heads[104])
+            self.assertEqual(git("rev-parse", "refs/howdy/backups/test/105"), heads[105])
+            self.assertEqual(git("show", "feature/103:feature-104"), "feature 104")
+            self.assertEqual(git("rev-parse", "feature/101"), heads[101])
+            self.assertEqual(git("rev-parse", "feature/102"), heads[102])
+            self.assertTrue(all(v["verified"] for v in adapter.repaired.values()))
+            with self.assertRaises(stack.Refusal):
+                stack.save_receipt(receipt_path, {"schema_version": 1}, create=True)
