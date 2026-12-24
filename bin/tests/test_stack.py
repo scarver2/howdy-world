@@ -568,6 +568,15 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     """Exercise the production-shaped adapter using actual Git and a simulated GitHub API."""
 
     def test_interior_extraction_and_receipt_with_real_local_remote(self):
+        self.exercise(104, "squash")
+
+    def test_bottom_extraction_with_merge_commit(self):
+        self.exercise(101, "merge")
+
+    def test_top_extraction_with_rebase(self):
+        self.exercise(110, "rebase")
+
+    def exercise(self, selected, merge_method):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -635,7 +644,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                 def fake(self, *args):
                     if args[:3] == ("gh", "repo", "view"):
                         return json.dumps({"nameWithOwner": "example/repo", "defaultBranchRef": {"name": "main"},
-                                           "deleteBranchOnMerge": False, "squashMergeAllowed": True})
+                                           "deleteBranchOnMerge": False, "squashMergeAllowed": True,
+                                           "mergeCommitAllowed": True, "rebaseMergeAllowed": True})
                     if args[:3] == ("gh", "pr", "view"):
                         return json.dumps(self.pr(int(args[3])))
                     if "graphql" in args:
@@ -667,8 +677,14 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                 worktree = pathlib.Path(tmp) / "merge"
                                 git("worktree", "add", "--detach", str(worktree), remote_head(p["base"]))
                                 try:
-                                    git("merge", "--squash", p["head"], cwd=worktree)
-                                    git("commit", "-m", f"squash {number}", cwd=worktree)
+                                    if merge_method == "merge":
+                                        git("merge", "--no-ff", "-m", f"merge {number}", p["head"], cwd=worktree)
+                                    elif merge_method == "rebase":
+                                        git("cherry-pick", "--no-commit", p["head"], cwd=worktree)
+                                        git("commit", "-m", f"rebased {number}", cwd=worktree)
+                                    else:
+                                        git("merge", "--squash", p["head"], cwd=worktree)
+                                        git("commit", "-m", f"squash {number}", cwd=worktree)
                                     sha = git("rev-parse", "HEAD", cwd=worktree)
                                     git("push", "origin", "HEAD:refs/heads/" + p["base"], cwd=worktree)
                                 finally:
@@ -701,24 +717,30 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                            "author_association": "MEMBER"}]
             config = {"defaultBranchRef": {"name": "main"}}
             inventory = [{"number": n, "baseRefName": p["base"]} for n, p in branches.items()]
-            plan = stack.validate_snapshot(native, config, [104], inventory)
-            plan.update(repository="example/repo", stack_number=42, default_branch="main", merge_method="squash")
+            plan = stack.validate_snapshot(native, config, [selected], inventory)
+            plan.update(repository="example/repo", stack_number=42, default_branch="main", merge_method=merge_method)
             adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake)
             # The fixture's origin is a temporary bare repository, never a live GitHub remote.
             with patch.object(stack, "check_origin"):
                 receipt = stack.run_transaction(plan, adapter, root / "receipt.json",
                                                 authorized=True, repair_authorized=True)
-            self.assertEqual(receipt["merged"], [104])
+            self.assertEqual(receipt["merged"], [selected])
             self.assertEqual(receipt["state"], "complete")
-            self.assertEqual(host.members, [101, 102, 103, 105, 106, 107, 108, 109, 110])
+            self.assertEqual(host.members, [n for n in range(101, 111) if n != selected])
             self.assertEqual([p for p in host.writes if p[1].endswith("/merge")],
-                             [("PUT", "repos/example/repo/pulls/104/merge")])
-            self.assertEqual(remote_head("feature/104"), initial[104][0])
-            self.assertEqual(branches[105]["base"], "feature/103")
-            self.assertEqual(git("show", "refs/heads/feature/103:layer-104", cwd=origin), "layer 104")
+                             [("PUT", f"repos/example/repo/pulls/{selected}/merge")])
+            self.assertEqual(remote_head(f"feature/{selected}"), initial[selected][0])
+            parent = "main" if selected == 101 else f"feature/{selected - 1}"
+            if selected < 110:
+                self.assertEqual(branches[selected + 1]["base"], parent)
+            self.assertEqual(git("show", f"refs/heads/{parent}:layer-{selected}", cwd=origin),
+                             f"layer {selected}")
             self.assertEqual(len(receipt["backup_refs"]), 10)
             self.assertTrue(receipt["verification"]["fresh_review_required_on_changed_heads"])
-            self.assertTrue(any(e["event"] == "repair_branch_verified" for e in receipt["events"]))
+            if selected < 110 and merge_method == "squash":
+                self.assertTrue(any(e["event"] == "repair_branch_verified" for e in receipt["events"]))
+            if selected == 110:
+                self.assertFalse(any(e["event"] == "repair_branch_verified" for e in receipt["events"]))
             self.assertEqual(json.loads((root / "receipt.json").read_text()), receipt)
 
 
@@ -737,3 +759,111 @@ class RecoveryPlanTests(unittest.TestCase):
         self.assertIn("--force-with-lease=refs/heads/feature/105:" + "a" * 40,
                       result["restore_candidates"][0]["command"])
         self.assertEqual(result["inspection_commands"][0][:4], ["gh", "pr", "view", "105"])
+
+
+class StagedSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.trunk = "main"
+        self.rows = []
+        self.context = {}
+        base = self.trunk
+        base_sha = "0" * 40
+        for number in range(101, 105):
+            branch = f"feature/{number}"
+            head = str(number - 100) * 40
+            self.rows.append({"number": number, "branch": branch, "base": base})
+            self.context[number] = (branch, base, head, base_sha)
+            base, base_sha = branch, head
+        self.method = "squash"
+        self.stack_number = 42
+        self.fresh = False
+        self.calls = []
+
+    def make_plan(self, selected, rows):
+        data = {"trunk": self.trunk, "branches": [
+            {"name": e["branch"], "base": e["base"], "pr": {"number": e["number"], "state": "OPEN"}}
+            for e in rows]}
+        result = stack.plan(data, selected)
+        result.update(repository="example/repo", default_branch=self.trunk,
+                      stack_number=self.stack_number, merge_method=self.method)
+        stamp = "2026-12-24T22:00:02Z" if self.fresh else "2026-12-24T21:00:00Z"
+        result["remote_snapshot"] = []
+        for e in rows:
+            n = e["number"]
+            branch, base, head, base_sha = self.context[n]
+            result["remote_snapshot"].append({
+                "number": n, "headRefName": branch, "baseRefName": base,
+                "headRefOid": head, "baseRefOid": base_sha, "state": "OPEN",
+                "reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
+                "author": {"login": "author"}, "labels": [],
+                "reviews": [{"id": n, "user": {"login": "reviewer"}, "commit_id": head,
+                             "state": "APPROVED", "author_association": "MEMBER", "submitted_at": stamp}],
+                "statusCheckRollup": [{"conclusion": "SUCCESS", "completedAt": stamp}],
+            })
+        return result
+
+    def test_stage_plan_contiguous_and_noncontiguous(self):
+        through = self.make_plan(stack.select([101, 102, 103, 104], through=103), self.rows)
+        self.assertEqual([s["configured_base"] for s in through["stages"]], ["main", "main", "main"])
+        bounded = self.make_plan(stack.select([101, 102, 103, 104], start=102, end=103), self.rows)
+        self.assertEqual([s["configured_base"] for s in bounded["stages"]], ["feature/101", "feature/101"])
+        only = self.make_plan([102, 104], self.rows)
+        self.assertEqual([s["number"] for s in only["stages"]], [102, 104])
+        self.assertEqual([s["configured_base"] for s in only["stages"]], ["feature/101", "feature/103"])
+        self.assertEqual([e["number"] for e in only["stages"][-1]["after"]], [101, 103])
+
+    def exercise(self, fresh):
+        import json
+        from unittest.mock import patch
+        root_plan = self.make_plan([101, 102], self.rows)
+        current_rows = list(self.rows)
+
+        def capture(number, stack_number):
+            self.assertEqual(stack_number, self.stack_number)
+            return self.make_plan([number], current_rows)
+
+        def execute(stage, adapter, receipt_path, **kwargs):
+            nonlocal current_rows
+            number = stage["selected"][0]
+            self.calls.append(number)
+            current_rows = stage["after"]
+            base_sha = "a" * 40
+            verified = []
+            for i, entry in enumerate(current_rows, 1):
+                head = chr(ord("a") + i) * 40
+                self.context[entry["number"]] = (entry["branch"], entry["base"], head, base_sha)
+                verified.append({"number": entry["number"], "head": head, "base": base_sha})
+                base_sha = head
+            self.stack_number += 1
+            self.fresh = fresh
+            return {"schema_version": 1, "state": "complete", "merged": [number],
+                    "completed_at": "2026-12-24T22:00:01+00:00",
+                    "relink_result": {"stack_number": self.stack_number},
+                    "verification": {"survivors": verified}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            receipt_path = pathlib.Path(directory) / "receipt.json"
+            with patch.object(stack, "run_transaction", side_effect=execute):
+                if fresh:
+                    result = stack.run_staged_transaction(root_plan, capture, lambda *a: None,
+                                                          receipt_path, authorized=True,
+                                                          repair_authorized=True)
+                    self.assertEqual(result["merged"], [101, 102])
+                    self.assertEqual(result["pending"], [])
+                    self.assertEqual(self.calls, [101, 102])
+                else:
+                    with self.assertRaises(stack.Refusal):
+                        stack.run_staged_transaction(root_plan, capture, lambda *a: None,
+                                                     receipt_path, authorized=True,
+                                                     repair_authorized=True)
+                    result = json.loads(receipt_path.read_text())
+                    self.assertEqual(result["merged"], [101])
+                    self.assertEqual(result["pending"], [102])
+                    self.assertEqual(result["state"], "interrupted")
+                    self.assertEqual(self.calls, [101])
+
+    def test_second_stage_refuses_stale_review_and_checks(self):
+        self.exercise(False)
+
+    def test_second_stage_rechecks_fresh_review_and_checks(self):
+        self.exercise(True)
