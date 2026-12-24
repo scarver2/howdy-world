@@ -1,0 +1,27 @@
+# .github/workflows/temporary-inertia-bundle.yml
+name: Verify Inertia bundle
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Generate lock
+        run: |
+          docker run --rm -v "$PWD/javascript-inertia:/app" -w /app node:24.24.0-alpine3.25 npm install --package-lock-only --ignore-scripts
+          base64 -w0 javascript-inertia/package-lock.json
+          echo
+      - name: Build and render
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f inertia-check || true' EXIT
+          docker build -t inertia-check javascript-inertia
+          docker run -d --name inertia-check -p 127.0.0.1:13000:3000 inertia-check
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:13000/javascript-inertia/ >/dev/null; then break; fi
+            sleep 2
+          done
+          google-chrome --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=10000 --dump-dom http://127.0.0.1:13000/javascript-inertia/ | grep -F '<h1>Howdy, World!</h1>'
