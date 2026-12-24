@@ -1,0 +1,15 @@
+# .github/workflows/temporary-passenger-lock.yml
+name: Generate Passenger lock
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Generate lockfile
+        run: |
+          docker run --rm -v "$PWD/ruby-passenger:/app" -w /app ruby:4.0.10-slim sh -c "gem install bundler -v 4.1.0 --no-document && bundle lock --add-platform x86_64-linux aarch64-linux"
+          base64 -w0 ruby-passenger/Gemfile.lock
+          echo
