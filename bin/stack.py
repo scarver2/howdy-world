@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote
 
 
 class Refusal(Exception):
@@ -321,6 +322,10 @@ def validate_merge_gate(remote, expected_head, expected_base):
                                  (remote.get("author") or {}).get("login") or "",
                                  expected_head):
         raise Refusal("No independent approval on the exact head")
+    labels = {label["name"].casefold().replace("_", "-").replace(" ", "-")
+              for label in remote.get("labels", [])}
+    if labels & {"hold", "held", "do-not-merge", "blocked", "merge-hold"}:
+        raise Refusal("PR has a hold label")
     checks = remote.get("statusCheckRollup") or []
     if not checks or any(
         (check.get("conclusion") or check.get("state")) != "SUCCESS"
@@ -503,30 +508,90 @@ def review_snapshot(repository, number, run=command):
     return [json.loads(row) for row in rows.splitlines()]
 
 
+REMOTE_FIELDS = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
+                 "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,"
+                 "statusCheckRollup,author,labels")
+
+
+def remote_pr(repository, number, run=command):
+    remote = json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
+                            "--json", REMOTE_FIELDS))
+    if remote.get("number") != number:
+        raise Refusal("Unexpected PR identity")
+    queue = queue_snapshot(repository, number, run=run)
+    if (queue["headRefOid"] != remote["headRefOid"]
+            or queue["baseRefOid"] != remote["baseRefOid"]):
+        raise Refusal("PR SHA changed during queue inspection")
+    if queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None:
+        raise Refusal("PR is queued or auto-merge is enabled")
+    remote["reviews"] = review_snapshot(repository, number, run=run)
+    return remote
+
+
+def branch_rules(repository, branch, run=command):
+    """Return effective rules, including organization rules for the branch."""
+    path = f"repos/{repository}/rules/branches/{quote(branch, safe='')}?per_page=100"
+    rows = stack_api("--paginate", path, "--jq", ".[]", run=run)
+    return [json.loads(row) for row in rows.splitlines()]
+
+
+def repository_merge_settings(repository, run=command):
+    fields = ("nameWithOwner,defaultBranchRef,deleteBranchOnMerge,"
+              "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed")
+    result = json.loads(run("gh", "repo", "view", repository, "--json", fields))
+    if result.get("nameWithOwner", "").casefold() != repository.casefold():
+        raise Refusal("Repository identity mismatch")
+    return result
+
+
+def validate_merge_method(settings, method):
+    field = {"merge": "mergeCommitAllowed", "squash": "squashMergeAllowed",
+             "rebase": "rebaseMergeAllowed"}.get(method)
+    if not field or settings.get(field) is not True:
+        raise Refusal("Selected merge method is unavailable")
+    if settings.get("deleteBranchOnMerge") is not False:
+        raise Refusal("Automatic branch deletion is enabled or unknown")
+
+
+def guarded_merge(repository, captured, method, authorized=False, run=command):
+    """Merge one approved head after fresh identity, queue, rules and review checks."""
+    if not authorized:
+        raise Refusal("Explicit merge authorization required")
+    number = captured["number"]
+    if type(number) is not int or number < 1:
+        raise Refusal("Invalid PR number")
+    settings = repository_merge_settings(repository, run=run)
+    validate_merge_method(settings, method)
+    rules = branch_rules(repository, captured["baseRefName"], run=run)
+    if any(rule.get("type") == "merge_queue" for rule in rules):
+        raise Refusal("Target requires merge queue; direct merge refused")
+    remote = remote_pr(repository, number, run=run)
+    validate_remote(remote, captured["headRefName"], captured["baseRefName"])
+    validate_merge_gate(remote, captured["headRefOid"], captured["baseRefOid"])
+    response = json.loads(run("gh", "api", "--method", "PUT",
+                              f"repos/{repository}/pulls/{number}/merge",
+                              "-f", f"sha={captured['headRefOid']}",
+                              "-f", f"merge_method={method}"))
+    if response.get("merged") is not True:
+        raise Refusal("GitHub did not confirm merge")
+    sha = response.get("sha")
+    if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        raise Refusal("Merge response lacks a valid resulting SHA; inspect receipt")
+    return {"merged": True, "sha": sha}
+
+
 def snapshot(number=None, anchor=None):
     repo = json.loads(command("gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef"))
     data = discover_stack(repo["nameWithOwner"], number, anchor)
-    fields = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
-              "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,statusCheckRollup,author")
     for branch in data["branches"]:
         pr = branch.get("pr") or {}
         if not pr.get("number"):
             raise Refusal("Stack branch has no PR")
-        remote = json.loads(command("gh", "pr", "view", str(pr["number"]),
-                                    "--repo", repo["nameWithOwner"], "--json", fields))
+        remote = remote_pr(repo["nameWithOwner"], pr["number"])
         validate_remote(remote, branch["name"], branch.get("base"))
-        if remote["number"] != pr["number"]:
-            raise Refusal("Remote PR number differs from stack metadata")
         if (remote["headRefOid"] != branch["native_head"]
                 or remote["baseRefOid"] != branch["native_base"]):
             raise Refusal("Native stack and PR snapshot SHAs disagree")
-        queue = queue_snapshot(repo["nameWithOwner"], pr["number"])
-        if (queue["headRefOid"] != remote["headRefOid"]
-                or queue["baseRefOid"] != remote["baseRefOid"]):
-            raise Refusal("PR SHA changed during queue inspection")
-        if queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None:
-            raise Refusal("Stack member is queued or auto-merge is enabled")
-        remote["reviews"] = review_snapshot(repo["nameWithOwner"], pr["number"])
         branch["remote"] = remote
     repo["worktrees"] = command("git", "worktree", "list", "--porcelain")
     repo["worktree_status"] = command("git", "status", "--porcelain")
@@ -536,6 +601,55 @@ def snapshot(number=None, anchor=None):
                    "--jq", ".[] | {number, baseRefName: .base.ref}")
     repo["open_prs"] = [json.loads(row) for row in rows.splitlines()]
     return data, repo
+
+
+def inspect_constraints(repository, result, method, run=command):
+    """Include effective rules and merge method in the read-only plan."""
+    settings = repository_merge_settings(repository, run=run)
+    result["merge_method"] = method
+    result["repository_merge_settings"] = settings
+    try:
+        validate_merge_method(settings, method)
+    except Refusal as exc:
+        result["refusals"].append(str(exc))
+    selected = set(result["selected"])
+    targets = {entry["base"] for entry in result["before"] if entry["number"] in selected}
+    rewrites = {entry["branch"] for entry in result["repairs"]}
+    result["branch_rules"] = {branch: branch_rules(repository, branch, run=run)
+                              for branch in sorted(targets | rewrites)}
+    for branch in targets:
+        if any(rule.get("type") == "merge_queue" for rule in result["branch_rules"][branch]):
+            result["refusals"].append(f"{branch}: merge queue required")
+    for branch in rewrites:
+        if any(rule.get("type") in {"non_fast_forward", "update"} for rule in result["branch_rules"][branch]):
+            result["refusals"].append(f"{branch}: branch rewrite restricted")
+    return result
+
+
+def print_plan(result, as_json=False, quiet=False):
+    if as_json:
+        print(json.dumps(result, indent=2))
+        return
+    if quiet and not result.get("refusals"):
+        return
+    print(f"Stack #{result.get('stack_number', '?')} in {result.get('repository', '?')}")
+    print("Merge order: " + ", ".join(f"#{n}" for n in result["merge_order"]))
+    print(f"Merge method: {result.get('merge_method', 'not selected')}")
+    print("Before:")
+    for entry in result["before"]:
+        print(f"  #{entry['number']} {entry['branch']} -> {entry['base']}")
+    print("Survivors:")
+    for entry in result["after"]:
+        print(f"  #{entry['number']} {entry['branch']} -> {entry['base']}")
+    for entry in result["retarget"]:
+        print(f"Retarget #{entry['number']} to {entry['base']}")
+    for entry in result["repairs"]:
+        print(f"Inspect ancestry for #{entry['number']} ({entry['branch']})")
+    for warning in result.get("warnings", []):
+        print(f"Warning: {warning}")
+    for refusal in result.get("refusals", []):
+        print(f"Refusal: {refusal}")
+    print("Read-only plan; no changes made.")
 
 
 def main():
@@ -552,6 +666,7 @@ def main():
     merge.add_argument("--format", choices=["human", "json"], default="human")
     merge.add_argument("--quiet", action="store_true")
     merge.add_argument("--stack-number", type=int)
+    merge.add_argument("--merge-method", choices=["merge", "squash", "rebase"], default="squash")
     verify = sub.add_parser("verify")
     verify.add_argument("--stack-number", type=int)
     verify.add_argument("--format", choices=["human", "json"], default="human")
@@ -577,6 +692,7 @@ def main():
         else:
             selected = select(numbers, args.only, args.through, args.start, args.end)
             result = validate_snapshot(stack, repo, selected, repo["open_prs"])
+            result = inspect_constraints(repo["nameWithOwner"], result, args.merge_method)
             if not (args.dry_run or args.plan):
                 raise Refusal("Execution is unavailable until the transaction adapter is verified; use --dry-run")
         result["remote_snapshot"] = [b["remote"] for b in stack["branches"]]
@@ -585,8 +701,9 @@ def main():
         result["repository"] = repo["nameWithOwner"]
         result["stack_number"] = stack["number"]
         result["default_branch"] = repo["defaultBranchRef"]["name"]
-        print(json.dumps(result, indent=2))
-        return 0
+        print_plan(result, as_json=args.format == "json" or getattr(args, "plan", None) == "json",
+                   quiet=args.quiet)
+        return 2 if result.get("refusals") else 0
     except (Refusal, ValueError, KeyError, OSError) as exc:
         print(f"stack: {exc}", file=sys.stderr)
         return 2
