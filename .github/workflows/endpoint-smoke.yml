@@ -1,0 +1,58 @@
+# .github/workflows/endpoint-smoke.yml
+name: Endpoint container smoke
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - id: matrix
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: echo "services=$(python3 bin/ci_endpoint_matrix.py "$BASE_SHA")" >> "$GITHUB_OUTPUT"
+  smoke:
+    needs: select
+    if: needs.select.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        service: ${{ fromJSON(needs.select.outputs.services) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and smoke endpoint
+        run: |
+          set -euo pipefail
+          docker compose build "$SERVICE" infrastructure_proxy_nginx dashboard
+          docker compose up -d --no-build "$SERVICE" infrastructure_proxy_nginx dashboard
+          for attempt in $(seq 1 60); do
+            if curl -fsSL --max-time 5 "http://127.0.0.1/$SERVICE/" > response.html; then
+              break
+            fi
+            sleep 2
+          done
+          grep -F '<h1>Howdy, World!</h1>' response.html
+          docker image inspect "$(docker compose images -q "$SERVICE")" --format '{{.Id}}' > image.txt
+          sha256sum response.html image.txt > checksums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.service }}-amd64
+          path: |
+            image.txt
+            checksums.txt
+          retention-days: 7
+      - name: Stop stack
+        if: always()
+        run: docker compose down --remove-orphans
