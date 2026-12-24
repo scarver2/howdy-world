@@ -2,5 +2,5 @@
 # ruby-passenger/bin/run
 
 source "$(dirname "$0")/_lib.sh"
-banner
+if declare -F banner >/dev/null; then banner; fi
 exec bundle exec passenger start --address 0.0.0.0 --port "${PORT:-3000}" "$ENDPOINT_DIR"
