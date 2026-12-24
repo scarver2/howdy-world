@@ -111,3 +111,36 @@ class RepairPlanTests(unittest.TestCase):
         with self.assertRaises(stack.Refusal):
             stack.repair_plan("feature/105", "a" * 40, "b" * 40,
                               "c" * 40, "d" * 40, "refs/howdy/backups/run/105")
+
+class TransactionTests(unittest.TestCase):
+    def test_failure_stops_and_preserves_partial_merge(self):
+        class Adapter:
+            def __init__(self):
+                self.calls = []
+            def validate(self, plan):
+                pass
+            def backup(self, plan):
+                return ["refs/howdy/backups/run/104"]
+            def dissolve(self, plan):
+                pass
+            def revalidate(self, number, plan):
+                self.calls.append(number)
+                if number == 105:
+                    raise stack.Refusal("stale head")
+            def merge(self, number, plan):
+                return {"merged": True, "sha": "a" * 40}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "receipt.json")
+            adapter = Adapter()
+            plan = {"merge_order": [104, 105, 106], "repairs": []}
+            with self.assertRaises(stack.Refusal):
+                stack.run_transaction(plan, adapter, path)
+            self.assertFalse(path.exists())
+            with self.assertRaises(stack.Refusal):
+                stack.run_transaction(plan, adapter, path, authorized=True)
+            import json
+            receipt = json.loads(path.read_text())
+            self.assertEqual(receipt["merged"], [104])
+            self.assertEqual(receipt["pending"], [105, 106])
+            self.assertEqual(receipt["state"], "interrupted")
+            self.assertEqual(adapter.calls, [104, 105])
