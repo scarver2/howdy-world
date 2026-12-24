@@ -17,7 +17,11 @@ jobs:
       - id: matrix
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: echo "services=$(python3 bin/ci_endpoint_matrix.py "$BASE_SHA")" >> "$GITHUB_OUTPUT"
+        run: |
+          python3 -m unittest discover -s bin/tests -p test_ci_endpoint_matrix.py
+          python3 -m unittest discover -s bin/tests -p test_endpoint_smoke.py
+          services=$(python3 bin/ci_endpoint_matrix.py "$BASE_SHA")
+          echo "services=$services" >> "$GITHUB_OUTPUT"
   smoke:
     needs: select
     if: needs.select.outputs.services != '[]'
@@ -39,7 +43,8 @@ jobs:
           docker compose up -d --no-build "$SERVICE" infrastructure_proxy_nginx dashboard
           ready=false
           for attempt in $(seq 1 60); do
-            if curl -fsSL --max-time 5 "http://127.0.0.1/$SERVICE/" > response.html; then
+            code=$(curl -sS --max-time 5 -o response.html -w '%{http_code}' "http://127.0.0.1/$SERVICE/") || code=000
+            if [[ "$code" == 200 ]]; then
               ready=true
               break
             fi
@@ -49,10 +54,11 @@ jobs:
             docker compose logs "$SERVICE" infrastructure_proxy_nginx
             exit 1
           fi
-          if ! grep -Fq 'Howdy, World!' response.html; then
-            # Client-rendered endpoints mount their heading from a JavaScript bundle.
-            grep -Eiq '<script|<title>Howdy from' response.html
-          fi
+          curl -fsS --max-time 10 http://127.0.0.1/ > dashboard.html
+          grep -Fq '<title>Howdy World</title>' dashboard.html
+          port=$(docker compose config --format json | python3 -c 'import json,os,sys; s=json.load(sys.stdin)["services"][os.environ["SERVICE"]]; print(str(s["expose"][0]).split("/")[0])')
+          docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/" > direct.html
+          python3 bin/assert_endpoint_smoke.py response.html direct.html "http://127.0.0.1/$SERVICE/"
           docker image inspect "$(docker compose images -q "$SERVICE")" --format '{{.Id}}' > image.txt
           sha256sum response.html image.txt > checksums.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -60,6 +66,7 @@ jobs:
           name: smoke-${{ matrix.service }}-amd64
           path: |
             image.txt
+            response.html
             checksums.txt
           retention-days: 7
       - name: Stop stack
