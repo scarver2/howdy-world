@@ -3,4 +3,4 @@
 
 source "$(dirname "$0")/_lib.sh"
 banner
-exec bundle exec passenger start --standalone --address 0.0.0.0 --port "${PORT:-3000}" "$ENDPOINT_DIR"
+exec bundle exec passenger start --address 0.0.0.0 --port "${PORT:-3000}" "$ENDPOINT_DIR"
