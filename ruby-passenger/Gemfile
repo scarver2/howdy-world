@@ -1,0 +1,13 @@
+# ruby-passenger/Gemfile
+# frozen_string_literal: true
+
+source "https://rubygems.org"
+ruby "4.0.10"
+
+gem "passenger", "= 6.2.1"
+
+group :development, :test do
+  gem "rspec", require: false
+  gem "rack-test", require: false
+  gem "rubocop", require: false
+end

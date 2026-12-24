@@ -1,0 +1,6 @@
+# ruby-passenger/.dockerignore
+
+.dockerignore
+*.md
+compose.yml
+Dockerfile
