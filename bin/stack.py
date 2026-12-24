@@ -3,6 +3,9 @@
 """Read-only planning for selective stacked pull request merges."""
 import argparse
 import json
+import os
+import tempfile
+from pathlib import Path
 import subprocess
 import sys
 
@@ -66,6 +69,41 @@ def plan(stack, selected):
             "after": after, "retarget": retarget, "repairs": repairs,
             "warnings": ["Remote state and required checks must be revalidated before mutation."],
             "refusals": [], "receipt": None}
+
+
+def save_receipt(path, receipt):
+    """Atomically persist a transaction journal outside disposable worktrees."""
+    if receipt.get("schema_version") != 1:
+        raise Refusal("Unsupported receipt schema")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(receipt, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def recovery_plan(receipt):
+    """Describe recorded progress without performing any recovery mutations."""
+    if receipt.get("schema_version") != 1:
+        raise Refusal("Unsupported receipt schema")
+    return {"schema_version": 1, "dry_run": True,
+            "already_merged": receipt.get("merged", []),
+            "backup_refs": receipt.get("backup_refs", []),
+            "pending": receipt.get("pending", []),
+            "warning": "Published merges cannot be automatically undone.",
+            "receipt": receipt}
 
 
 def patch_identity(base, head, cwd=None):
@@ -163,10 +201,7 @@ def main():
         if args.operation == "recover":
             with open(args.receipt, encoding="utf-8") as f:
                 receipt = json.load(f)
-            if receipt.get("schema_version") != 1:
-                raise Refusal("Unsupported receipt schema")
-            print(json.dumps({"schema_version": 1, "dry_run": True,
-                              "receipt": receipt}, indent=2))
+            print(json.dumps(recovery_plan(receipt), indent=2))
             return 0
         stack, repo = snapshot()
         numbers = [(b.get("pr") or {}).get("number") for b in stack["branches"]]
