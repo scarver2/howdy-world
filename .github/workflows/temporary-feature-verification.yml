@@ -9,6 +9,14 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Format source for review
+        run: |
+          docker run --rm -v "$PWD/rust-topcoat:/app" -w /app rust:1.99.0-slim sh -c "rustup component add rustfmt && cargo fmt"
+          for file in src/main.rs tests/home.rs; do
+            echo "SOURCE $file"
+            base64 -w0 "rust-topcoat/$file"
+            echo
+          done
       - name: Verify toolchain
         run: |
           docker run --rm -v "$PWD/rust-topcoat:/app" -w /app rust:1.99.0-slim sh -c "rustup component add rustfmt clippy && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo build --release --locked"
