@@ -576,7 +576,10 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_top_extraction_with_rebase(self):
         self.exercise(110, "rebase")
 
-    def exercise(self, selected, merge_method):
+    def test_recovery_relinks_after_interruption(self):
+        self.exercise(104, "squash", interrupt_relink=True)
+
+    def exercise(self, selected, merge_method, interrupt_relink=False):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -619,6 +622,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.members = list(branches)
                     self.stack_number = 42
                     self.writes = []
+                    self.interrupt_relink = interrupt_relink
 
                 def pr(self, number):
                     p = branches[number]
@@ -697,9 +701,16 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             branches[number]["base"] = new_base
                             return json.dumps({"number": number, "base": {"ref": new_base}})
                         if path.endswith("/stacks"):
+                            if self.interrupt_relink:
+                                self.interrupt_relink = False
+                                raise stack.Refusal("simulated relink failure before mutation")
                             self.members = [int(a.split("=")[1]) for a in args if a.startswith("pull_requests[]=")]
                             self.stack_number = 43
                             return json.dumps(self.native())
+                    if any("/stacks?pull_request=" in a for a in args):
+                        number = int(next(a.split("pull_request=")[1].split("&")[0]
+                                          for a in args if "pull_request=" in a))
+                        return str(self.stack_number) if number in self.members else ""
                     if any("/stacks/" in a for a in args):
                         return json.dumps(self.native())
                     raise AssertionError(f"Unexpected mocked command: {args}")
@@ -722,8 +733,23 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake)
             # The fixture's origin is a temporary bare repository, never a live GitHub remote.
             with patch.object(stack, "check_origin"):
-                receipt = stack.run_transaction(plan, adapter, root / "receipt.json",
-                                                authorized=True, repair_authorized=True)
+                if interrupt_relink:
+                    with self.assertRaises(stack.Refusal):
+                        stack.run_transaction(plan, adapter, root / "receipt.json",
+                                              authorized=True, repair_authorized=True)
+                    interrupted = json.loads((root / "receipt.json").read_text())
+                    self.assertEqual(interrupted["state"], "interrupted")
+                    self.assertEqual(interrupted["merged"], [selected])
+                    self.assertEqual(host.members, [])
+                    receipt = stack.recover_relink(interrupted, root / "receipt.json", repo,
+                                                   authorized=True, run=host.fake)
+                    writes = len(host.writes)
+                    stack.recover_relink(receipt, root / "receipt.json", repo,
+                                         authorized=True, run=host.fake)
+                    self.assertEqual(len(host.writes), writes)
+                else:
+                    receipt = stack.run_transaction(plan, adapter, root / "receipt.json",
+                                                    authorized=True, repair_authorized=True)
             self.assertEqual(receipt["merged"], [selected])
             self.assertEqual(receipt["state"], "complete")
             self.assertEqual(host.members, [n for n in range(101, 111) if n != selected])
@@ -836,10 +862,12 @@ class StagedSelectionTests(unittest.TestCase):
                 base_sha = head
             self.stack_number += 1
             self.fresh = fresh
-            return {"schema_version": 1, "state": "complete", "merged": [number],
-                    "completed_at": "2026-12-24T22:00:01+00:00",
-                    "relink_result": {"stack_number": self.stack_number},
-                    "verification": {"survivors": verified}}
+            result = {"schema_version": 1, "state": "complete", "merged": [number], "plan": stage,
+                      "completed_at": "2026-12-24T22:00:01+00:00",
+                      "relink_result": {"stack_number": self.stack_number},
+                      "verification": {"survivors": verified}}
+            stack.save_receipt(receipt_path, result, create=True)
+            return result
 
         with tempfile.TemporaryDirectory() as directory:
             receipt_path = pathlib.Path(directory) / "receipt.json"
@@ -861,9 +889,92 @@ class StagedSelectionTests(unittest.TestCase):
                     self.assertEqual(result["pending"], [102])
                     self.assertEqual(result["state"], "interrupted")
                     self.assertEqual(self.calls, [101])
+                    # A partial stage receipt is not an automatically resumable checkpoint.
+                    incomplete = receipt_path.with_name("receipt.stage-002.json")
+                    stack.save_receipt(incomplete, {"schema_version": 1, "state": "interrupted"}, create=True)
+                    with self.assertRaises(stack.Refusal):
+                        stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                     authorized=True, repair_authorized=True, resume=True)
+                    self.assertEqual(self.calls, [101])
+                    incomplete.unlink()
+                    self.fresh = True
+                    resumed = stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                          authorized=True, repair_authorized=True, resume=True)
+                    self.assertEqual(resumed["merged"], [101, 102])
+                    self.assertEqual(self.calls, [101, 102])
+                    repeated = stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                           authorized=True, repair_authorized=True, resume=True)
+                    self.assertEqual(repeated["state"], "complete")
+                    self.assertEqual(self.calls, [101, 102])
 
     def test_second_stage_refuses_stale_review_and_checks(self):
         self.exercise(False)
 
     def test_second_stage_rechecks_fresh_review_and_checks(self):
         self.exercise(True)
+
+
+class CliExecutionTests(unittest.TestCase):
+    def make_snapshot(self):
+        branches = []
+        inventory = []
+        base, base_sha = "main", "0" * 40
+        for number in (101, 102):
+            name, head = f"feature/{number}", str(number - 100) * 40
+            remote = {"number": number, "headRefName": name, "baseRefName": base,
+                      "headRefOid": head, "baseRefOid": base_sha,
+                      "state": "OPEN", "reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN",
+                      "mergeable": "MERGEABLE", "author": {"login": "author"}, "labels": [],
+                      "reviews": [{"id": number, "user": {"login": "reviewer"}, "state": "APPROVED",
+                                   "commit_id": head, "author_association": "MEMBER"}],
+                      "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
+            branches.append({"name": name, "base": base, "pr": {"number": number, "state": "OPEN"},
+                             "remote": remote})
+            inventory.append({"number": number, "baseRefName": base})
+            base, base_sha = name, head
+        repo = {"defaultBranchRef": {"name": "main"}, "nameWithOwner": "example/repo",
+                "worktrees": "", "worktree_status": "", "open_prs": inventory}
+        return {"number": 42, "trunk": "main", "branches": branches}, repo
+
+    def invoke(self, args):
+        import contextlib
+        import io
+        import json
+        from unittest.mock import patch
+        supplied = self.make_snapshot()
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(stack, "snapshot", return_value=supplied), patch.object(
+            stack, "inspect_constraints", side_effect=lambda repo, result, method, **kwargs:
+            dict(result, merge_method=method)
+        ), patch.object(stack, "command", return_value="/tmp/repo"), patch.object(
+            stack, "make_receipt_path", return_value=(pathlib.Path("/tmp/receipt.json"), "test-id")
+        ), patch.object(stack, "execute_plan", return_value={"merged": [101], "state": "complete"}) as execute, patch.object(
+            stack.sys, "argv", ["stack.py", *args]
+        ), patch.object(stack.sys.stdin, "isatty", return_value=False), contextlib.redirect_stdout(
+            output
+        ), contextlib.redirect_stderr(errors):
+            code = stack.main()
+        return code, output.getvalue(), errors.getvalue(), execute.call_count
+
+    def test_dry_run_never_executes_and_emits_json(self):
+        import json
+        code, output, _, count = self.invoke(["merge", "--only", "101", "--plan=json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(count, 0)
+        self.assertEqual(json.loads(output)["selected"], [101])
+
+    def test_noninteractive_authorization_and_repair_gate(self):
+        code, _, _, count = self.invoke(["merge", "--only", "101", "--repair-branches"])
+        self.assertEqual(code, 4)
+        self.assertEqual(count, 0)
+        code, _, _, count = self.invoke(["merge", "--only", "101", "--yes"])
+        self.assertEqual(code, 4)
+        self.assertEqual(count, 0)
+
+    def test_explicit_cli_execution_returns_receipt(self):
+        import json
+        code, output, _, count = self.invoke(["merge", "--only", "101", "--yes",
+                                              "--repair-branches", "--format=json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(count, 1)
+        self.assertEqual(json.loads(output)["merged"], [101])
