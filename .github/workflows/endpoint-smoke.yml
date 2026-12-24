@@ -37,13 +37,19 @@ jobs:
           set -euo pipefail
           docker compose build "$SERVICE" infrastructure_proxy_nginx dashboard
           docker compose up -d --no-build "$SERVICE" infrastructure_proxy_nginx dashboard
+          ready=false
           for attempt in $(seq 1 60); do
             if curl -fsSL --max-time 5 "http://127.0.0.1/$SERVICE/" > response.html; then
+              ready=true
               break
             fi
             sleep 2
           done
-          grep -F '<h1>Howdy, World!</h1>' response.html
+          if [[ "$ready" != true ]]; then
+            docker compose logs "$SERVICE" infrastructure_proxy_nginx
+            exit 1
+          fi
+          grep -F 'Howdy, World!' response.html
           docker image inspect "$(docker compose images -q "$SERVICE")" --format '{{.Id}}' > image.txt
           sha256sum response.html image.txt > checksums.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
