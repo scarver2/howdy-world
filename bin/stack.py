@@ -2,6 +2,7 @@
 # bin/stack.py
 """Read-only planning for selective stacked pull request merges."""
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import tempfile
@@ -40,6 +41,34 @@ def select(numbers, only=None, through=None, start=None, end=None):
     return numbers[a:b + 1]
 
 
+def selection_stages(trunk, entries, selected):
+    """Plan each collapse against the surviving predecessor chain, bottom-up."""
+    current = [dict(entry) for entry in entries]
+    ordered = []
+    for number in selected:
+        index = next((i for i, e in enumerate(current) if e["number"] == number), None)
+        if index is None:
+            raise Refusal("Selection stage is missing from the stack")
+        target = current[index]
+        after = [dict(e) for e in current if e["number"] != number]
+        predecessor = trunk
+        retarget = []
+        for entry in after:
+            if entry["base"] != predecessor:
+                retarget.append({"number": entry["number"], "base": predecessor})
+                entry["base"] = predecessor
+            predecessor = entry["branch"]
+        ordered.append({
+            "number": number, "configured_base": target["base"],
+            "before": [dict(e) for e in current], "after": after,
+            "retarget": retarget,
+            "possible_repairs": [e["number"] for e in current[index + 1:]],
+            "fresh_snapshot_required": True,
+        })
+        current = after
+    return ordered
+
+
 def plan(stack, selected):
     branches = stack["branches"]
     trunk = stack["trunk"]["name"] if isinstance(stack["trunk"], dict) else stack["trunk"]
@@ -76,6 +105,7 @@ def plan(stack, selected):
     return {"schema_version": 1, "operation": "stack.merge",
             "selected": selected, "merge_order": selected, "before": before,
             "after": after, "retarget": retarget, "repairs": repairs,
+            "stages": selection_stages(trunk, before, selected),
             "warnings": ["Remote state and required checks must be revalidated before mutation."],
             "refusals": [], "receipt": None}
 
@@ -96,7 +126,7 @@ def run_transaction(plan, adapter, receipt_path, authorized=False, repair_author
     adapter.validate(plan)
     save_receipt(receipt_path, receipt, create=True)
     def record(event, **details):
-        receipt["events"].append({"event": event, **details})
+        receipt["events"].append({"event": event, "at": datetime.now(timezone.utc).isoformat(), **details})
         save_receipt(receipt_path, receipt)
     if hasattr(adapter, "set_recorder"):
         adapter.set_recorder(record)
@@ -130,12 +160,114 @@ def run_transaction(plan, adapter, receipt_path, authorized=False, repair_author
         if verified is not None:
             receipt["verification"] = verified
         receipt["state"] = "complete"
+        receipt["completed_at"] = datetime.now(timezone.utc).isoformat()
         record("verified")
     except Exception as exc:
         receipt["state"] = "interrupted"
         # Do not persist exception text, which may contain credentials.
         record("interrupted", error_type=type(exc).__name__)
         raise Refusal("Transaction interrupted; inspect receipt and remote state before recovery") from exc
+    return receipt
+
+
+def stage_context(rows):
+    """Exact PR identities and configured base SHAs for checkpoint comparison."""
+    return {p["number"]: (p["headRefName"], p["baseRefName"], p["headRefOid"], p["baseRefOid"])
+            for p in rows}
+
+
+def verified_context(stage, receipt):
+    expected = {entry["number"]: entry for entry in stage["after"]}
+    verified = receipt.get("verification", {}).get("survivors", [])
+    if len(verified) != len(expected) or {p["number"] for p in verified} != set(expected):
+        raise Refusal("Stage receipt does not verify every survivor")
+    return {p["number"]: (expected[p["number"]]["branch"], expected[p["number"]]["base"],
+                         p["head"], p["base"]) for p in verified}
+
+
+def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
+                           authorized=False, repair_authorized=False):
+    """Execute only planned layers, re-reading exact survivor context after each stage.
+
+    An interrupted stage never triggers another mutation. A later stage with outdated
+    approval or CI stops before the next unstack and leaves a durable receipt.
+    """
+    if not authorized:
+        raise Refusal("Explicit transaction authorization required")
+    if plan.get("refusals"):
+        raise Refusal("Preflight contains unresolved refusals")
+    stages = selection_stages(plan["default_branch"], plan["before"], plan["selected"])
+    if stages != plan.get("stages") or plan["merge_order"] != plan["selected"]:
+        raise Refusal("Stage topology differs from the preflight plan")
+    if any(s["possible_repairs"] for s in stages) and not repair_authorized:
+        raise Refusal("Explicit branch repair authorization required")
+    receipt_path = Path(receipt_path)
+    receipt = {"schema_version": 1, "operation": "stack.staged_merge", "plan": plan,
+               "merged": [], "pending": list(plan["selected"]), "stages": [], "state": "preflight"}
+    save_receipt(receipt_path, receipt, create=True)
+    expected = stage_context(plan["remote_snapshot"])
+    fresh_since = {}
+    stack_number = plan["stack_number"]
+    for index, stage in enumerate(stages, 1):
+        number = stage["number"]
+        stage_path = receipt_path.with_name(f"{receipt_path.stem}.stage-{index:03d}.json")
+        checkpoint = {"number": number, "receipt": str(stage_path), "state": "checking"}
+        receipt["stages"].append(checkpoint)
+        save_receipt(receipt_path, receipt)
+        started_stage = False
+        try:
+            if stage_path.exists():
+                raise Refusal("Stage receipt already exists; inspect existing transaction")
+            fresh = capture_stage(number, stack_number)
+            if (fresh["repository"] != plan["repository"] or fresh["default_branch"] != plan["default_branch"]
+                    or fresh["merge_method"] != plan["merge_method"] or fresh.get("stack_number") != stack_number
+                    or fresh["selected"] != [number] or fresh["merge_order"] != [number]
+                    or fresh["before"] != stage["before"] or fresh["after"] != stage["after"]):
+                raise Refusal("Fresh stage topology differs from preflight")
+            observed = stage_context(fresh["remote_snapshot"])
+            if observed != expected:
+                raise Refusal("Stage refs differ from verified checkpoint")
+            if fresh.get("refusals"):
+                raise Refusal("Fresh stage has unresolved checks or review gates")
+            if number in fresh_since:
+                remote = next(p for p in fresh["remote_snapshot"] if p["number"] == number)
+                require_fresh_context(remote, fresh_since[number])
+            checkpoint["state"] = "executing"
+            save_receipt(receipt_path, receipt)
+            started_stage = True
+            result = run_transaction(fresh, adapter_factory(index, fresh), stage_path,
+                                     authorized=True, repair_authorized=repair_authorized)
+            if result["merged"] != [number] or result["state"] != "complete":
+                raise Refusal("Stage did not complete exactly the selected merge")
+            receipt["merged"].append(number)
+            receipt["pending"].remove(number)
+            checkpoint["state"] = "complete"
+            updated = verified_context(stage, result)
+            for n, context in updated.items():
+                if expected[n] != context:
+                    fresh_since[n] = result["completed_at"]
+            expected = updated
+            stack_number = result.get("relink_result", {}).get("stack_number")
+            checkpoint["verified_survivors"] = result["verification"]["survivors"]
+            receipt["verified_stack_number"] = stack_number
+            save_receipt(receipt_path, receipt)
+        except Exception as exc:
+            if started_stage and stage_path.exists():
+                try:
+                    with stage_path.open(encoding="utf-8") as stream:
+                        partial = json.load(stream)
+                    if partial.get("merged") == [number] and number in receipt["pending"]:
+                        receipt["merged"].append(number)
+                        receipt["pending"].remove(number)
+                except (OSError, ValueError):
+                    checkpoint["receipt_unreadable"] = True
+            checkpoint["state"] = "interrupted"
+            checkpoint["error_type"] = type(exc).__name__
+            receipt["state"] = "interrupted"
+            save_receipt(receipt_path, receipt)
+            raise Refusal("Staged transaction stopped; inspect receipts and re-plan explicitly") from exc
+    receipt["state"] = "complete"
+    save_receipt(receipt_path, receipt)
     return receipt
 
 
@@ -408,6 +540,26 @@ def validate_merge_gate(remote, expected_head, expected_base):
         for check in checks
     ):
         raise Refusal("Checks are missing or not successful")
+
+
+def at_or_after(value, boundary):
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) >= datetime.fromisoformat(
+            boundary.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def require_fresh_context(remote, boundary):
+    """Require newly completed checks and approval after a changed base/head context."""
+    validate_merge_gate(remote, remote["headRefOid"], remote["baseRefOid"])
+    reviews = [r for r in remote.get("reviews", []) if at_or_after(r.get("submitted_at"), boundary)]
+    if not latest_exact_approval(reviews, (remote.get("author") or {}).get("login") or "",
+                                 remote["headRefOid"]):
+        raise Refusal("Fresh independent approval required after stage context changed")
+    for check in remote.get("statusCheckRollup", []):
+        if not at_or_after(check.get("completedAt") or check.get("createdAt"), boundary):
+            raise Refusal("Fresh checks required after stage context changed")
 
 
 def validate_snapshot(stack, repository, selected, open_prs):
@@ -921,6 +1073,8 @@ def print_plan(result, as_json=False, quiet=False):
     print("Before:")
     for entry in result["before"]:
         print(f"  #{entry['number']} {entry['branch']} -> {entry['base']}")
+    for stage in result.get("stages", []):
+        print(f"Stage #{stage['number']} into {stage['configured_base']} (fresh snapshot required)")
     print("Survivors:")
     for entry in result["after"]:
         print(f"  #{entry['number']} {entry['branch']} -> {entry['base']}")
