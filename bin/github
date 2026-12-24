@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# bin/github
+
+set -euo pipefail
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" != stack ]]; then
+  echo "Usage: bin/github stack {merge|verify|recover}" >&2
+  exit 2
+fi
+shift
+exec python3 "$script_dir/stack.py" "$@"

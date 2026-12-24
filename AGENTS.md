@@ -134,3 +134,7 @@ build output) fails it locally but not in CI.
 Stan Carver II
 Made in Texas 🤠
 https://stancarver.com
+
+## Selective stack merges
+
+Run `bin/github stack merge --only PR --dry-run` or `--plan=json` first. Preserve exact heads and the requested merge set. Stop on ambiguous topology, stale state, conflicts or failed verification. Never use the web merge button for selective merges. Report partial merges honestly. The current planner is read-only.
