@@ -85,3 +85,19 @@ class PatchTests(unittest.TestCase):
             changed = commit("feature", "changed")
             with self.assertRaises(stack.Refusal):
                 stack.verify_surviving_patch(base, head, new_base, changed, directory)
+
+class ReceiptTests(unittest.TestCase):
+    def test_receipt_round_trip_and_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "transactions", "receipt.json")
+            receipt = {"schema_version": 1, "merged": [104], "backup_refs": ["refs/howdy/backup"],
+                       "pending": [105]}
+            stack.save_receipt(path, receipt)
+            import json
+            loaded = json.loads(path.read_text())
+            self.assertEqual(loaded, receipt)
+            plan = stack.recovery_plan(loaded)
+            self.assertTrue(plan["dry_run"])
+            self.assertEqual(plan["already_merged"], [104])
+            with self.assertRaises(stack.Refusal):
+                stack.recovery_plan({"schema_version": 2})
