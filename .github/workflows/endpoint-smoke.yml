@@ -57,7 +57,9 @@ jobs:
           curl -fsS --max-time 10 http://127.0.0.1/ > dashboard.html
           grep -Fq '<title>Howdy World</title>' dashboard.html
           port=$(docker compose config --format json | python3 -c 'import json,os,sys; s=json.load(sys.stdin)["services"][os.environ["SERVICE"]]; print(str(s["expose"][0]).split("/")[0])')
-          docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/" > direct.html
+          if ! docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/$SERVICE/" > direct.html; then
+            docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/" > direct.html
+          fi
           python3 bin/assert_endpoint_smoke.py response.html direct.html "http://127.0.0.1/$SERVICE/"
           docker image inspect "$(docker compose images -q "$SERVICE")" --format '{{.Id}}' > image.txt
           sha256sum response.html image.txt > checksums.txt
