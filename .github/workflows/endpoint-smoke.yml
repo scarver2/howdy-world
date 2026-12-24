@@ -78,9 +78,9 @@ jobs:
       - name: Collect smoke evidence
         if: always()
         run: |
-          image=$(docker compose images -q "$SERVICE" | head -n1)
+          image=$(docker compose images -q "$SERVICE" 2>/dev/null | head -n1 || true)
           if [[ -n "$image" ]]; then
-            docker image inspect "$image" --format '{{.Id}}' > image.txt
+            docker image inspect "$image" --format '{{.Id}}' > image.txt || rm -f image.txt
           fi
           shopt -s nullglob
           files=(response.html direct.html dashboard.html image.txt)
