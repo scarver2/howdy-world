@@ -8,7 +8,9 @@ use topcoat::{
 
 #[tokio::main]
 async fn main() {
-    topcoat::start(module_router!().build()).await.expect("serve Topcoat");
+    topcoat::start(module_router!().build())
+        .await
+        .expect("serve Topcoat");
 }
 
 #[page]
@@ -17,7 +19,7 @@ async fn home(cx: &Cx) -> Result<impl View> {
         <!DOCTYPE html>
         <html>
             <head><title>"Howdy from Rust Topcoat"</title></head>
-            <body><h1>"Howdy, World! 🤠"</h1></body>
+            <body><h1>"Howdy, World! ð¤ "</h1></body>
         </html>
     })
 }
