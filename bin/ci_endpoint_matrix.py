@@ -27,10 +27,11 @@ def main():
                 selected.add(service)
             elif service != "dashboard":
                 selected.update(services)
-        elif path.startswith("_infrastructure/proxy/") or path in (
-            ".github/workflows/endpoint-smoke.yml", "bin/ci_endpoint_matrix.py"
-        ):
+        elif path.startswith("_infrastructure/proxy/"):
             selected.update(services)
+        elif path in (".github/workflows/endpoint-smoke.yml", "bin/ci_endpoint_matrix.py"):
+            # Exercise representative server and client-rendered endpoints when the selector changes.
+            selected.update(s for s in ("rust-leptos", "javascript-react", "ruby-falcon") if s in services)
     if "compose.yml" in paths:
         original = output("git", "show", f"{base}:compose.yml")
         previous = json.loads(output("docker", "compose", "--project-directory", ".",
