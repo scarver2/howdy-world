@@ -371,3 +371,71 @@ class NativeStackTests(unittest.TestCase):
         del payload["data"]["repository"]["pullRequest"]["mergeQueueEntry"]
         with self.assertRaises(stack.Refusal):
             stack.queue_snapshot("example/repo", 104, run=run)
+
+class NativeMutationTests(unittest.TestCase):
+    def setUp(self):
+        self.native = {"number": 42, "open": True, "base": {"ref": "main"},
+                       "pull_requests": [
+                           {"number": 101, "state": "open", "merged_at": None,
+                            "head": {"ref": "a", "sha": "a" * 40},
+                            "base": {"ref": "main", "sha": "0" * 40}},
+                           {"number": 102, "state": "open", "merged_at": None,
+                            "head": {"ref": "b", "sha": "b" * 40},
+                            "base": {"ref": "a", "sha": "a" * 40}},
+                       ]}
+        self.writes = []
+        self.partial = False
+        self.queued = False
+
+    def fake(self, *args):
+        import json
+        if "graphql" in args:
+            number = int(next(a.split("=")[1] for a in args if a.startswith("number=")))
+            pr = next(p for p in self.native["pull_requests"] if p["number"] == number)
+            return json.dumps({"data": {"repository": {"pullRequest": {
+                "number": number, "headRefOid": pr["head"]["sha"], "baseRefOid": pr["base"]["sha"],
+                "mergeQueueEntry": {"id": "queued"} if self.queued else None,
+                "autoMergeRequest": None}}}})
+        if args[:3] == ("gh", "pr", "view"):
+            number = int(args[3])
+            pr = next(p for p in self.native["pull_requests"] if p["number"] == number)
+            return json.dumps({"number": number, "headRefName": pr["head"]["ref"],
+                               "headRefOid": pr["head"]["sha"], "baseRefName": pr["base"]["ref"],
+                               "baseRefOid": pr["base"]["sha"], "state": "OPEN", "isCrossRepository": False})
+        if "--method" in args:
+            self.writes.append(args)
+            if any(a.endswith("/unstack") for a in args):
+                return json.dumps(self.native) if self.partial else ""
+        return json.dumps(self.native)
+
+    def test_unstack_stops_on_changed_or_partial_state(self):
+        initial = stack.discover_stack("example/repo", number=42, run=self.fake)
+        with self.assertRaises(stack.Refusal):
+            stack.unstack_native("example/repo", initial, run=self.fake)
+        self.queued = True
+        with self.assertRaises(stack.Refusal):
+            stack.unstack_native("example/repo", initial, authorized=True, run=self.fake)
+        self.queued = False
+        self.assertEqual(self.writes, [])
+        self.partial = True
+        with self.assertRaises(stack.Refusal):
+            stack.unstack_native("example/repo", initial, authorized=True, run=self.fake)
+        self.assertEqual(len(self.writes), 1)
+        self.partial = False
+        self.assertTrue(stack.unstack_native("example/repo", initial, authorized=True,
+                                             run=self.fake)["dissolved"])
+
+    def test_relink_exact_survivors(self):
+        entries = [{"number": p["number"], "branch": p["head"]["ref"],
+                    "head_sha": p["head"]["sha"], "base": p["base"]["ref"],
+                    "base_sha": p["base"]["sha"]} for p in self.native["pull_requests"]]
+        with self.assertRaises(stack.Refusal):
+            stack.relink_native("example/repo", entries, run=self.fake)
+        bad = [dict(entries[0], head_sha="9" * 40), entries[1]]
+        with self.assertRaises(stack.Refusal):
+            stack.relink_native("example/repo", bad, authorized=True, run=self.fake)
+        self.assertEqual(self.writes, [])
+        result = stack.relink_native("example/repo", entries, authorized=True, run=self.fake)
+        self.assertEqual(result["pull_requests"], [101, 102])
+        self.assertIn("pull_requests[]=101", self.writes[0])
+        self.assertIn("pull_requests[]=102", self.writes[0])
