@@ -17,7 +17,7 @@ class Refusal(Exception):
 def command(*args):
     result = subprocess.run(args, text=True, capture_output=True, check=False)
     if result.returncode:
-        raise Refusal(f"{args[0]} failed: {result.stderr.strip()}")
+        raise Refusal(f"{args[0]} command failed (exit {result.returncode}); inspect local authentication and prerequisites")
     return result.stdout.strip()
 
 
@@ -292,6 +292,22 @@ def validate_remote(remote, branch, base):
         raise Refusal(f"PR #{number} is not open")
 
 
+def latest_exact_approval(reviews, author, head):
+    """Require an independent, trusted approval on the captured commit."""
+    latest = {}
+    for review in sorted(reviews, key=lambda item: (item.get("submitted_at") or "", item["id"])):
+        reviewer = (review.get("user") or {}).get("login")
+        if reviewer and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            latest[reviewer.casefold()] = review
+    return bool(author) and any(
+        name != author.casefold()
+        and review["state"] == "APPROVED"
+        and review.get("commit_id") == head
+        and review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}
+        for name, review in latest.items()
+    )
+
+
 def validate_merge_gate(remote, expected_head, expected_base):
     """Check snapshot freshness and explicit approval before any merge adapter runs."""
     if remote.get("headRefOid") != expected_head or remote.get("baseRefOid") != expected_base:
@@ -301,6 +317,10 @@ def validate_merge_gate(remote, expected_head, expected_base):
             or remote.get("mergeStateStatus") != "CLEAN"
             or remote.get("mergeable") != "MERGEABLE"):
         raise Refusal("PR is not approved and cleanly mergeable")
+    if not latest_exact_approval(remote.get("reviews") or [],
+                                 (remote.get("author") or {}).get("login") or "",
+                                 expected_head):
+        raise Refusal("No independent approval on the exact head")
     checks = remote.get("statusCheckRollup") or []
     if not checks or any(
         (check.get("conclusion") or check.get("state")) != "SUCCESS"
@@ -343,11 +363,86 @@ def validate_snapshot(stack, repository, selected, open_prs):
     return result
 
 
-def snapshot():
-    data = json.loads(command("gh", "stack", "view", "--json"))
+STACK_API_VERSION = "2026-03-10"
+
+
+def stack_api(*args, run=command):
+    """Use GitHub's documented stack endpoints through the authenticated CLI."""
+    return run("gh", "api", "-H", "Accept: application/vnd.github+json",
+               "-H", f"X-GitHub-Api-Version: {STACK_API_VERSION}", *args)
+
+
+def discover_stack(repository, number=None, anchor=None, run=command):
+    """Read one authoritative native stack without depending on gh-stack."""
+    if number is None:
+        if anchor is None:
+            anchor = json.loads(run("gh", "pr", "view", "--repo", repository,
+                                    "--json", "number"))["number"]
+        if type(anchor) is not int or anchor < 1:
+            raise Refusal("Invalid anchor PR number")
+        listing = stack_api("--paginate", f"repos/{repository}/stacks?pull_request={anchor}&per_page=100",
+                            "--jq", ".[] | .number", run=run)
+        numbers = [int(line) for line in listing.splitlines()]
+        if len(numbers) != 1:
+            raise Refusal("Anchor PR does not identify exactly one native stack")
+        number = numbers[0]
+    if type(number) is not int or number < 1:
+        raise Refusal("Invalid native stack number")
+    native = json.loads(stack_api(f"repos/{repository}/stacks/{number}", run=run))
+    if native.get("number") != number or native.get("open") is not True:
+        raise Refusal("Native stack identity changed or is closed")
+    trunk = native["base"]["ref"]
+    branches = []
+    for pr in native["pull_requests"]:
+        if pr.get("state") != "open" or pr.get("merged_at") is not None:
+            raise Refusal("Native stack contains a closed or merged PR")
+        branches.append({
+            "name": pr["head"]["ref"], "base": pr["base"]["ref"],
+            "pr": {"number": pr["number"], "state": pr["state"]},
+            "native_head": pr["head"]["sha"], "native_base": pr["base"]["sha"],
+        })
+    if anchor is not None and anchor not in [b["pr"]["number"] for b in branches]:
+        raise Refusal("Anchor disappeared from native stack")
+    data = {"number": number, "trunk": trunk, "branches": branches}
+    plan(data, [])
+    return data
+
+
+def queue_snapshot(repository, number, run=command):
+    """Read queue and auto-merge state directly; missing fields fail closed."""
+    owner, name = repository.split("/")
+    query = """query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          number headRefOid baseRefOid
+          mergeQueueEntry { id }
+          autoMergeRequest(includeStack: true) { enabledAt }
+        }
+      }
+    }"""
+    result = json.loads(run("gh", "api", "graphql", "-f", f"query={query}",
+                            "-f", f"owner={owner}", "-f", f"name={name}",
+                            "-F", f"number={number}"))
+    if result.get("errors"):
+        raise Refusal("Unable to establish queue and auto-merge state")
+    pr = result["data"]["repository"]["pullRequest"]
+    if not pr or pr.get("number") != number or not {"mergeQueueEntry", "autoMergeRequest"} <= pr.keys():
+        raise Refusal("Incomplete queue state")
+    return pr
+
+
+def review_snapshot(repository, number, run=command):
+    rows = run("gh", "api", "--paginate",
+               f"repos/{repository}/pulls/{number}/reviews?per_page=100",
+               "--jq", ".[] | {id, user: {login: .user.login}, state, commit_id, author_association, submitted_at}")
+    return [json.loads(row) for row in rows.splitlines()]
+
+
+def snapshot(number=None, anchor=None):
     repo = json.loads(command("gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef"))
+    data = discover_stack(repo["nameWithOwner"], number, anchor)
     fields = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
-              "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,statusCheckRollup")
+              "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,statusCheckRollup,author")
     for branch in data["branches"]:
         pr = branch.get("pr") or {}
         if not pr.get("number"):
@@ -357,6 +452,16 @@ def snapshot():
         validate_remote(remote, branch["name"], branch.get("base"))
         if remote["number"] != pr["number"]:
             raise Refusal("Remote PR number differs from stack metadata")
+        if (remote["headRefOid"] != branch["native_head"]
+                or remote["baseRefOid"] != branch["native_base"]):
+            raise Refusal("Native stack and PR snapshot SHAs disagree")
+        queue = queue_snapshot(repo["nameWithOwner"], pr["number"])
+        if (queue["headRefOid"] != remote["headRefOid"]
+                or queue["baseRefOid"] != remote["baseRefOid"]):
+            raise Refusal("PR SHA changed during queue inspection")
+        if queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None:
+            raise Refusal("Stack member is queued or auto-merge is enabled")
+        remote["reviews"] = review_snapshot(repo["nameWithOwner"], pr["number"])
         branch["remote"] = remote
     repo["worktrees"] = command("git", "worktree", "list", "--porcelain")
     repo["worktree_status"] = command("git", "status", "--porcelain")
@@ -381,7 +486,11 @@ def main():
     merge.add_argument("--plan", choices=["json"])
     merge.add_argument("--format", choices=["human", "json"], default="human")
     merge.add_argument("--quiet", action="store_true")
-    sub.add_parser("verify")
+    merge.add_argument("--stack-number", type=int)
+    verify = sub.add_parser("verify")
+    verify.add_argument("--stack-number", type=int)
+    verify.add_argument("--format", choices=["human", "json"], default="human")
+    verify.add_argument("--quiet", action="store_true")
     recover = sub.add_parser("recover")
     recover.add_argument("receipt")
     args = parser.parse_args()
@@ -391,13 +500,16 @@ def main():
                 receipt = json.load(f)
             print(json.dumps(recovery_plan(receipt), indent=2))
             return 0
-        stack, repo = snapshot()
+        anchor = None
+        if args.operation == "merge":
+            if (args.start is None) != (args.end is None):
+                raise Refusal("--from and --to must be supplied together")
+            anchor = args.only[0] if args.only else args.through or args.start
+        stack, repo = snapshot(args.stack_number, anchor)
         numbers = [(b.get("pr") or {}).get("number") for b in stack["branches"]]
         if args.operation == "verify":
             result = validate_snapshot(stack, repo, [], repo["open_prs"])
         else:
-            if (args.start is None) != (args.end is None):
-                raise Refusal("--from and --to must be supplied together")
             selected = select(numbers, args.only, args.through, args.start, args.end)
             result = validate_snapshot(stack, repo, selected, repo["open_prs"])
             if not (args.dry_run or args.plan):
@@ -406,6 +518,7 @@ def main():
         result["worktrees"] = repo["worktrees"]
         result["worktree_status"] = repo["worktree_status"]
         result["repository"] = repo["nameWithOwner"]
+        result["stack_number"] = stack["number"]
         result["default_branch"] = repo["defaultBranchRef"]["name"]
         print(json.dumps(result, indent=2))
         return 0
