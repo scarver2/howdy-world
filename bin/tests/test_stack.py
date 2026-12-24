@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # bin/tests/test_stack.py
 import importlib.util
 import pathlib
