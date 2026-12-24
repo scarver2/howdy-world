@@ -14,8 +14,11 @@ class Page(HTMLParser):
         self.capture = None
         self.titles = []
         self.headings = []
+        self.scripts = []
 
     def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.scripts.append(dict(attrs).get("src", ""))
         if tag in ("title", "h1"):
             self.capture = tag
             (self.titles if tag == "title" else self.headings).append("")
@@ -38,6 +41,8 @@ def parse(html):
 def validate(proxied, upstream, render):
     if not proxied.titles or proxied.titles != upstream.titles:
         raise SystemExit("Proxy and direct page titles differ or are missing")
+    if proxied.headings != upstream.headings or proxied.scripts != upstream.scripts:
+        raise SystemExit("Proxy response differs from the intended upstream")
     if any("Howdy, World!" in h for h in proxied.headings):
         return
     rendered = parse(render())
@@ -58,11 +63,8 @@ def render(url):
 
 def main():
     proxy, direct, url = sys.argv[1:]
-    proxied = Path(proxy).read_text(encoding="utf-8")
-    upstream = Path(direct).read_text(encoding="utf-8")
-    if proxied.strip() != upstream.strip():
-        raise SystemExit("Proxy response differs from the intended upstream")
-    validate(parse(proxied), parse(upstream), lambda: render(url))
+    validate(parse(Path(proxy).read_text(encoding="utf-8")),
+             parse(Path(direct).read_text(encoding="utf-8")), lambda: render(url))
 
 
 if __name__ == "__main__":
