@@ -42,6 +42,14 @@ def select(numbers, only=None, through=None, start=None, end=None):
 def plan(stack, selected):
     branches = stack["branches"]
     trunk = stack["trunk"]["name"] if isinstance(stack["trunk"], dict) else stack["trunk"]
+    numbers = [(b.get("pr") or {}).get("number") for b in branches]
+    names = [b.get("name") for b in branches]
+    if (not numbers or None in numbers or len(set(numbers)) != len(numbers)
+            or None in names or len(set(names)) != len(names) or trunk in names):
+        raise Refusal("Missing or duplicate stack membership")
+    if len(set(selected)) != len(selected) or any(n not in numbers for n in selected):
+        raise Refusal("Invalid selected PR membership")
+    selected = [n for n in numbers if n in selected]
     previous = trunk
     before, after, retarget, repairs = [], [], [], []
     parent = trunk
@@ -78,12 +86,14 @@ def run_transaction(plan, adapter, receipt_path, authorized=False, repair_author
     """
     if not authorized:
         raise Refusal("Explicit transaction authorization required")
+    if plan.get("refusals"):
+        raise Refusal("Preflight contains unresolved refusals")
     if plan.get("repairs") and not repair_authorized:
         raise Refusal("Explicit branch repair authorization required")
     receipt = {"schema_version": 1, "plan": plan, "merged": [], "pending": list(plan["merge_order"]),
                "backup_refs": [], "events": [], "state": "preflight"}
     adapter.validate(plan)
-    save_receipt(receipt_path, receipt)
+    save_receipt(receipt_path, receipt, create=True)
     def record(event, **details):
         receipt["events"].append({"event": event, **details})
         save_receipt(receipt_path, receipt)
@@ -123,7 +133,7 @@ def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
     if remote_head != old_head:
         raise Refusal("Remote branch moved since the snapshot")
     for sha in (old_base, old_head, new_base):
-        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
             raise Refusal("Repair requires full commit SHAs")
     if not branch or branch.startswith("-") or not backup_ref.startswith("refs/howdy/backups/"):
         raise Refusal("Invalid branch or backup reference")
@@ -139,7 +149,7 @@ def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
     }
 
 
-def save_receipt(path, receipt):
+def save_receipt(path, receipt, create=False):
     """Atomically persist a transaction journal outside disposable worktrees."""
     if receipt.get("schema_version") != 1:
         raise Refusal("Unsupported receipt schema")
@@ -151,7 +161,13 @@ def save_receipt(path, receipt):
             json.dump(receipt, stream, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if create:
+            try:
+                os.link(temporary, path)
+            except FileExistsError as exc:
+                raise Refusal("Receipt already exists; recover or use a new transaction") from exc
+        else:
+            os.replace(temporary, path)
         directory = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(directory)
@@ -177,7 +193,7 @@ def recovery_plan(receipt):
 def patch_identity(base, head, cwd=None):
     """Fingerprint a surviving PR's patch across an ancestry rewrite."""
     for sha in (base, head):
-        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
             raise Refusal("Patch comparison requires full commit SHAs")
     diff = subprocess.run(["git", "diff", "--binary", "--full-index", base, head, "--"],
                           cwd=cwd, capture_output=True, check=True).stdout
@@ -205,7 +221,7 @@ def validate_remote(remote, branch, base):
         raise Refusal(f"PR #{number} differs from local stack metadata")
     for field in ("headRefOid", "baseRefOid"):
         sha = remote.get(field, "")
-        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
             raise Refusal(f"PR #{number} lacks a valid {field}")
     if remote.get("state") != "OPEN":
         raise Refusal(f"PR #{number} is not open")
@@ -228,6 +244,40 @@ def validate_merge_gate(remote, expected_head, expected_base):
         raise Refusal("Checks are missing or not successful")
 
 
+def validate_snapshot(stack, repository, selected, open_prs):
+    """Check branch identities, base SHA continuity and out-of-stack dependents."""
+    result = plan(stack, selected)
+    trunk = stack["trunk"]["name"] if isinstance(stack["trunk"], dict) else stack["trunk"]
+    if trunk != repository["defaultBranchRef"]["name"]:
+        raise Refusal("Stack trunk differs from repository default branch")
+    branch_map = {b["name"]: b for b in stack["branches"]}
+    numbers = {b["pr"]["number"] for b in stack["branches"]}
+    inventory = {p["number"]: p["baseRefName"] for p in open_prs}
+    if len(inventory) != len(open_prs) or any(
+        inventory.get(b["pr"]["number"]) != b["base"] for b in stack["branches"]
+    ):
+        raise Refusal("Open PR inventory disagrees with stack metadata")
+    for pr in open_prs:
+        if pr.get("baseRefName") in branch_map and pr.get("number") not in numbers:
+            raise Refusal("Out-of-stack dependent on an affected branch")
+    previous_head = None
+    for branch in stack["branches"]:
+        remote = branch["remote"]
+        validate_remote(remote, branch["name"], branch["base"])
+        if remote["number"] != branch["pr"]["number"]:
+            raise Refusal("Remote PR number differs from stack metadata")
+        if previous_head is not None and remote["baseRefOid"] != previous_head:
+            raise Refusal("Stack base SHA differs from predecessor head")
+        previous_head = remote["headRefOid"]
+        if remote["number"] in selected:
+            try:
+                validate_merge_gate(remote, remote["headRefOid"], remote["baseRefOid"])
+            except Refusal as exc:
+                result["refusals"].append(f"PR #{remote['number']}: {exc}")
+    result["remote_snapshot"] = [b["remote"] for b in stack["branches"]]
+    return result
+
+
 def snapshot():
     data = json.loads(command("gh", "stack", "view", "--json"))
     repo = json.loads(command("gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef"))
@@ -245,6 +295,11 @@ def snapshot():
         branch["remote"] = remote
     repo["worktrees"] = command("git", "worktree", "list", "--porcelain")
     repo["worktree_status"] = command("git", "status", "--porcelain")
+    # Paginate the open PR inventory. A bounded, truncated list cannot prove topology.
+    rows = command("gh", "api", "--paginate",
+                   f"repos/{repo['nameWithOwner']}/pulls?state=open&per_page=100",
+                   "--jq", ".[] | {number, baseRefName: .base.ref}")
+    repo["open_prs"] = [json.loads(row) for row in rows.splitlines()]
     return data, repo
 
 
@@ -274,12 +329,12 @@ def main():
         stack, repo = snapshot()
         numbers = [(b.get("pr") or {}).get("number") for b in stack["branches"]]
         if args.operation == "verify":
-            result = plan(stack, [])
+            result = validate_snapshot(stack, repo, [], repo["open_prs"])
         else:
             if (args.start is None) != (args.end is None):
                 raise Refusal("--from and --to must be supplied together")
             selected = select(numbers, args.only, args.through, args.start, args.end)
-            result = plan(stack, selected)
+            result = validate_snapshot(stack, repo, selected, repo["open_prs"])
             if not (args.dry_run or args.plan):
                 raise Refusal("Execution is unavailable until the transaction adapter is verified; use --dry-run")
         result["remote_snapshot"] = [b["remote"] for b in stack["branches"]]
