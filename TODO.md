@@ -106,6 +106,7 @@
   - [ ] Falcon
   - [ ] Jekyll
   - [ ] Middleman
+  - [x] Passenger
   - [ ] Rack
   - [x] Rage
   - [ ] Ruby on Rails
@@ -492,6 +493,7 @@ TODO: conform and merge this list below into the above
 - [x] Odin HTTP
 - [x] Python FastAPI
 - [x] Ruby on Rails
+- [x] Ruby Passenger
 - [x] WEBrick
 - [x] Rust Leptos
 - [x] Zig
