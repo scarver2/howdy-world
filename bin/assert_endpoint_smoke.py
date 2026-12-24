@@ -58,8 +58,11 @@ def render(url):
 
 def main():
     proxy, direct, url = sys.argv[1:]
-    validate(parse(Path(proxy).read_text(encoding="utf-8")),
-             parse(Path(direct).read_text(encoding="utf-8")), lambda: render(url))
+    proxied = Path(proxy).read_text(encoding="utf-8")
+    upstream = Path(direct).read_text(encoding="utf-8")
+    if proxied.strip() != upstream.strip():
+        raise SystemExit("Proxy response differs from the intended upstream")
+    validate(parse(proxied), parse(upstream), lambda: render(url))
 
 
 if __name__ == "__main__":
