@@ -37,6 +37,10 @@ if ! "$ROOT_DIR/_infrastructure/proxy/nginx/test/proxy-contract-cases.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
+if ! python3 -m unittest discover -s "$ROOT_DIR/bin/tests" -p test_stack.py; then
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+fi
+
 contracts_exit_if_failed
 
 # TODO: continue with docker builds / tests
