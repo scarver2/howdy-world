@@ -68,6 +68,28 @@ def plan(stack, selected):
             "refusals": [], "receipt": None}
 
 
+def patch_identity(base, head, cwd=None):
+    """Fingerprint a surviving PR's patch across an ancestry rewrite."""
+    for sha in (base, head):
+        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise Refusal("Patch comparison requires full commit SHAs")
+    diff = subprocess.run(["git", "diff", "--binary", "--full-index", base, head, "--"],
+                          cwd=cwd, capture_output=True, check=True).stdout
+    result = subprocess.run(["git", "patch-id", "--stable"], input=diff,
+                            capture_output=True, check=True).stdout.split()
+    if not result:
+        raise Refusal("Cannot verify an empty patch")
+    return result[0].decode("ascii")
+
+
+def verify_surviving_patch(old_base, old_head, new_base, new_head, cwd=None):
+    before = patch_identity(old_base, old_head, cwd)
+    after = patch_identity(new_base, new_head, cwd)
+    if before != after:
+        raise Refusal("Surviving patch changed; retain backup refs and stop")
+    return {"before": before, "after": after, "verified": True}
+
+
 def validate_remote(remote, branch, base):
     """Validate the remote identity before accepting a planning snapshot."""
     number = remote.get("number")
