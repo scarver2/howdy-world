@@ -53,7 +53,9 @@ class PlannerTests(unittest.TestCase):
     def test_merge_gate_rejects_stale_and_unapproved(self):
         remote = dict(headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN",
                       reviewDecision="APPROVED", mergeStateStatus="CLEAN",
-                      mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}])
+                      mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}],
+                      author={"login": "author"}, reviews=[{"id": 1, "user": {"login": "reviewer"},
+                      "state": "APPROVED", "commit_id": "a" * 40, "author_association": "MEMBER"}])
         stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
         for change in ({"headRefOid": "c" * 40}, {"baseRefOid": "c" * 40},
                        {"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"},
@@ -159,7 +161,9 @@ class SnapshotTests(unittest.TestCase):
                                     headRefName=branch["name"], baseRefName=branch["base"],
                                     headRefOid=head, baseRefOid=previous, state="OPEN",
                                     reviewDecision="APPROVED", mergeStateStatus="CLEAN",
-                                    mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}])
+                                    mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}],
+                                    author={"login": "author"}, reviews=[{"id": i, "user": {"login": "reviewer"},
+                                    "state": "APPROVED", "commit_id": head, "author_association": "MEMBER"}])
             inventory.append(dict(number=branch["pr"]["number"], baseRefName=branch["base"]))
             previous = head
         result = stack.validate_snapshot(self.stack, repository, [104], inventory)
@@ -318,3 +322,52 @@ class GuardedRepairIntegrationTests(unittest.TestCase):
                 stack.repair_branch(repo, "descendant", old_base, old_head, "main",
                                     new_base, backup + "-stale", authorized=True)
             self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
+
+class NativeStackTests(unittest.TestCase):
+    def test_read_only_api_discovery_and_topology(self):
+        import json
+        calls = []
+        native = {"number": 42, "open": True, "base": {"ref": "main"},
+                  "pull_requests": [
+                      {"number": 101, "state": "open", "merged_at": None,
+                       "head": {"ref": "a", "sha": "a" * 40},
+                       "base": {"ref": "main", "sha": "0" * 40}},
+                      {"number": 102, "state": "open", "merged_at": None,
+                       "head": {"ref": "b", "sha": "b" * 40},
+                       "base": {"ref": "a", "sha": "a" * 40}},
+                  ]}
+        def run(*args):
+            calls.append(args)
+            if "--paginate" in args:
+                return "42"
+            return json.dumps(native)
+        result = stack.discover_stack("example/repo", anchor=102, run=run)
+        self.assertEqual(result["number"], 42)
+        self.assertEqual([b["pr"]["number"] for b in result["branches"]], [101, 102])
+        self.assertTrue(all("-X" not in c for c in calls))
+        native["pull_requests"][1]["base"]["ref"] = "main"
+        with self.assertRaises(stack.Refusal):
+            stack.discover_stack("example/repo", number=42, run=run)
+        native["pull_requests"][1]["base"]["ref"] = "a"
+        with self.assertRaises(stack.Refusal):
+            stack.discover_stack("example/repo", number=42, anchor=999, run=run)
+
+    def test_exact_approval_rejects_stale_self_or_dismissed(self):
+        review = {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
+                  "commit_id": "a" * 40, "author_association": "MEMBER"}
+        self.assertTrue(stack.latest_exact_approval([review], "author", "a" * 40))
+        self.assertFalse(stack.latest_exact_approval([review], "reviewer", "a" * 40))
+        self.assertFalse(stack.latest_exact_approval([review], "author", "b" * 40))
+        dismissed = dict(review, id=2, state="DISMISSED")
+        self.assertFalse(stack.latest_exact_approval([review, dismissed], "author", "a" * 40))
+
+    def test_queue_snapshot_refuses_incomplete_data(self):
+        import json
+        payload = {"data": {"repository": {"pullRequest": {"number": 104,
+                   "mergeQueueEntry": None, "autoMergeRequest": None}}}}
+        def run(*args):
+            return json.dumps(payload)
+        self.assertIsNone(stack.queue_snapshot("example/repo", 104, run=run)["mergeQueueEntry"])
+        del payload["data"]["repository"]["pullRequest"]["mergeQueueEntry"]
+        with self.assertRaises(stack.Refusal):
+            stack.queue_snapshot("example/repo", 104, run=run)
