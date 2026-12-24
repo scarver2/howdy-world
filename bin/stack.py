@@ -98,6 +98,8 @@ def run_transaction(plan, adapter, receipt_path, authorized=False, repair_author
     def record(event, **details):
         receipt["events"].append({"event": event, **details})
         save_receipt(receipt_path, receipt)
+    if hasattr(adapter, "set_recorder"):
+        adapter.set_recorder(record)
     try:
         # Backups precede any history changes or dissolution of stack metadata.
         receipt["backup_refs"] = adapter.backup(plan)
@@ -115,10 +117,18 @@ def run_transaction(plan, adapter, receipt_path, authorized=False, repair_author
             receipt["pending"].remove(number)
             record("merged", number=number, sha=result.get("sha"))
         record("repair_intent")
-        adapter.repair_and_retarget(plan, repair_authorized)
+        repair_result = adapter.repair_and_retarget(plan, repair_authorized)
+        if repair_result is not None:
+            receipt["repair_result"] = repair_result
+            record("repairs_complete")
         record("relink_intent")
-        adapter.relink(plan)
-        adapter.verify(plan)
+        relinked = adapter.relink(plan)
+        if relinked is not None:
+            receipt["relink_result"] = relinked
+            record("relinked")
+        verified = adapter.verify(plan)
+        if verified is not None:
+            receipt["verification"] = verified
         receipt["state"] = "complete"
         record("verified")
     except Exception as exc:
@@ -194,7 +204,7 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
         raise Refusal("Repair branch is checked out in a worktree")
     git_at(repository, "merge-base", "--is-ancestor", old_base, old_head)
     git_at(repository, "cat-file", "-e", new_base + "^{commit}")
-    git_at(repository, *proposal["backup_command"][1:])
+    ensure_backup_ref(repository, backup_ref, old_head)
     with tempfile.TemporaryDirectory(prefix="howdy-stack-repair-") as directory:
         worktree = Path(directory) / "checkout"
         git_at(repository, "worktree", "add", "--detach", str(worktree), old_head)
@@ -213,6 +223,44 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
         finally:
             # Remove only the disposable worktree created by this invocation.
             git_at(repository, "worktree", "remove", "--force", str(worktree))
+
+
+def ensure_backup_ref(repository, ref, sha):
+    """Create a durable ref once, or verify the transaction's existing backup."""
+    git_at(repository, "check-ref-format", ref)
+    if not ref.startswith("refs/howdy/backups/"):
+        raise Refusal("Invalid transaction backup namespace")
+    existing = git_at(repository, "for-each-ref", "--format=%(refname) %(objectname)", ref)
+    if existing:
+        if existing != f"{ref} {sha}":
+            raise Refusal("Backup ref already exists with different content")
+    else:
+        git_at(repository, "update-ref", ref, sha, "0" * 40)
+
+
+def fetch_exact(repository, branch, expected_head):
+    if remote_branch_head(repository, branch) != expected_head:
+        raise Refusal(f"Branch {branch} changed before fetch")
+    git_at(repository, "fetch", "--no-tags", "origin", "refs/heads/" + branch)
+    if git_at(repository, "rev-parse", "FETCH_HEAD") != expected_head:
+        raise Refusal(f"Fetched branch {branch} differs from captured head")
+    git_at(repository, "cat-file", "-e", expected_head + "^{commit}")
+    return expected_head
+
+
+def check_origin(repository_path, repository):
+    """Require the fetch and push origins to identify the inspected GitHub repository."""
+    expected = {
+        f"https://github.com/{repository}".casefold(),
+        f"git@github.com:{repository}".casefold(),
+        f"ssh://git@github.com/{repository}".casefold(),
+    }
+    for args in (("remote", "get-url", "origin"), ("remote", "get-url", "--push", "origin")):
+        value = git_at(repository_path, *args).casefold().rstrip("/")
+        if value.endswith(".git"):
+            value = value[:-4]
+        if value not in expected:
+            raise Refusal("Git origin does not identify the inspected GitHub repository")
 
 
 def save_receipt(path, receipt, create=False):
@@ -248,11 +296,39 @@ def recovery_plan(receipt):
     """Describe recorded progress without performing any recovery mutations."""
     if receipt.get("schema_version") != 1:
         raise Refusal("Unsupported receipt schema")
-    return {"schema_version": 1, "dry_run": True,
-            "already_merged": receipt.get("merged", []),
+    plan = receipt.get("plan", {})
+    repository = plan.get("repository")
+    events = receipt.get("events", [])
+    merged = receipt.get("merged", [])
+    unresolved = [e["number"] for e in events if e.get("event") == "merge_intent"
+                  and e.get("number") not in merged]
+    inspections = []
+    if repository:
+        for entry in plan.get("before", []):
+            inspections.append(["gh", "pr", "view", str(entry["number"]), "--repo", repository,
+                                "--json", "number,state,headRefOid,baseRefOid,baseRefName,mergeCommit"])
+    backups = {e["number"]: e["ref"] for e in events if e.get("event") == "backup_created"}
+    branches = {e["number"]: e["branch"] for e in plan.get("before", [])}
+    restore = []
+    for event in events:
+        if event.get("event") != "repair_branch_verified":
+            continue
+        number = event["number"]
+        if number not in backups or number not in branches:
+            continue
+        ref = "refs/heads/" + branches[number]
+        if branches[number] == plan.get("default_branch"):
+            continue
+        restore.append({"number": number, "requires": "Confirm current remote head and review recovery plan",
+                        "expected_remote_head": event["head"],
+                        "command": ["git", "push", f"--force-with-lease={ref}:{event['head']}",
+                                    "origin", f"{backups[number]}:{ref}"]})
+    return {"schema_version": 1, "dry_run": True, "already_merged": merged,
+            "unconfirmed_merge_intents": unresolved,
             "backup_refs": receipt.get("backup_refs", []),
             "pending": receipt.get("pending", []),
-            "warning": "Published merges cannot be automatically undone.",
+            "inspection_commands": inspections, "restore_candidates": restore,
+            "warning": "Published merges cannot be automatically undone. Re-read all refs, checks and reviews before recovery.",
             "receipt": receipt}
 
 
@@ -578,6 +654,213 @@ def guarded_merge(repository, captured, method, authorized=False, run=command):
     if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
         raise Refusal("Merge response lacks a valid resulting SHA; inspect receipt")
     return {"merged": True, "sha": sha}
+
+
+def retarget_pr(repository, number, branch, head, old_base, old_base_sha,
+                new_base, new_base_sha, authorized=False, run=command):
+    if not authorized:
+        raise Refusal("Explicit retarget authorization required")
+    before = remote_pr(repository, number, run=run)
+    validate_remote(before, branch, old_base)
+    if before["headRefOid"] != head or before["baseRefOid"] != old_base_sha:
+        raise Refusal("PR changed before retarget")
+    response = json.loads(run("gh", "api", "--method", "PATCH",
+                              f"repos/{repository}/pulls/{number}", "-f", f"base={new_base}"))
+    if response.get("number") != number or response.get("base", {}).get("ref") != new_base:
+        raise Refusal("GitHub did not confirm exact retarget")
+    after = remote_pr(repository, number, run=run)
+    validate_remote(after, branch, new_base)
+    if after["headRefOid"] != head or after["baseRefOid"] != new_base_sha:
+        raise Refusal("Retarget result differs from the verified head or base")
+    return after
+
+
+class SingleExtractionAdapter:
+    """Coordinate one selected layer. The CLI keeps this adapter disabled pending qualification."""
+
+    def __init__(self, repository_path, repository, transaction_id, run=command):
+        self.path = repository_path
+        self.repository = repository
+        self.run = run
+        if not transaction_id or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in transaction_id):
+            raise Refusal("Invalid transaction identifier")
+        self.transaction_id = transaction_id
+        self.record = lambda *args, **kwargs: None
+        self.merge_sha = None
+        self.survivors = []
+        self.native = None
+
+    def set_recorder(self, recorder):
+        self.record = recorder
+
+    def _backup_name(self, number):
+        return f"refs/howdy/backups/{self.transaction_id}/{number}"
+
+    def _same_stack(self, plan):
+        observed = discover_stack(self.repository, number=plan["stack_number"], run=self.run)
+        expected = [(p["number"], p["headRefName"], p["baseRefName"], p["headRefOid"], p["baseRefOid"])
+                    for p in plan["remote_snapshot"]]
+        actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"])
+                  for b in observed["branches"]]
+        if actual != expected or observed["trunk"] != plan["default_branch"]:
+            raise Refusal("Native stack differs from the transaction plan")
+        return observed
+
+    def _same_refs(self, plan):
+        for remote in plan["remote_snapshot"]:
+            if (remote_branch_head(self.path, remote["headRefName"]) != remote["headRefOid"]
+                    or remote_branch_head(self.path, remote["baseRefName"]) != remote["baseRefOid"]):
+                raise Refusal("Remote branch changed since preflight")
+
+    def validate(self, plan):
+        if len(plan["selected"]) != 1 or plan["merge_order"] != plan["selected"]:
+            raise Refusal("Execution currently requires exactly one selected layer")
+        if plan.get("repository") != self.repository:
+            raise Refusal("Plan repository differs from transaction repository")
+        check_origin(self.path, self.repository)
+        if git_at(self.path, "status", "--porcelain"):
+            raise Refusal("Current worktree is dirty")
+        worktrees = git_at(self.path, "worktree", "list", "--porcelain").splitlines()
+        affected = {p["headRefName"] for p in plan["remote_snapshot"]}
+        affected.update(p["baseRefName"] for p in plan["remote_snapshot"])
+        if any("branch refs/heads/" + name in worktrees for name in affected
+               if name != plan["default_branch"]):
+            raise Refusal("Affected branch is checked out in a worktree")
+        self.native = self._same_stack(plan)
+        self._same_refs(plan)
+        refreshed = inspect_constraints(self.repository, {**plan, "refusals": []}, plan["merge_method"], run=self.run)
+        if refreshed["refusals"]:
+            raise Refusal("Current repository rules refuse the operation")
+        self.original = {p["number"]: p for p in plan["remote_snapshot"]}
+        self.selected = self.original[plan["selected"][0]]
+        remote = remote_pr(self.repository, self.selected["number"], run=self.run)
+        validate_remote(remote, self.selected["headRefName"], self.selected["baseRefName"])
+        validate_merge_gate(remote, self.selected["headRefOid"], self.selected["baseRefOid"])
+
+    def backup(self, plan):
+        refs = []
+        for remote in plan["remote_snapshot"]:
+            number = remote["number"]
+            fetch_exact(self.path, remote["headRefName"], remote["headRefOid"])
+            fetch_exact(self.path, remote["baseRefName"], remote["baseRefOid"])
+            git_at(self.path, "merge-base", "--is-ancestor", remote["baseRefOid"], remote["headRefOid"])
+            ref = self._backup_name(number)
+            self.record("backup_intent", number=number, ref=ref, sha=remote["headRefOid"])
+            ensure_backup_ref(self.path, ref, remote["headRefOid"])
+            refs.append(ref)
+            self.record("backup_created", number=number, ref=ref)
+        return refs
+
+    def dissolve(self, plan):
+        self._same_refs(plan)
+        if self._same_stack(plan) != self.native:
+            raise Refusal("Native stack changed before unstack")
+        unstack_native(self.repository, self.native, authorized=True, run=self.run)
+
+    def revalidate(self, number, plan):
+        if number != self.selected["number"]:
+            raise Refusal("Attempted merge outside selection")
+        self._same_refs(plan)
+        remote = remote_pr(self.repository, number, run=self.run)
+        validate_remote(remote, self.selected["headRefName"], self.selected["baseRefName"])
+        validate_merge_gate(remote, self.selected["headRefOid"], self.selected["baseRefOid"])
+
+    def merge(self, number, plan):
+        if number != self.selected["number"]:
+            raise Refusal("Attempted merge outside selection")
+        result = guarded_merge(self.repository, self.selected, plan["merge_method"],
+                               authorized=True, run=self.run)
+        self.merge_sha = result["sha"]
+        return result
+
+    def repair_and_retarget(self, plan, authorized):
+        old = self.selected
+        if not self.merge_sha:
+            raise Refusal("Missing confirmed merge result")
+        if plan["repairs"] and not authorized:
+            raise Refusal("Explicit repair authorization required")
+        parent = old["baseRefName"]
+        fetch_exact(self.path, parent, self.merge_sha)
+        # Captured base was an ancestor of the selected head. The merge must have exactly that tree.
+        if git_at(self.path, "rev-parse", self.merge_sha + "^{tree}") != git_at(
+            self.path, "rev-parse", old["headRefOid"] + "^{tree}"
+        ):
+            raise Refusal("Merged result tree differs from the selected head")
+        if remote_branch_head(self.path, old["headRefName"]) != old["headRefOid"]:
+            raise Refusal("Selected branch changed or was removed")
+        heads = {plan["default_branch"]: plan["remote_snapshot"][0]["baseRefOid"]}
+        for p in plan["remote_snapshot"]:
+            heads[p["headRefName"]] = p["headRefOid"]
+        heads[parent] = self.merge_sha
+        results = []
+        self.survivors = []
+        for entry in plan["after"]:
+            number, branch, base = entry["number"], entry["branch"], entry["base"]
+            original = self.original[number]
+            old_head, old_base = original["headRefOid"], original["baseRefOid"]
+            expected_head, new_base = heads[branch], heads[base]
+            if remote_branch_head(self.path, branch) != expected_head or remote_branch_head(self.path, base) != new_base:
+                raise Refusal("Survivor or replacement base changed")
+            if branch == parent:
+                proof = {"verified": True, "kind": "parent receives selected patch", "head": expected_head}
+            elif old_base != new_base:
+                # Check whether an unchanged branch already represents the intended patch.
+                try:
+                    git_at(self.path, "merge-base", "--is-ancestor", new_base, old_head)
+                    proof = verify_surviving_patch(old_base, old_head, new_base, old_head, self.path)
+                    proof["head"] = old_head
+                except (Refusal, subprocess.CalledProcessError):
+                    rules = branch_rules(self.repository, branch, run=self.run)
+                    if any(rule.get("type") in {"non_fast_forward", "update"} for rule in rules):
+                        raise Refusal("Branch rewrite is restricted")
+                    self.record("repair_branch_intent", number=number, branch=branch,
+                                old_head=old_head, new_base=new_base, backup_ref=self._backup_name(number))
+                    proof = repair_branch(self.path, branch, old_base, old_head, base, new_base,
+                                          self._backup_name(number), authorized=authorized)
+                    self.record("repair_branch_verified", number=number, head=proof["head"])
+                expected_head = proof["head"]
+                heads[branch] = expected_head
+            else:
+                proof = verify_surviving_patch(old_base, old_head, new_base, expected_head, self.path)
+                proof["head"] = expected_head
+            if original["baseRefName"] != base:
+                self.record("retarget_pr_intent", number=number, base=base, head=expected_head)
+                retarget_pr(self.repository, number, branch, expected_head,
+                            original["baseRefName"], old_base, base, new_base,
+                            authorized=authorized, run=self.run)
+                self.record("retarget_pr_verified", number=number, base=base)
+            self.survivors.append({**entry, "head_sha": expected_head, "base_sha": new_base})
+            results.append({"number": number, **proof})
+        return results
+
+    def relink(self, plan):
+        self.relinked = relink_native(self.repository, self.survivors, authorized=True, run=self.run)
+        return self.relinked
+
+    def verify(self, plan):
+        selected = json.loads(self.run("gh", "pr", "view", str(self.selected["number"]),
+                                       "--repo", self.repository, "--json", "number,state,headRefOid,mergeCommit"))
+        if (selected["number"] != self.selected["number"] or selected["state"] != "MERGED"
+                or selected["headRefOid"] != self.selected["headRefOid"]
+                or (selected.get("mergeCommit") or {}).get("oid") != self.merge_sha):
+            raise Refusal("Selected PR's published merge could not be verified")
+        verification = []
+        for entry in self.survivors:
+            remote = remote_pr(self.repository, entry["number"], run=self.run)
+            validate_remote(remote, entry["branch"], entry["base"])
+            if remote["headRefOid"] != entry["head_sha"] or remote["baseRefOid"] != entry["base_sha"]:
+                raise Refusal("Surviving PR changed after repair or relink")
+            verification.append({"number": entry["number"], "head": entry["head_sha"],
+                                 "base": entry["base_sha"], "review": remote["reviewDecision"],
+                                 "checks": remote["statusCheckRollup"]})
+        if self.relinked["relinked"]:
+            observed = discover_stack(self.repository, number=self.relinked["stack_number"], run=self.run)
+            actual = [(b["pr"]["number"], b["native_head"], b["native_base"]) for b in observed["branches"]]
+            expected = [(e["number"], e["head_sha"], e["base_sha"]) for e in self.survivors]
+            if actual != expected:
+                raise Refusal("Verified native stack differs from surviving PRs")
+        return {"selected": [selected["number"]], "merge_sha": self.merge_sha,
+                "survivors": verification, "fresh_review_required_on_changed_heads": True}
 
 
 def snapshot(number=None, anchor=None):
