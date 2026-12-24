@@ -68,6 +68,38 @@ def plan(stack, selected):
             "refusals": [], "receipt": None}
 
 
+def validate_remote(remote, branch, base):
+    """Validate the remote identity before accepting a planning snapshot."""
+    number = remote.get("number")
+    if remote.get("isCrossRepository"):
+        raise Refusal(f"PR #{number} comes from another repository")
+    if remote.get("headRefName") != branch or remote.get("baseRefName") != base:
+        raise Refusal(f"PR #{number} differs from local stack metadata")
+    for field in ("headRefOid", "baseRefOid"):
+        sha = remote.get(field, "")
+        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise Refusal(f"PR #{number} lacks a valid {field}")
+    if remote.get("state") != "OPEN":
+        raise Refusal(f"PR #{number} is not open")
+
+
+def validate_merge_gate(remote, expected_head, expected_base):
+    """Check snapshot freshness and explicit approval before any merge adapter runs."""
+    if remote.get("headRefOid") != expected_head or remote.get("baseRefOid") != expected_base:
+        raise Refusal("Remote head or base changed")
+    if (remote.get("isDraft") or remote.get("state") != "OPEN"
+            or remote.get("reviewDecision") != "APPROVED"
+            or remote.get("mergeStateStatus") != "CLEAN"
+            or remote.get("mergeable") != "MERGEABLE"):
+        raise Refusal("PR is not approved and cleanly mergeable")
+    checks = remote.get("statusCheckRollup") or []
+    if not checks or any(
+        (check.get("conclusion") or check.get("state")) != "SUCCESS"
+        for check in checks
+    ):
+        raise Refusal("Checks are missing or not successful")
+
+
 def snapshot():
     data = json.loads(command("gh", "stack", "view", "--json"))
     repo = json.loads(command("gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef"))
@@ -79,10 +111,9 @@ def snapshot():
             raise Refusal("Stack branch has no PR")
         remote = json.loads(command("gh", "pr", "view", str(pr["number"]),
                                     "--repo", repo["nameWithOwner"], "--json", fields))
-        if remote["isCrossRepository"]:
-            raise Refusal(f"PR #{pr['number']} comes from another repository")
-        if remote["headRefName"] != branch["name"] or remote["baseRefName"] != branch.get("base"):
-            raise Refusal(f"PR #{pr['number']} differs from local stack metadata")
+        validate_remote(remote, branch["name"], branch.get("base"))
+        if remote["number"] != pr["number"]:
+            raise Refusal("Remote PR number differs from stack metadata")
         branch["remote"] = remote
     repo["worktrees"] = command("git", "worktree", "list", "--porcelain")
     repo["worktree_status"] = command("git", "status", "--porcelain")
