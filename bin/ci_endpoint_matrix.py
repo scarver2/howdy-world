@@ -1,27 +1,48 @@
 #!/usr/bin/env python3
 # bin/ci_endpoint_matrix.py
-"""Select endpoint builds for a pull request from changed paths."""
+"""Select changed endpoint builds without rebuilding the entire stack for a route addition."""
 import json
 import subprocess
 import sys
 
-services = subprocess.check_output(
-    ["docker", "compose", "config", "--services"], text=True
-).splitlines()
-services = sorted(set(services) - {"dashboard", "infrastructure_proxy_nginx"})
-base = sys.argv[1] if len(sys.argv) > 1 else ""
-if not base:
-    selected = services
-else:
-    paths = subprocess.check_output(
-        ["git", "diff", "--name-only", base, "HEAD"], text=True
-    ).splitlines()
-    shared = any(
-        p in ("compose.yml", ".github/workflows/endpoint-smoke.yml", "bin/ci_endpoint_matrix.py")
-        or p.startswith("_infrastructure/proxy/")
-        for p in paths
-    )
-    selected = services if shared else [
-        s for s in services if any(p.startswith(s + "/") for p in paths)
-    ]
-print(json.dumps(selected, separators=(",", ":")))
+
+def output(*args, **kwargs):
+    return subprocess.check_output(args, text=True, **kwargs)
+
+
+def main():
+    current = json.loads(output("docker", "compose", "config", "--format", "json"))
+    services = set(current["services"]) - {"dashboard", "infrastructure_proxy_nginx"}
+    base = sys.argv[1] if len(sys.argv) > 1 else ""
+    if not base:
+        print(json.dumps(sorted(services), separators=(",", ":")))
+        return
+    paths = output("git", "diff", "--name-only", base, "HEAD").splitlines()
+    selected = {service for service in services if any(p.startswith(service + "/") for p in paths)}
+    proxy = "_infrastructure/proxy/nginx/"
+    for path in paths:
+        if path.startswith(proxy + "conf.d/") and path.endswith(".conf"):
+            service = path.rsplit("/", 1)[-1].removesuffix(".conf")
+            if service in services:
+                selected.add(service)
+            elif service != "dashboard":
+                selected.update(services)
+        elif path.startswith("_infrastructure/proxy/") or path in (
+            ".github/workflows/endpoint-smoke.yml", "bin/ci_endpoint_matrix.py"
+        ):
+            selected.update(services)
+    if "compose.yml" in paths:
+        original = output("git", "show", f"{base}:compose.yml")
+        previous = json.loads(output("docker", "compose", "--project-directory", ".",
+                                     "-f", "-", "config", "--format", "json", input=original))
+        if {k: v for k, v in current.items() if k != "services"} != {
+            k: v for k, v in previous.items() if k != "services"
+        }:
+            selected.update(services)
+        else:
+            selected.update(s for s in services if current["services"][s] != previous["services"].get(s))
+    print(json.dumps(sorted(selected), separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()
