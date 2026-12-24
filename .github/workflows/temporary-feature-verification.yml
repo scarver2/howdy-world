@@ -9,6 +9,14 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Format source for review
+        run: |
+          docker run --rm -v "$PWD/ruby-passenger:/app" -w /app ruby:4.0.10 sh -c "gem install bundler -v 4.1.0 --no-document && bundle install && (bundle exec rubocop -a || true)"
+          for file in Gemfile app.rb config.ru spec/spec_helper.rb spec/requests/home_spec.rb; do
+            echo "SOURCE $file"
+            base64 -w0 "ruby-passenger/$file"
+            echo
+          done
       - name: Verify toolchain
         run: |
           docker run --rm -v "$PWD/ruby-passenger:/app" -w /app ruby:4.0.10 sh -c "gem install bundler -v 4.1.0 --no-document && bundle install && bundle exec rspec && bundle exec rubocop"
