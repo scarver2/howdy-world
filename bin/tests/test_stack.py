@@ -272,3 +272,49 @@ class InteriorExtractionTests(unittest.TestCase):
             self.assertTrue(all(v["verified"] for v in adapter.repaired.values()))
             with self.assertRaises(stack.Refusal):
                 stack.save_receipt(receipt_path, {"schema_version": 1}, create=True)
+
+class GuardedRepairIntegrationTests(unittest.TestCase):
+    def test_push_to_isolated_bare_remote(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            repo = root / "repo"
+            origin = root / "origin.git"
+            repo.mkdir()
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True,
+                           capture_output=True)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git("init", "-b", "main")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("remote", "add", "origin", str(origin))
+            git("commit", "--allow-empty", "-m", "base")
+            old_base = git("rev-parse", "HEAD")
+            git("checkout", "-b", "descendant")
+            (repo / "feature").write_text("feature\n")
+            git("add", "feature")
+            git("commit", "-m", "feature")
+            old_head = git("rev-parse", "HEAD")
+            git("checkout", "main")
+            (repo / "other").write_text("other\n")
+            git("add", "other")
+            git("commit", "-m", "new base")
+            new_base = git("rev-parse", "HEAD")
+            git("push", "origin", "main", "descendant")
+            backup = "refs/howdy/backups/test/descendant"
+            with self.assertRaises(stack.Refusal):
+                stack.repair_branch(repo, "descendant", old_base, old_head, "main",
+                                    new_base, backup)
+            self.assertEqual(stack.remote_branch_head(repo, "descendant"), old_head)
+            self.assertEqual(git("for-each-ref", "refs/howdy/backups"), "")
+            result = stack.repair_branch(repo, "descendant", old_base, old_head, "main",
+                                         new_base, backup, authorized=True)
+            self.assertTrue(result["verified"])
+            self.assertNotEqual(result["head"], old_head)
+            self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
+            self.assertEqual(git("rev-parse", backup), old_head)
+            with self.assertRaises(stack.Refusal):
+                stack.repair_branch(repo, "descendant", old_base, old_head, "main",
+                                    new_base, backup + "-stale", authorized=True)
+            self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
