@@ -439,3 +439,126 @@ class NativeMutationTests(unittest.TestCase):
         self.assertEqual(result["pull_requests"], [101, 102])
         self.assertIn("pull_requests[]=101", self.writes[0])
         self.assertIn("pull_requests[]=102", self.writes[0])
+
+class GuardedMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.remote = {"number": 104, "headRefName": "feature/104",
+                       "baseRefName": "feature/103", "headRefOid": "a" * 40,
+                       "baseRefOid": "b" * 40, "isDraft": False, "state": "OPEN",
+                       "isCrossRepository": False, "reviewDecision": "APPROVED",
+                       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
+                       "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                       "author": {"login": "author"}, "labels": []}
+        self.captured = dict(self.remote)
+        self.settings = {"nameWithOwner": "example/repo", "deleteBranchOnMerge": False,
+                         "squashMergeAllowed": True}
+        self.rules = []
+        self.review = {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
+                       "commit_id": "a" * 40, "author_association": "MEMBER"}
+        self.writes = []
+        self.queued = False
+        self.response = {"merged": True, "sha": "c" * 40}
+
+    def fake(self, *args):
+        import json
+        if args[:3] == ("gh", "repo", "view"):
+            return json.dumps(self.settings)
+        if args[:3] == ("gh", "pr", "view"):
+            return json.dumps(self.remote)
+        if "graphql" in args:
+            return json.dumps({"data": {"repository": {"pullRequest": {
+                "number": 104, "headRefOid": self.remote["headRefOid"],
+                "baseRefOid": self.remote["baseRefOid"], "autoMergeRequest": None,
+                "mergeQueueEntry": {"id": "entry"} if self.queued else None}}}})
+        if any("/rules/branches/" in a for a in args):
+            self.assertTrue(any("feature%2F103" in a for a in args))
+            return "\n".join(json.dumps(rule) for rule in self.rules)
+        if any("/reviews?" in a for a in args):
+            return json.dumps(self.review)
+        if "--method" in args:
+            self.writes.append(args)
+            return json.dumps(self.response)
+        raise AssertionError("Unexpected command")
+
+    def merge(self, authorized=True):
+        return stack.guarded_merge("example/repo", self.captured, "squash",
+                                   authorized=authorized, run=self.fake)
+
+    def test_merge_uses_expected_head_and_no_bypass(self):
+        with self.assertRaises(stack.Refusal):
+            self.merge(authorized=False)
+        self.assertEqual(self.writes, [])
+        result = self.merge()
+        self.assertEqual(result["sha"], "c" * 40)
+        self.assertIn("sha=" + "a" * 40, self.writes[0])
+        self.assertIn("merge_method=squash", self.writes[0])
+        self.assertFalse(any("bypass" in a or "admin" in a for a in self.writes[0]))
+
+    def test_stale_unapproved_or_held_pr_refuses_without_write(self):
+        for changed in ({"headRefOid": "d" * 40}, {"baseRefOid": "d" * 40},
+                        {"reviewDecision": "REVIEW_REQUIRED"},
+                        {"labels": [{"name": "DO NOT MERGE"}]},
+                        {"statusCheckRollup": [{"conclusion": "FAILURE"}]}):
+            self.remote = dict(self.captured, **changed)
+            with self.assertRaises(stack.Refusal):
+                self.merge()
+        self.remote = self.captured.copy()
+        self.review["commit_id"] = "d" * 40
+        with self.assertRaises(stack.Refusal):
+            self.merge()
+        self.assertEqual(self.writes, [])
+
+    def test_queue_rules_and_branch_deletion_refuse(self):
+        self.rules = [{"type": "merge_queue"}]
+        with self.assertRaises(stack.Refusal):
+            self.merge()
+        self.rules = []
+        self.queued = True
+        with self.assertRaises(stack.Refusal):
+            self.merge()
+        self.queued = False
+        self.settings["deleteBranchOnMerge"] = True
+        with self.assertRaises(stack.Refusal):
+            self.merge()
+        self.assertEqual(self.writes, [])
+
+    def test_failed_merge_response_stops(self):
+        self.response = {"merged": False, "message": "branch protection"}
+        with self.assertRaises(stack.Refusal):
+            self.merge()
+        self.assertEqual(len(self.writes), 1)
+
+
+class ConstraintTests(unittest.TestCase):
+    def test_method_and_rules_preflight(self):
+        from unittest.mock import patch
+        data = {"selected": [104], "before": [{"number": 104, "base": "feature/103"}],
+                "repairs": [{"number": 105, "branch": "feature/105"}], "refusals": []}
+        settings = {"squashMergeAllowed": True, "deleteBranchOnMerge": False}
+        with patch.object(stack, "repository_merge_settings", return_value=settings), patch.object(
+            stack, "branch_rules", side_effect=lambda repo, branch, **kw:
+            [{"type": "merge_queue"}] if branch == "feature/103" else [{"type": "non_fast_forward"}]
+        ):
+            result = stack.inspect_constraints("example/repo", data, "squash")
+        self.assertEqual(result["merge_method"], "squash")
+        self.assertEqual(len(result["refusals"]), 2)
+
+    def test_print_plan_formats(self):
+        import contextlib
+        import io
+        import json
+        result = {"stack_number": 42, "repository": "example/repo",
+                  "merge_order": [104], "before": [], "after": [], "retarget": [],
+                  "repairs": [], "refusals": [], "merge_method": "squash"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            stack.print_plan(result, as_json=True)
+        self.assertEqual(json.loads(out.getvalue())["merge_order"], [104])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            stack.print_plan(result, quiet=True)
+        self.assertEqual(out.getvalue(), "")
+        result["refusals"] = ["Queue required"]
+        with contextlib.redirect_stdout(out):
+            stack.print_plan(result, quiet=True)
+        self.assertIn("Refusal: Queue required", out.getvalue())
