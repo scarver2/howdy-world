@@ -4,6 +4,7 @@
 import argparse
 from datetime import datetime, timezone
 from contextlib import redirect_stdout
+import hashlib
 from uuid import uuid4
 import json
 import os
@@ -697,34 +698,41 @@ def recovery_plan(receipt, receipt_path=None):
             "receipt": receipt}
 
 
-def patch_identity(base, head, cwd=None):
-    """Fingerprint the actual committed patch, not a display-filtered diff."""
+def exact_tree_delta(base, head, cwd=None):
+    """Return canonical path/mode/old-object/new-object records of a committed delta."""
     for sha in (base, head):
         if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
             raise Refusal("Patch comparison requires full commit SHAs")
-    # A local textconv/external driver can hide a changed blob, and a local
-    # submodule-ignore setting can hide a changed gitlink. Neither is suitable
-    # evidence of preserved content. Replacement objects can likewise cause
-    # an exact SHA to resolve to another commit's tree.
-    diff = subprocess.run(["git", "--no-replace-objects", "diff", "--binary", "--full-index",
-                           "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
-                           "--submodule=short", "--no-color", "--no-renames", "--no-relative",
-                           "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
-                           "--unified=3", base, head, "--"],
-                          cwd=cwd, capture_output=True, check=True).stdout
-    result = subprocess.run(["git", "--no-replace-objects", "patch-id", "--verbatim"], input=diff,
-                            capture_output=True, check=True).stdout.split()
-    if not result:
+    # Patch-id deliberately ignores hunk positions, so an edit to a repeated
+    # block can have the same identity even if it changed the wrong occurrence.
+    # Raw tree deltas bind each path to its exact before/after object and mode.
+    output = subprocess.run(["git", "--no-replace-objects", "diff-tree", "--no-commit-id",
+                             "-r", "--raw", "-z", "--no-abbrev", "--no-renames",
+                             "--no-relative", "--no-ext-diff", "--no-textconv",
+                             "--ignore-submodules=none", base, head, "--"],
+                            cwd=cwd, capture_output=True, check=True).stdout
+    if not output:
         raise Refusal("Cannot verify an empty patch")
-    return result[0].decode("ascii")
+    fields = output.split(b"\0")
+    if fields[-1] != b"" or (len(fields) - 1) % 2:
+        raise Refusal("Unexpected raw tree delta format")
+    records = {}
+    for metadata, path in zip(fields[0:-1:2], fields[1:-1:2]):
+        parts = metadata.split()
+        if (len(parts) != 5 or not parts[0].startswith(b":")
+                or parts[-1] not in {b"A", b"D", b"M", b"T"} or not path or path in records):
+            raise Refusal("Unexpected raw tree delta record")
+        records[path] = metadata
+    return b"".join(records[path] + b"\0" + path + b"\0" for path in sorted(records))
 
 
 def verify_surviving_patch(old_base, old_head, new_base, new_head, cwd=None):
-    before = patch_identity(old_base, old_head, cwd)
-    after = patch_identity(new_base, new_head, cwd)
+    before = exact_tree_delta(old_base, old_head, cwd)
+    after = exact_tree_delta(new_base, new_head, cwd)
     if before != after:
-        raise Refusal("Surviving patch changed; retain backup refs and stop")
-    return {"before": before, "after": after, "verified": True}
+        raise Refusal("Surviving patch changed or affected base objects differ; retain backup refs and stop")
+    return {"before": hashlib.sha256(before).hexdigest(), "after": hashlib.sha256(after).hexdigest(),
+            "proof": "exact-tree-delta-sha256-v1", "verified": True}
 
 
 def validate_remote(remote, branch, base):

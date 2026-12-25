@@ -113,6 +113,55 @@ class PatchTests(unittest.TestCase):
             with self.assertRaises(stack.Refusal):
                 stack.verify_surviving_patch(base, head, new_base, changed, directory)
 
+    def test_identical_hunk_at_wrong_occurrence_does_not_verify(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            def commit(content):
+                pathlib.Path(directory, "repeated").write_text(content)
+                git("add", "repeated")
+                git("commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            block = "context A\ncontext B\ncontext C\nold\ncontext D\ncontext E\ncontext F\n"
+            original = "first\n" + block + "separator\n" + block + "last\n"
+            base = commit(original)
+            head = commit(original.replace("old\n", "new\n", 1))
+            git("checkout", "--detach", base)
+            offset = original.rindex("old\n")
+            wrong = commit(original[:offset] + original[offset:].replace("old\n", "new\n", 1))
+            self.assertNotEqual(git("rev-parse", head + "^{tree}"), git("rev-parse", wrong + "^{tree}"))
+            with self.assertRaisesRegex(stack.Refusal, "Surviving patch changed"):
+                stack.verify_surviving_patch(base, head, base, wrong, directory)
+
+    def test_changed_base_object_requires_explicit_reconciliation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            def commit(content):
+                pathlib.Path(directory, "shared").write_text(content)
+                git("add", "shared")
+                git("commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            original = "base line\n" + "context\n" * 10 + "old\n"
+            base = commit(original)
+            head = commit(original.replace("old\n", "new\n"))
+            git("checkout", "--detach", base)
+            new_base = commit(original.replace("base line\n", "other base line\n"))
+            git("cherry-pick", head)
+            new_head = git("rev-parse", "HEAD")
+            # Even a clean cherry-pick is not exact object-delta evidence when an
+            # affected input object changed; require manual reconciliation instead.
+            with self.assertRaisesRegex(stack.Refusal, "affected base objects differ"):
+                stack.verify_surviving_patch(base, head, new_base, new_head, directory)
+
     def test_textconv_cannot_hide_changed_survivor_blob(self):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
