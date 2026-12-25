@@ -113,6 +113,82 @@ class PatchTests(unittest.TestCase):
             with self.assertRaises(stack.Refusal):
                 stack.verify_surviving_patch(base, head, new_base, changed, directory)
 
+    def test_textconv_cannot_hide_changed_survivor_blob(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            def commit(files):
+                for name, content in files.items():
+                    pathlib.Path(directory, name).write_text(content)
+                    git("add", name)
+                git("commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            base = commit({".gitattributes": "masked diff=mask\n", "masked": "original\n",
+                           "visible": "original\n"})
+            head = commit({"masked": "expected\n", "visible": "shared change\n"})
+            git("checkout", "--detach", base)
+            new_base = commit({"unrelated": "other\n"})
+            git("cherry-pick", head)
+            new_head = git("rev-parse", "HEAD")
+            changed = commit({"masked": "wrong contents\n"})
+            # The custom display driver hides both actual masked-file changes.
+            git("config", "diff.mask.textconv", "true")
+            self.assertEqual(git("diff", base, head, "--", "masked"), "")
+            self.assertTrue(stack.verify_surviving_patch(base, head, new_base, new_head, directory)["verified"])
+            with self.assertRaisesRegex(stack.Refusal, "Surviving patch changed"):
+                stack.verify_surviving_patch(base, head, new_base, changed, directory)
+
+    def test_replacement_ref_cannot_substitute_commit_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            def commit(content):
+                pathlib.Path(directory, "feature").write_text(content)
+                git("add", "feature")
+                git("commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            base = commit("original\n")
+            head = commit("expected\n")
+            git("checkout", "--detach", base)
+            changed = commit("wrong contents\n")
+            original_tree = git("rev-parse", changed + "^{tree}")
+            git("replace", changed, head)
+            self.assertEqual(git("rev-parse", changed + "^{tree}"), git("rev-parse", head + "^{tree}"))
+            self.assertEqual(stack.git_at(directory, "rev-parse", changed + "^{tree}"), original_tree)
+            with self.assertRaisesRegex(stack.Refusal, "Surviving patch changed"):
+                stack.verify_surviving_patch(base, head, base, changed, directory)
+
+    def test_submodule_ignore_cannot_hide_changed_gitlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            def commit_link(oid, text):
+                git("update-index", "--add", "--cacheinfo", "160000," + oid + ",module")
+                pathlib.Path(directory, "visible").write_text(text)
+                git("add", "visible")
+                git("commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            base = commit_link("a" * 40, "original\n")
+            head = commit_link("b" * 40, "shared change\n")
+            git("checkout", "--detach", base)
+            changed = commit_link("c" * 40, "shared change\n")
+            git("config", "diff.ignoreSubmodules", "all")
+            self.assertEqual(git("diff", base, head, "--", "module"), "")
+            with self.assertRaisesRegex(stack.Refusal, "Surviving patch changed"):
+                stack.verify_surviving_patch(base, head, base, changed, directory)
+
 class ReceiptTests(unittest.TestCase):
     def test_receipt_round_trip_and_recovery(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -403,9 +403,9 @@ def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
 
 
 def git_at(repository, *args):
-    """Run Git without exposing remote URLs or command output in failures."""
+    """Run Git against original objects without exposing remote URLs on failure."""
     try:
-        result = subprocess.run(["git", "-C", str(repository), *args], capture_output=True,
+        result = subprocess.run(["git", "--no-replace-objects", "-C", str(repository), *args], capture_output=True,
                                 text=True, check=False)
     except (FileNotFoundError, PermissionError) as exc:
         raise MissingPrerequisite("Required executable git is unavailable") from exc
@@ -698,13 +698,21 @@ def recovery_plan(receipt, receipt_path=None):
 
 
 def patch_identity(base, head, cwd=None):
-    """Fingerprint a surviving PR's patch across an ancestry rewrite."""
+    """Fingerprint the actual committed patch, not a display-filtered diff."""
     for sha in (base, head):
         if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
             raise Refusal("Patch comparison requires full commit SHAs")
-    diff = subprocess.run(["git", "diff", "--binary", "--full-index", base, head, "--"],
+    # A local textconv/external driver can hide a changed blob, and a local
+    # submodule-ignore setting can hide a changed gitlink. Neither is suitable
+    # evidence of preserved content. Replacement objects can likewise cause
+    # an exact SHA to resolve to another commit's tree.
+    diff = subprocess.run(["git", "--no-replace-objects", "diff", "--binary", "--full-index",
+                           "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                           "--submodule=short", "--no-color", "--no-renames", "--no-relative",
+                           "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+                           "--unified=3", base, head, "--"],
                           cwd=cwd, capture_output=True, check=True).stdout
-    result = subprocess.run(["git", "patch-id", "--verbatim"], input=diff,
+    result = subprocess.run(["git", "--no-replace-objects", "patch-id", "--verbatim"], input=diff,
                             capture_output=True, check=True).stdout.split()
     if not result:
         raise Refusal("Cannot verify an empty patch")
