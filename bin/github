@@ -8,8 +8,9 @@ if [[ "${1:-}" != stack ]]; then
   exit 2
 fi
 shift
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "stack: python3 is required" >&2
+source "$script_dir/functions/commands.sh"
+# Map the shared prerequisite helper's failure to the stack CLI contract.
+if ! (require_command python3 >&2); then
   exit 3
 fi
 exec python3 "$script_dir/stack.py" "$@"
