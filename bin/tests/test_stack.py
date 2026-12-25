@@ -323,6 +323,75 @@ class GuardedRepairIntegrationTests(unittest.TestCase):
                                     new_base, backup + "-stale", authorized=True)
             self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
 
+class WorktreeAndConflictTests(unittest.TestCase):
+    def fixture(self, directory, conflict=False):
+        root = pathlib.Path(directory)
+        repo = root / "repo"
+        origin = root / "origin.git"
+        repo.mkdir()
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True,
+                       capture_output=True)
+        def git(*args):
+            return stack.git_at(repo, *args)
+        git("init", "-b", "main")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        git("remote", "add", "origin", str(origin))
+        (repo / "source").write_text("base\n")
+        git("add", "source")
+        git("commit", "-m", "base")
+        old_base = git("rev-parse", "HEAD")
+        git("checkout", "-b", "feature")
+        (repo / "source").write_text("feature\n")
+        git("commit", "-am", "feature")
+        old_head = git("rev-parse", "HEAD")
+        git("checkout", "main")
+        if conflict:
+            (repo / "source").write_text("replacement\n")
+            git("commit", "-am", "conflict")
+        else:
+            git("commit", "--allow-empty", "-m", "replacement")
+        new_base = git("rev-parse", "HEAD")
+        git("push", "origin", "main", "feature")
+        return repo, old_base, old_head, new_base
+
+    def test_inventory_and_dirty_linked_worktree_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            linked = pathlib.Path(directory) / "linked checkout"
+            stack.git_at(repo, "worktree", "add", str(linked), "feature")
+            (linked / "uncommitted").write_text("unsaved work\n")
+            before = stack.worktree_inventory(repo)
+            self.assertEqual(len(before), 2)
+            self.assertTrue(next(w["dirty"] for w in before if w["path"] == str(linked)))
+            refusals = stack.worktree_refusals(before, {"main", "feature"}, "main")
+            self.assertEqual(len(refusals), 2)
+            self.assertEqual(stack.worktree_refusals(before, {"main"}, "main"), [])
+            with self.assertRaises(stack.Refusal):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    "refs/howdy/backups/test/dirty", authorized=True)
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "for-each-ref", "refs/howdy/backups"), "")
+            self.assertEqual((linked / "uncommitted").read_text(), "unsaved work\n")
+            # The trunk may be checked out elsewhere, but cannot be dirty.
+            (repo / "uncommitted").write_text("trunk work\n")
+            from_linked = stack.worktree_inventory(linked)
+            self.assertTrue(stack.worktree_refusals(from_linked, {"main"}, "main"))
+
+    def test_rebase_conflict_preserves_backup_and_remote(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory, conflict=True)
+            ref = "refs/howdy/backups/test/conflict"
+            with self.assertRaisesRegex(stack.Refusal, "Git rebase failed"):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True)
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
+            self.assertEqual(len(stack.worktree_inventory(repo)), 1)
+            self.assertEqual((repo / "source").read_text(), "replacement\n")
+            self.assertEqual(stack.git_at(repo, "status", "--porcelain"), "")
+
+
 class NativeStackTests(unittest.TestCase):
     def test_read_only_api_discovery_and_topology(self):
         import json
@@ -386,6 +455,8 @@ class NativeMutationTests(unittest.TestCase):
         self.writes = []
         self.partial = False
         self.queued = False
+        self.detached = False
+        self.leave_grouped = False
 
     def fake(self, *args):
         import json
@@ -402,10 +473,15 @@ class NativeMutationTests(unittest.TestCase):
             return json.dumps({"number": number, "headRefName": pr["head"]["ref"],
                                "headRefOid": pr["head"]["sha"], "baseRefName": pr["base"]["ref"],
                                "baseRefOid": pr["base"]["sha"], "state": "OPEN", "isCrossRepository": False})
+        if any("/stacks?pull_request=" in a for a in args):
+            return "" if self.detached else "42"
         if "--method" in args:
             self.writes.append(args)
             if any(a.endswith("/unstack") for a in args):
+                if not self.partial and not self.leave_grouped:
+                    self.detached = True
                 return json.dumps(self.native) if self.partial else ""
+            self.detached = False
         return json.dumps(self.native)
 
     def test_unstack_stops_on_changed_or_partial_state(self):
@@ -422,6 +498,10 @@ class NativeMutationTests(unittest.TestCase):
             stack.unstack_native("example/repo", initial, authorized=True, run=self.fake)
         self.assertEqual(len(self.writes), 1)
         self.partial = False
+        self.leave_grouped = True
+        with self.assertRaisesRegex(stack.Refusal, "remains grouped"):
+            stack.unstack_native("example/repo", initial, authorized=True, run=self.fake)
+        self.leave_grouped = False
         self.assertTrue(stack.unstack_native("example/repo", initial, authorized=True,
                                              run=self.fake)["dissolved"])
 
@@ -435,6 +515,10 @@ class NativeMutationTests(unittest.TestCase):
         with self.assertRaises(stack.Refusal):
             stack.relink_native("example/repo", bad, authorized=True, run=self.fake)
         self.assertEqual(self.writes, [])
+        with self.assertRaisesRegex(stack.Refusal, "already grouped"):
+            stack.relink_native("example/repo", entries, authorized=True, run=self.fake)
+        self.assertEqual(self.writes, [])
+        self.detached = True
         result = stack.relink_native("example/repo", entries, authorized=True, run=self.fake)
         self.assertEqual(result["pull_requests"], [101, 102])
         self.assertIn("pull_requests[]=101", self.writes[0])
@@ -498,7 +582,8 @@ class GuardedMergeTests(unittest.TestCase):
         for changed in ({"headRefOid": "d" * 40}, {"baseRefOid": "d" * 40},
                         {"reviewDecision": "REVIEW_REQUIRED"},
                         {"labels": [{"name": "DO NOT MERGE"}]},
-                        {"statusCheckRollup": [{"conclusion": "FAILURE"}]}):
+                        {"statusCheckRollup": [{"conclusion": "FAILURE"}]},
+                        {"isDraft": True}, {"state": "CLOSED"}, {"state": "MERGED"}):
             self.remote = dict(self.captured, **changed)
             with self.assertRaises(stack.Refusal):
                 self.merge()
@@ -538,10 +623,36 @@ class ConstraintTests(unittest.TestCase):
         with patch.object(stack, "repository_merge_settings", return_value=settings), patch.object(
             stack, "branch_rules", side_effect=lambda repo, branch, **kw:
             [{"type": "merge_queue"}] if branch == "feature/103" else [{"type": "non_fast_forward"}]
-        ):
+        ), patch.object(stack, "branch_protection", return_value=False):
             result = stack.inspect_constraints("example/repo", data, "squash")
         self.assertEqual(result["merge_method"], "squash")
         self.assertEqual(len(result["refusals"]), 2)
+
+    def test_protected_intermediate_rewrite_refuses(self):
+        from unittest.mock import patch
+        data = {"selected": [101, 102], "before": [
+                    {"number": 101, "base": "main", "branch": "feature/101"},
+                    {"number": 102, "base": "feature/101", "branch": "feature/102"}],
+                "repairs": [], "refusals": []}
+        data["stages"] = stack.selection_stages("main", data["before"], data["selected"])
+        settings = {"squashMergeAllowed": True, "deleteBranchOnMerge": False}
+        with patch.object(stack, "repository_merge_settings", return_value=settings), patch.object(
+            stack, "branch_rules", return_value=[]
+        ), patch.object(stack, "branch_protection",
+                        side_effect=lambda repo, branch, **kwargs: branch == "feature/102"):
+            result = stack.inspect_constraints("example/repo", data, "squash")
+        self.assertEqual(result["branch_protection"]["feature/102"], True)
+        self.assertIn("feature/102: branch rewrite restricted", result["refusals"])
+
+    def test_branch_protection_projection_must_be_complete(self):
+        import json
+        def fake(*args):
+            self.assertIn("repos/example/repo/branches/feature%2F102", args)
+            return json.dumps({"name": "feature/102", "protected": True})
+        self.assertTrue(stack.branch_protection("example/repo", "feature/102", run=fake))
+        with self.assertRaises(stack.Refusal):
+            stack.branch_protection("example/repo", "feature/102",
+                                    run=lambda *args: '{"name": "feature/102"}')
 
     def test_print_plan_formats(self):
         import contextlib
@@ -579,7 +690,10 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_recovery_relinks_after_interruption(self):
         self.exercise(104, "squash", interrupt_relink=True)
 
-    def exercise(self, selected, merge_method, interrupt_relink=False):
+    def test_restore_original_group_after_premerge_interruption(self):
+        self.exercise(104, "squash", interrupt_before_merge=True)
+
+    def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -660,6 +774,10 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             "mergeQueueEntry": None, "autoMergeRequest": None}}}})
                     if any("/rules/branches/" in a for a in args):
                         return ""
+                    if any("/branches/" in a for a in args):
+                        from urllib.parse import unquote
+                        branch = unquote(next(a.split("/branches/")[1] for a in args if "/branches/" in a))
+                        return json.dumps({"name": branch, "protected": False})
                     if any("/reviews?" in a for a in args):
                         path = next(a for a in args if "/reviews?" in a)
                         number = int(path.split("/pulls/")[1].split("/")[0])
@@ -733,6 +851,33 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake)
             # The fixture's origin is a temporary bare repository, never a live GitHub remote.
             with patch.object(stack, "check_origin"):
+                if interrupt_before_merge:
+                    with patch.object(adapter, "revalidate", side_effect=stack.Refusal("Simulated gate drift")):
+                        with self.assertRaises(stack.Refusal):
+                            stack.run_transaction(plan, adapter, root / "receipt.json",
+                                                  authorized=True, repair_authorized=True)
+                    interrupted = json.loads((root / "receipt.json").read_text())
+                    self.assertEqual(interrupted["merged"], [])
+                    self.assertEqual(host.members, [])
+                    self.assertTrue(stack.recovery_plan(interrupted, root / "receipt.json")["recovery_candidates"])
+                    unsafe = dict(interrupted, events=interrupted["events"] + [{"event": "merge_intent", "number": selected}])
+                    with self.assertRaises(stack.Refusal):
+                        stack.recover_relink(unsafe, root / "receipt.json", repo,
+                                             authorized=True, run=host.fake)
+                    receipt = stack.recover_relink(interrupted, root / "receipt.json", repo,
+                                                   authorized=True, run=host.fake)
+                    self.assertEqual(receipt["state"], "restored")
+                    self.assertEqual(receipt["merged"], [])
+                    self.assertEqual(receipt["pending"], [selected])
+                    self.assertEqual(host.members, list(branches))
+                    self.assertEqual([p for p in host.writes if p[1].endswith("/merge")], [])
+                    self.assertEqual(initial, {n: (remote_head(p["branch"]), remote_head(p["base"]))
+                                               for n, p in branches.items()})
+                    writes = len(host.writes)
+                    stack.recover_relink(receipt, root / "receipt.json", repo,
+                                         authorized=True, run=host.fake)
+                    self.assertEqual(len(host.writes), writes)
+                    return
                 if interrupt_relink:
                     with self.assertRaises(stack.Refusal):
                         stack.run_transaction(plan, adapter, root / "receipt.json",
@@ -936,21 +1081,25 @@ class CliExecutionTests(unittest.TestCase):
                 "worktrees": "", "worktree_status": "", "open_prs": inventory}
         return {"number": 42, "trunk": "main", "branches": branches}, repo
 
-    def invoke(self, args):
+    def invoke(self, args, snapshot_error=None, execution_error=None, failed_check=False, actions=False):
         import contextlib
         import io
         import json
         from unittest.mock import patch
         supplied = self.make_snapshot()
+        if failed_check:
+            supplied[0]["branches"][0]["remote"]["statusCheckRollup"] = [{"conclusion": "FAILURE"}]
         output, errors = io.StringIO(), io.StringIO()
-        with patch.object(stack, "snapshot", return_value=supplied), patch.object(
+        with patch.object(stack, "snapshot", return_value=supplied, side_effect=snapshot_error), patch.object(
             stack, "inspect_constraints", side_effect=lambda repo, result, method, **kwargs:
             dict(result, merge_method=method)
         ), patch.object(stack, "command", return_value="/tmp/repo"), patch.object(
             stack, "make_receipt_path", return_value=(pathlib.Path("/tmp/receipt.json"), "test-id")
-        ), patch.object(stack, "execute_plan", return_value={"merged": [101], "state": "complete"}) as execute, patch.object(
+        ), patch.object(stack, "execute_plan", return_value={"merged": [101], "state": "complete"},
+                       side_effect=execution_error) as execute, patch.object(
             stack.sys, "argv", ["stack.py", *args]
-        ), patch.object(stack.sys.stdin, "isatty", return_value=False), contextlib.redirect_stdout(
+        ), patch.dict(stack.os.environ, {"GITHUB_ACTIONS": "true" if actions else "false"}), patch.object(
+            stack.sys.stdin, "isatty", return_value=False), contextlib.redirect_stdout(
             output
         ), contextlib.redirect_stderr(errors):
             code = stack.main()
@@ -978,3 +1127,55 @@ class CliExecutionTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(count, 1)
         self.assertEqual(json.loads(output)["merged"], [101])
+
+    def test_exit_codes_and_json_preflight_failure(self):
+        import json
+        tests = [
+            (["merge", "--only", "101", "--plan=json"], {"failed_check": True}, 1),
+            (["merge", "--only", "999", "--plan=json"], {}, 2),
+            (["merge", "--only", "101", "--plan=json"],
+             {"snapshot_error": stack.MissingPrerequisite("gh unavailable")}, 3),
+            (["merge", "--only", "101", "--format=json"], {}, 4),
+        ]
+        for args, options, expected in tests:
+            with self.subTest(exit_code=expected):
+                code, output, errors, count = self.invoke(args, actions=True, **options)
+                self.assertEqual(code, expected)
+                payload = json.loads(output)
+                self.assertEqual(payload["schema_version"], 1)
+                self.assertEqual(payload["exit_code"], expected)
+                self.assertEqual(count, 0)
+                self.assertIn("::error::", errors)
+
+    def test_json_interruption_has_receipt_path(self):
+        import json
+        code, output, errors, count = self.invoke(
+            ["merge", "--only", "101", "--yes", "--repair-branches", "--format=json"],
+            execution_error=stack.Refusal("simulated interrupted operation"), actions=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(count, 1)
+        payload = json.loads(output)
+        self.assertEqual(payload["receipt"], "/tmp/receipt.json")
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["exit_code"], 1)
+        self.assertIn("::error::", errors)
+
+    def test_quiet_success_and_annotation_escaping(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        code, output, errors, count = self.invoke(
+            ["merge", "--only", "101", "--yes", "--repair-branches", "--quiet"])
+        self.assertEqual((code, output, errors, count), (0, "", "", 1))
+        out = io.StringIO()
+        with patch.dict(stack.os.environ, {"GITHUB_ACTIONS": "true"}), contextlib.redirect_stderr(out):
+            stack.actions_error("line%\r\n::error::injected")
+        self.assertEqual(out.getvalue(), "::error::line%25%0D%0A::error::injected\n")
+
+    def test_missing_executable_is_prerequisite_failure(self):
+        from unittest.mock import patch
+        with patch.object(stack.subprocess, "run", side_effect=FileNotFoundError):
+            with self.assertRaises(stack.MissingPrerequisite):
+                stack.command("gh", "auth", "status")
+            with self.assertRaises(stack.MissingPrerequisite):
+                stack.git_at("/tmp/repo", "status")
