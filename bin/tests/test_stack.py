@@ -11,6 +11,11 @@ stack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stack)
 
 
+def inventory_entry(number, head, base, head_repo="example/repo"):
+    return {"number": number, "headRefName": head, "baseRefName": base,
+            "headRepository": head_repo, "baseRepository": "example/repo"}
+
+
 class FixtureFence:
     """The simulated host serializes its writers for the fixture only."""
     def __init__(self, held=True):
@@ -172,7 +177,7 @@ class SnapshotTests(unittest.TestCase):
     setUp = PlannerTests.setUp
 
     def test_snapshot_checks_topology_and_gates(self):
-        repository = {"defaultBranchRef": {"name": "main"}}
+        repository = {"defaultBranchRef": {"name": "main"}, "nameWithOwner": "example/repo"}
         previous = "0" * 40
         inventory = []
         for i, branch in enumerate(self.stack["branches"], 1):
@@ -184,13 +189,17 @@ class SnapshotTests(unittest.TestCase):
                                     mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}],
                                     author={"login": "author"}, reviews=[{"id": i, "user": {"login": "reviewer"},
                                     "state": "APPROVED", "commit_id": head, "author_association": "MEMBER"}])
-            inventory.append(dict(number=branch["pr"]["number"], baseRefName=branch["base"]))
+            inventory.append(inventory_entry(branch["pr"]["number"], branch["name"], branch["base"]))
             previous = head
         result = stack.validate_snapshot(self.stack, repository, [104], inventory)
         self.assertEqual(result["refusals"], [])
+        self.stack["branches"][4]["remote"]["title"] = "Review canary (do not merge)"
+        held = stack.validate_snapshot(self.stack, repository, [104], inventory)
+        self.assertIn("held survivor", held["refusals"][0])
+        del self.stack["branches"][4]["remote"]["title"]
         with self.assertRaises(stack.Refusal):
             stack.validate_snapshot(self.stack, repository, [104],
-                                    inventory + [{"number": 999, "baseRefName": "feature/104"}])
+                                    inventory + [inventory_entry(999, "outside", "feature/104")])
         with self.assertRaises(stack.Refusal):
             stack.validate_snapshot(self.stack, repository, [104], inventory[:-1])
         remote = self.stack["branches"][3]["remote"]
@@ -572,8 +581,10 @@ class GuardedMergeTests(unittest.TestCase):
                        "author": {"login": "author"}, "labels": []}
         self.captured = dict(self.remote)
         self.settings = {"nameWithOwner": "example/repo", "deleteBranchOnMerge": False,
-                         "squashMergeAllowed": True}
+                         "squashMergeAllowed": True, "defaultBranchRef": {"name": "main"}}
         self.rules = []
+        self.trunk_rules = []
+        self.trunk_protected = False
         self.review = {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
                        "commit_id": "a" * 40, "author_association": "MEMBER"}
         self.writes = []
@@ -598,8 +609,10 @@ class GuardedMergeTests(unittest.TestCase):
                 "baseRefOid": self.remote["baseRefOid"], "autoMergeRequest": None,
                 "mergeQueueEntry": {"id": "entry"} if self.queued else None}}}})
         if any("/rules/branches/" in a for a in args):
-            self.assertTrue(any("feature%2F103" in a for a in args))
-            return "\n".join(json.dumps(rule) for rule in self.rules)
+            rules = self.trunk_rules if any("/rules/branches/main?" in a for a in args) else self.rules
+            return "\n".join(json.dumps(rule) for rule in rules)
+        if any("/branches/main" in a for a in args):
+            return json.dumps({"name": "main", "protected": self.trunk_protected})
         if any("/reviews?" in a for a in args):
             return json.dumps(self.review)
         if "--method" in args:
@@ -628,6 +641,13 @@ class GuardedMergeTests(unittest.TestCase):
             stack.retarget_pr("example/repo", 104, "feature/104", "a" * 40,
                               "feature/103", "b" * 40, "main", "0" * 40,
                               authorized=True, run=self.fake, fence=self.fence)
+        self.assertEqual(self.writes, [])
+
+    def test_inherited_trunk_policy_refuses_interior_merge_despite_green_checks(self):
+        for rules, protected in (([], True), ([{"type": "required_status_checks"}], False)):
+            self.trunk_rules, self.trunk_protected = rules, protected
+            with self.assertRaisesRegex(stack.Refusal, "inherits protection"):
+                self.merge()
         self.assertEqual(self.writes, [])
 
     def test_merge_uses_expected_head_and_no_bypass(self):
@@ -680,11 +700,14 @@ class ConstraintTests(unittest.TestCase):
     def test_method_and_rules_preflight(self):
         from unittest.mock import patch
         data = {"selected": [104], "before": [{"number": 104, "base": "feature/103"}],
-                "repairs": [{"number": 105, "branch": "feature/105"}], "refusals": []}
-        settings = {"squashMergeAllowed": True, "deleteBranchOnMerge": False}
+                "repairs": [{"number": 105, "branch": "feature/105"}], "refusals": [],
+                "default_branch": "main"}
+        settings = {"squashMergeAllowed": True, "deleteBranchOnMerge": False,
+                    "defaultBranchRef": {"name": "main"}}
         with patch.object(stack, "repository_merge_settings", return_value=settings), patch.object(
             stack, "branch_rules", side_effect=lambda repo, branch, **kw:
-            [{"type": "merge_queue"}] if branch == "feature/103" else [{"type": "non_fast_forward"}]
+            [{"type": "merge_queue"}] if branch == "feature/103" else
+            [{"type": "non_fast_forward"}] if branch == "feature/105" else []
         ), patch.object(stack, "branch_protection", return_value=False):
             result = stack.inspect_constraints("example/repo", data, "squash")
         self.assertEqual(result["merge_method"], "squash")
@@ -697,7 +720,8 @@ class ConstraintTests(unittest.TestCase):
                     {"number": 102, "base": "feature/101", "branch": "feature/102"}],
                 "repairs": [], "refusals": []}
         data["stages"] = stack.selection_stages("main", data["before"], data["selected"])
-        settings = {"squashMergeAllowed": True, "deleteBranchOnMerge": False}
+        settings = {"squashMergeAllowed": True, "deleteBranchOnMerge": False,
+                    "defaultBranchRef": {"name": "main"}}
         with patch.object(stack, "repository_merge_settings", return_value=settings), patch.object(
             stack, "branch_rules", return_value=[]
         ), patch.object(stack, "branch_protection",
@@ -705,6 +729,24 @@ class ConstraintTests(unittest.TestCase):
             result = stack.inspect_constraints("example/repo", data, "squash")
         self.assertEqual(result["branch_protection"]["feature/102"], True)
         self.assertIn("feature/102: branch rewrite restricted", result["refusals"])
+
+    def test_preflight_preserves_inherited_trunk_rules(self):
+        from unittest.mock import patch
+        rows = [{"number": 101, "branch": "feature/101", "base": "main"},
+                {"number": 102, "branch": "feature/102", "base": "feature/101"}]
+        settings = {"squashMergeAllowed": True, "deleteBranchOnMerge": False,
+                    "defaultBranchRef": {"name": "main"}}
+        with patch.object(stack, "repository_merge_settings", return_value=settings), patch.object(
+            stack, "branch_rules", return_value=[]
+        ), patch.object(stack, "branch_protection",
+                        side_effect=lambda repo, branch, **kwargs: branch == "main"):
+            interior = {"selected": [102], "before": rows, "repairs": [], "refusals": []}
+            result = stack.inspect_constraints("example/repo", interior, "squash")
+            self.assertTrue(result["stack_trunk_protection"]["protected"])
+            self.assertIn("inherits protection", result["refusals"][0])
+            prefix = {"selected": [101, 102], "before": rows, "repairs": [], "refusals": [],
+                      "stages": stack.selection_stages("main", rows, [101, 102])}
+            self.assertEqual(stack.inspect_constraints("example/repo", prefix, "squash")["refusals"], [])
 
     def test_branch_protection_projection_must_be_complete(self):
         import json
@@ -755,7 +797,17 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_restore_original_group_after_premerge_interruption(self):
         self.exercise(104, "squash", interrupt_before_merge=True)
 
-    def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False):
+    def test_new_trunk_protection_after_backup_refuses_before_unstack(self):
+        self.exercise(104, "squash", before_unstack_drift="policy")
+
+    def test_new_shared_head_after_backup_refuses_before_unstack(self):
+        self.exercise(104, "squash", before_unstack_drift="inventory")
+
+    def test_new_survivor_hold_after_backup_refuses_before_unstack(self):
+        self.exercise(104, "squash", before_unstack_drift="hold")
+
+    def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
+                 before_unstack_drift=None):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -799,6 +851,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.stack_number = 42
                     self.writes = []
                     self.interrupt_relink = interrupt_relink
+                    self.trunk_protected = False
+                    self.extra_inventory = []
+                    self.held = set()
 
                 def pr(self, number):
                     p = branches[number]
@@ -809,7 +864,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             "state": p["state"], "isDraft": False, "isCrossRepository": False,
                             "reviewDecision": "APPROVED" if unchanged else "REVIEW_REQUIRED",
                             "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
-                            "labels": [], "author": {"login": "author"},
+                            "labels": [{"name": "hold"}] if number in self.held else [], "author": {"login": "author"},
                             "statusCheckRollup": [{"conclusion": "SUCCESS" if unchanged else "PENDING"}],
                             "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
 
@@ -834,12 +889,16 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                         return json.dumps({"data": {"repository": {"pullRequest": {
                             "number": number, "headRefOid": p["headRefOid"], "baseRefOid": p["baseRefOid"],
                             "mergeQueueEntry": None, "autoMergeRequest": None}}}})
+                    if any("/pulls?state=open" in a for a in args):
+                        rows = [inventory_entry(n, p["branch"], p["base"])
+                                for n, p in branches.items() if p["state"] == "OPEN"]
+                        return "\n".join(json.dumps(row) for row in rows + self.extra_inventory)
                     if any("/rules/branches/" in a for a in args):
                         return ""
                     if any("/branches/" in a for a in args):
                         from urllib.parse import unquote
                         branch = unquote(next(a.split("/branches/")[1] for a in args if "/branches/" in a))
-                        return json.dumps({"name": branch, "protected": False})
+                        return json.dumps({"name": branch, "protected": self.trunk_protected and branch == "main"})
                     if any("/reviews?" in a for a in args):
                         path = next(a for a in args if "/reviews?" in a)
                         number = int(path.split("/pulls/")[1].split("/")[0])
@@ -906,14 +965,36 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                 b["remote"]["reviews"] = [{"id": 1, "user": {"login": "reviewer"},
                                            "state": "APPROVED", "commit_id": b["native_head"],
                                            "author_association": "MEMBER"}]
-            config = {"defaultBranchRef": {"name": "main"}}
-            inventory = [{"number": n, "baseRefName": p["base"]} for n, p in branches.items()]
+            config = {"defaultBranchRef": {"name": "main"}, "nameWithOwner": "example/repo"}
+            inventory = [inventory_entry(n, p["branch"], p["base"]) for n, p in branches.items()]
             plan = stack.validate_snapshot(native, config, [selected], inventory)
             plan.update(repository="example/repo", stack_number=42, default_branch="main", merge_method=merge_method)
             fence = FixtureFence()
             adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake, fence=fence)
             # The fixture's origin is a temporary bare repository, never a live GitHub remote.
             with patch.object(stack, "check_origin"):
+                if before_unstack_drift:
+                    backup = adapter.backup
+                    def backup_then_drift(plan):
+                        refs = backup(plan)
+                        if before_unstack_drift == "policy":
+                            host.trunk_protected = True
+                        elif before_unstack_drift == "inventory":
+                            host.extra_inventory = [inventory_entry(999, "feature/105", "main")]
+                        else:
+                            host.held.add(105)
+                        return refs
+                    with patch.object(adapter, "backup", side_effect=backup_then_drift):
+                        with self.assertRaises(stack.Interrupted):
+                            stack.run_transaction(plan, adapter, root / "receipt.json",
+                                                  authorized=True, repair_authorized=True)
+                    journal = json.loads((root / "receipt.json").read_text())
+                    self.assertEqual(journal["merged"], [])
+                    self.assertEqual(host.writes, [])
+                    self.assertEqual(host.members, list(branches))
+                    self.assertEqual(initial, {n: (remote_head(p["branch"]), remote_head(p["base"]))
+                                               for n, p in branches.items()})
+                    return
                 if interrupt_before_merge:
                     with patch.object(adapter, "revalidate", side_effect=stack.Refusal("Simulated gate drift")):
                         with self.assertRaises(stack.Refusal):
@@ -1162,7 +1243,7 @@ class CliExecutionTests(unittest.TestCase):
                       "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
             branches.append({"name": name, "base": base, "pr": {"number": number, "state": "OPEN"},
                              "remote": remote})
-            inventory.append({"number": number, "baseRefName": base})
+            inventory.append(inventory_entry(number, name, base))
             base, base_sha = name, head
         repo = {"defaultBranchRef": {"name": "main"}, "nameWithOwner": "example/repo",
                 "worktrees": "", "worktree_status": "", "open_prs": inventory}
@@ -1338,3 +1419,31 @@ class ReviewRegressionTests(unittest.TestCase):
                     stack.run_transaction({"merge_order": [104], "repairs": []}, Adapter(), path, authorized=True)
             self.assertEqual(ctx.exception.exit_code, 1)
             self.assertTrue(ctx.exception.journal_failed)
+
+
+class InventorySafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.entries = [{"number": 101, "branch": "feature/101", "base": "main"},
+                        {"number": 102, "branch": "feature/102", "base": "feature/101"}]
+        self.open = [inventory_entry(101, "feature/101", "main"),
+                     inventory_entry(102, "feature/102", "feature/101")]
+
+    def test_shared_head_and_out_of_stack_dependent_refuse(self):
+        stack.validate_open_pr_inventory("example/repo", self.entries, self.open)
+        for candidate in (inventory_entry(200, "feature/102", "main"),
+                          inventory_entry(200, "outside", "feature/101", "fork/repo"),
+                          inventory_entry(200, "feature/102", "main", None),
+                          inventory_entry(200, "main", "release")):
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(stack.InvalidConfiguration):
+                    stack.validate_open_pr_inventory("example/repo", self.entries, self.open + [candidate])
+        # An unrelated fork with the same head name is not the same branch.
+        stack.validate_open_pr_inventory("example/repo", self.entries,
+                                         self.open + [inventory_entry(200, "feature/102", "main", "fork/repo")])
+
+    def test_missing_and_changed_inventory_identity_fails_closed(self):
+        for changed in (dict(self.open[0], headRefName="other"),
+                        dict(self.open[0], headRepository="fork/repo"),
+                        {"number": 101, "baseRefName": "main"}):
+            with self.assertRaises(stack.InvalidConfiguration):
+                stack.validate_open_pr_inventory("example/repo", self.entries, [changed, self.open[1]])
