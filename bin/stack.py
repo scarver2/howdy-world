@@ -754,6 +754,13 @@ def latest_exact_approval(reviews, author, head):
     )
 
 
+def has_hold(remote):
+    labels = {label["name"].casefold().replace("_", "-").replace(" ", "-")
+              for label in remote.get("labels") or []}
+    title = (remote.get("title") or "").casefold().replace("-", " ").replace("_", " ")
+    return bool(labels & {"hold", "held", "do-not-merge", "blocked", "merge-hold"}) or "do not merge" in title
+
+
 def validate_merge_gate(remote, expected_head, expected_base):
     """Check snapshot freshness and explicit approval before any merge adapter runs."""
     if remote.get("headRefOid") != expected_head or remote.get("baseRefOid") != expected_base:
@@ -765,10 +772,8 @@ def validate_merge_gate(remote, expected_head, expected_base):
                                  (remote.get("author") or {}).get("login") or "",
                                  expected_head):
         raise Refusal("No independent approval on the exact head")
-    labels = {label["name"].casefold().replace("_", "-").replace(" ", "-")
-              for label in remote.get("labels", [])}
-    if labels & {"hold", "held", "do-not-merge", "blocked", "merge-hold"}:
-        raise Refusal("PR has a hold label")
+    if has_hold(remote):
+        raise Refusal("PR has an explicit hold marker")
     checks = remote.get("statusCheckRollup") or []
     if not checks:
         raise CheckFailure("Checks are missing")
@@ -801,22 +806,58 @@ def require_fresh_context(remote, boundary):
             raise Refusal("Fresh checks required after stage context changed")
 
 
+def open_pr_inventory(repository, run=command):
+    """Read every open PR, including head repository identity for shared branches."""
+    rows = run("gh", "api", "--paginate",
+               f"repos/{repository}/pulls?state=open&per_page=100",
+               "--jq", ".[] | {number, baseRefName: .base.ref, headRefName: .head.ref, "
+               "baseRepository: .base.repo.full_name, headRepository: .head.repo.full_name}")
+    return [json.loads(row) for row in rows.splitlines()]
+
+
+def validate_open_pr_inventory(repository, entries, open_prs):
+    """Refuse dependencies and shared head refs even outside native stack metadata."""
+    expected = {entry["number"]: entry for entry in entries}
+    if len(expected) != len(entries):
+        raise InvalidConfiguration("Duplicate stack member")
+    branches = {entry["branch"] for entry in entries}
+    affected_heads = branches | ({entries[0]["base"]} if entries else set())
+    observed = {}
+    repository = repository.casefold()
+    for pr in open_prs:
+        number = pr.get("number")
+        base = pr.get("baseRefName")
+        head = pr.get("headRefName")
+        base_repo = pr.get("baseRepository")
+        head_repo = pr.get("headRepository")
+        if (type(number) is not int or number < 1 or number in observed
+                or not isinstance(base, str) or not base or not isinstance(head, str) or not head
+                or not isinstance(base_repo, str) or base_repo.casefold() != repository
+                or "headRepository" not in pr
+                or (head_repo is not None and not isinstance(head_repo, str))):
+            raise InvalidConfiguration("Incomplete or duplicate open PR inventory")
+        observed[number] = pr
+        if number in expected:
+            member = expected[number]
+            if (head != member["branch"] or base != member["base"]
+                    or not head_repo or head_repo.casefold() != repository):
+                raise InvalidConfiguration("Open PR inventory disagrees with stack identity")
+        elif base in branches:
+            raise InvalidConfiguration(f"Out-of-stack dependent PR #{number} on an affected branch")
+        elif head in affected_heads and (head_repo is None or head_repo.casefold() == repository):
+            raise InvalidConfiguration(f"Out-of-stack PR #{number} shares an affected head branch")
+    if not set(expected) <= set(observed):
+        raise InvalidConfiguration("Open PR inventory is missing a stack member")
+
+
 def validate_snapshot(stack, repository, selected, open_prs):
     """Check branch identities, base SHA continuity and out-of-stack dependents."""
     result = plan(stack, selected)
     trunk = stack["trunk"]["name"] if isinstance(stack["trunk"], dict) else stack["trunk"]
     if trunk != repository["defaultBranchRef"]["name"]:
         raise InvalidConfiguration("Stack trunk differs from repository default branch")
-    branch_map = {b["name"]: b for b in stack["branches"]}
-    numbers = {b["pr"]["number"] for b in stack["branches"]}
-    inventory = {p["number"]: p["baseRefName"] for p in open_prs}
-    if len(inventory) != len(open_prs) or any(
-        inventory.get(b["pr"]["number"]) != b["base"] for b in stack["branches"]
-    ):
-        raise InvalidConfiguration("Open PR inventory disagrees with stack metadata")
-    for pr in open_prs:
-        if pr.get("baseRefName") in branch_map and pr.get("number") not in numbers:
-            raise InvalidConfiguration("Out-of-stack dependent on an affected branch")
+    validate_open_pr_inventory(repository["nameWithOwner"], result["before"], open_prs)
+    result["open_pr_inventory"] = open_prs
     previous_head = None
     for branch in stack["branches"]:
         remote = branch["remote"]
@@ -826,6 +867,8 @@ def validate_snapshot(stack, repository, selected, open_prs):
         if previous_head is not None and remote["baseRefOid"] != previous_head:
             raise Refusal("Stack base SHA differs from predecessor head")
         previous_head = remote["headRefOid"]
+        if selected and has_hold(remote) and remote["number"] not in selected:
+            result["refusals"].append(f"PR #{remote['number']}: held survivor would be affected by stack mutation")
         if remote["number"] in selected:
             try:
                 validate_merge_gate(remote, remote["headRefOid"], remote["baseRefOid"])
@@ -1010,7 +1053,7 @@ def review_snapshot(repository, number, run=command):
 
 REMOTE_FIELDS = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
                  "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,"
-                 "statusCheckRollup,author,labels")
+                 "statusCheckRollup,author,labels,title")
 
 
 def remote_pr(repository, number, run=command):
@@ -1050,6 +1093,21 @@ def branch_protection(repository, branch, run=command):
     return data["protected"]
 
 
+def inherited_policy_refusal(trunk, target, rules, protected):
+    """Do not dissolve inherited stack protection without proving policy parity.
+
+    Native stacks apply trunk protection to all members. Direct interior merges
+    after unstacking are governed by the configured target. A protected flag or
+    rule listing does not prove classic rules, exemptions and required review
+    contexts are equivalent. Until a qualified parity provider exists, refuse
+    interior extraction whenever the trunk has any observed protection.
+    """
+    if target != trunk and (protected or rules):
+        return (f"{target}: native stack inherits protection from {trunk}; "
+                "cannot prove that unstacking preserves all inherited requirements")
+    return None
+
+
 def rewrite_restricted(rules, protected):
     return protected or any(rule.get("type") in {"non_fast_forward", "update"} for rule in rules)
 
@@ -1083,7 +1141,7 @@ def validate_pr_identity(remote, number, branch, head, base, base_sha):
         raise Refusal("PR head or configured base changed at publication boundary")
 
 
-def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None):
+def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None, trunk=None):
     """Merge one approved head after fresh identity, queue, rules and review checks."""
     if not authorized:
         raise Refusal("Explicit merge authorization required")
@@ -1093,9 +1151,19 @@ def guarded_merge(repository, captured, method, authorized=False, run=command, f
         raise Refusal("Invalid PR number")
     settings = repository_merge_settings(repository, run=run)
     validate_merge_method(settings, method)
-    rules = branch_rules(repository, captured["baseRefName"], run=run)
+    default_branch = (settings.get("defaultBranchRef") or {}).get("name")
+    if not default_branch or (trunk is not None and trunk != default_branch):
+        raise Refusal("Repository default branch is unknown or changed")
+    target = captured["baseRefName"]
+    rules = branch_rules(repository, target, run=run)
     if any(rule.get("type") == "merge_queue" for rule in rules):
         raise Refusal("Target requires merge queue; direct merge refused")
+    if target != default_branch:
+        trunk_rules = branch_rules(repository, default_branch, run=run)
+        trunk_protected = branch_protection(repository, default_branch, run=run)
+        refusal = inherited_policy_refusal(default_branch, target, trunk_rules, trunk_protected)
+        if refusal:
+            raise Refusal(refusal)
     remote = remote_pr(repository, number, run=run)
     validate_remote(remote, captured["headRefName"], captured["baseRefName"])
     validate_merge_gate(remote, captured["headRefOid"], captured["baseRefOid"])
@@ -1121,6 +1189,8 @@ def retarget_pr(repository, number, branch, head, old_base, old_base_sha,
         raise Refusal("Explicit retarget authorization required")
     require_publication_fence(fence, repository)
     before = remote_pr(repository, number, run=run)
+    if has_hold(before):
+        raise Refusal("PR has an explicit hold marker; retarget refused")
     validate_remote(before, branch, old_base)
     if before["headRefOid"] != head or before["baseRefOid"] != old_base_sha:
         raise Refusal("PR changed before retarget")
@@ -1189,6 +1259,20 @@ class SingleExtractionAdapter:
         if refusals:
             raise Refusal("; ".join(refusals))
 
+    def _check_inventory(self, entries):
+        validate_open_pr_inventory(self.repository, entries, open_pr_inventory(self.repository, run=self.run))
+
+    def _check_policy(self, plan):
+        refreshed = inspect_constraints(self.repository, {**plan, "refusals": []}, plan["merge_method"], run=self.run)
+        if refreshed["refusals"]:
+            raise Refusal("Current repository rules refuse the operation: " + "; ".join(refreshed["refusals"]))
+
+    def _check_survivor_holds(self, plan):
+        for entry in plan["before"]:
+            remote = remote_pr(self.repository, entry["number"], run=self.run)
+            if has_hold(remote):
+                raise Refusal(f"PR #{entry['number']} has an explicit hold marker; stack mutation refused")
+
     def validate(self, plan):
         require_publication_fence(self.fence, self.repository)
         if len(plan["selected"]) != 1 or plan["merge_order"] != plan["selected"]:
@@ -1199,9 +1283,9 @@ class SingleExtractionAdapter:
         self._check_worktrees(plan)
         self.native = self._same_stack(plan)
         self._same_refs(plan)
-        refreshed = inspect_constraints(self.repository, {**plan, "refusals": []}, plan["merge_method"], run=self.run)
-        if refreshed["refusals"]:
-            raise Refusal("Current repository rules refuse the operation")
+        self._check_inventory(plan["before"])
+        self._check_policy(plan)
+        self._check_survivor_holds(plan)
         self.original = {p["number"]: p for p in plan["remote_snapshot"]}
         self.selected = self.original[plan["selected"][0]]
         remote = remote_pr(self.repository, self.selected["number"], run=self.run)
@@ -1228,6 +1312,9 @@ class SingleExtractionAdapter:
         self._same_refs(plan)
         if self._same_stack(plan) != self.native:
             raise Refusal("Native stack changed before unstack")
+        self._check_inventory(plan["before"])
+        self._check_policy(plan)
+        self._check_survivor_holds(plan)
         if self.native["number"] is not None:
             require_publication_fence(self.fence, self.repository)
             unstack_native(self.repository, self.native, authorized=True, run=self.run, fence=self.fence)
@@ -1244,11 +1331,13 @@ class SingleExtractionAdapter:
     def merge(self, number, plan):
         if number != self.selected["number"]:
             raise Refusal("Attempted merge outside selection")
+        self._check_inventory(plan["before"])
+        self._check_survivor_holds(plan)
         for remote in plan["remote_snapshot"]:
             if stack_memberships(self.repository, remote["number"], run=self.run):
                 raise Refusal("Stack member regrouped before merge")
         result = guarded_merge(self.repository, self.selected, plan["merge_method"],
-                               authorized=True, run=self.run, fence=self.fence)
+                               authorized=True, run=self.run, fence=self.fence, trunk=plan["default_branch"])
         self.merge_sha = result["sha"]
         return result
 
@@ -1273,6 +1362,8 @@ class SingleExtractionAdapter:
         heads[parent] = self.merge_sha
         results = []
         self.survivors = []
+        current_entries = [dict(e) for e in plan["before"] if e["number"] != old["number"]]
+        self._check_inventory(current_entries)
         for entry in plan["after"]:
             number, branch, base = entry["number"], entry["branch"], entry["base"]
             original = self.original[number]
@@ -1297,6 +1388,9 @@ class SingleExtractionAdapter:
                                 old_head=old_head, new_base=new_base, backup_ref=self._backup_name(number))
                     def push_intent(result_head):
                         require_publication_fence(self.fence, self.repository)
+                        self._check_inventory(current_entries)
+                        if has_hold(remote_pr(self.repository, number, run=self.run)):
+                            raise Refusal("Survivor acquired an explicit hold; repair refused")
                         check_origin(self.path, self.repository)
                         self.record("repair_push_intent", number=number, head=result_head,
                                     backup_ref=self._backup_name(number))
@@ -1312,11 +1406,13 @@ class SingleExtractionAdapter:
                 proof = verify_surviving_patch(old_base, old_head, new_base, expected_head, self.path)
                 proof["head"] = expected_head
             if original["baseRefName"] != base:
+                self._check_inventory(current_entries)
                 self.record("retarget_pr_intent", number=number, base=base, head=expected_head)
                 retarget_pr(self.repository, number, branch, expected_head,
                             original["baseRefName"], old_base, base, new_base,
                             authorized=authorized, run=self.run, fence=self.fence)
                 self.record("retarget_pr_verified", number=number, base=base)
+                next(e for e in current_entries if e["number"] == number)["base"] = base
             self.survivors.append({**entry, "head_sha": expected_head, "base_sha": new_base})
             results.append({"number": number, "branch": branch, "base": base,
                             "base_sha": new_base, **proof})
@@ -1324,6 +1420,10 @@ class SingleExtractionAdapter:
 
     def relink(self, plan):
         require_publication_fence(self.fence, self.repository)
+        self._check_inventory(plan["after"])
+        for entry in plan["after"]:
+            if has_hold(remote_pr(self.repository, entry["number"], run=self.run)):
+                raise Refusal(f"PR #{entry['number']} has an explicit hold marker; relink refused")
         self.relinked = relink_native(self.repository, self.survivors, authorized=True, run=self.run, fence=self.fence)
         return self.relinked
 
@@ -1367,6 +1467,10 @@ def verify_group_membership(repository, entries, run=command):
 def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, run=command, fence=None):
     stack_number = verify_group_membership(repository, entries, run=run)
     if stack_number is None:
+        validate_open_pr_inventory(repository, entries, open_pr_inventory(repository, run=run))
+        for entry in entries:
+            if has_hold(remote_pr(repository, entry["number"], run=run)):
+                raise Refusal("Survivor acquired an explicit hold; recovery relink refused")
         receipt["events"].append({"event": "recovery_relink_intent", "at": datetime.now(timezone.utc).isoformat()})
         save_receipt(receipt_path, receipt)
         require_publication_fence(fence, repository)
@@ -1507,10 +1611,7 @@ def snapshot(number=None, anchor=None, allow_ungrouped=False, run=command):
     current = run("git", "rev-parse", "--show-toplevel")
     repo["worktrees"] = worktree_inventory(current, git=lambda path, *args: run("git", "-C", str(path), *args))
     repo["worktree_status"] = next(w["dirty"] for w in repo["worktrees"] if w["current"])
-    rows = run("gh", "api", "--paginate",
-               f"repos/{repo['nameWithOwner']}/pulls?state=open&per_page=100",
-               "--jq", ".[] | {number, baseRefName: .base.ref}")
-    repo["open_prs"] = [json.loads(row) for row in rows.splitlines()]
+    repo["open_prs"] = open_pr_inventory(repo["nameWithOwner"], run=run)
     return data, repo
 
 
@@ -1523,22 +1624,35 @@ def inspect_constraints(repository, result, method, run=command):
         validate_merge_method(settings, method)
     except Refusal as exc:
         result["refusals"].append(str(exc))
+    trunk = result.get("default_branch") or result["before"][0]["base"]
+    default_branch = (settings.get("defaultBranchRef") or {}).get("name")
+    if default_branch != trunk:
+        result["refusals"].append("Repository default branch is unknown or differs from the stack trunk")
     selected = set(result["selected"])
-    targets = {entry["base"] for entry in result["before"] if entry["number"] in selected}
-    # Include intermediate targets and branches that may be rewritten before their
-    # own selected stage, not just branches surviving the entire transaction.
-    targets.update(stage["configured_base"] for stage in result.get("stages", []))
+    # Use the actual configured base at each stage, not bases that an earlier
+    # selected merge will collapse before the later stage.
+    targets = ({stage["configured_base"] for stage in result["stages"]} if result.get("stages")
+               else {entry["base"] for entry in result["before"] if entry["number"] in selected})
+    # Include branches that may be rewritten before their own selected stage,
+    # not just branches surviving the entire transaction.
     rewrites = {entry["branch"] for entry in result["repairs"]}
     for stage in result.get("stages", []):
         possible = set(stage["possible_repairs"])
         rewrites.update(entry["branch"] for entry in stage["before"] if entry["number"] in possible)
+    inspected = targets | rewrites | {trunk}
     result["branch_rules"] = {branch: branch_rules(repository, branch, run=run)
-                              for branch in sorted(targets | rewrites)}
+                              for branch in sorted(inspected)}
     result["branch_protection"] = {branch: branch_protection(repository, branch, run=run)
-                                   for branch in sorted(targets | rewrites)}
-    for branch in targets:
+                                   for branch in sorted(inspected)}
+    result["stack_trunk_protection"] = {"branch": trunk, "rules": result["branch_rules"][trunk],
+                                         "protected": result["branch_protection"][trunk]}
+    for branch in sorted(targets):
         if any(rule.get("type") == "merge_queue" for rule in result["branch_rules"][branch]):
             result["refusals"].append(f"{branch}: merge queue required")
+        refusal = inherited_policy_refusal(trunk, branch, result["branch_rules"][trunk],
+                                           result["branch_protection"][trunk])
+        if refusal:
+            result["refusals"].append(refusal)
     for branch in rewrites:
         if rewrite_restricted(result["branch_rules"][branch], result["branch_protection"][branch]):
             result["refusals"].append(f"{branch}: branch rewrite restricted")
@@ -1594,6 +1708,7 @@ def print_plan(result, as_json=False, quiet=False):
 
 def build_preflight(stack, repo, selected, method=None, run=command):
     result = validate_snapshot(stack, repo, selected, repo["open_prs"])
+    result["default_branch"] = repo["defaultBranchRef"]["name"]
     if method is not None:
         result = inspect_constraints(repo["nameWithOwner"], result, method, run=run)
     result["remote_snapshot"] = [b["remote"] for b in stack["branches"]]
