@@ -31,6 +31,26 @@ class CheckFailure(Refusal):
     exit_code = 1
 
 
+class Interrupted(Refusal):
+    exit_code = 1
+
+    def __init__(self, message, journal_failed=False):
+        super().__init__(message)
+        self.journal_failed = journal_failed
+
+
+def require_publication_fence(fence, repository):
+    """Require a provider that independently serializes remote repository writers.
+
+    GitHub merge/retarget endpoints have no atomic expected-base precondition.
+    A local lock or operator assertion cannot establish this control. No live
+    provider is bundled; the CLI remains read-only until one is qualified.
+    The simulated host supplies the test-only provider.
+    """
+    if fence is None or fence.assert_held(repository) is not True:
+        raise Refusal("No verified repository-wide publication fence; live stack mutation refused")
+
+
 def command(*args):
     try:
         result = subprocess.run(args, text=True, capture_output=True, check=False)
@@ -183,8 +203,12 @@ def run_transaction(plan, adapter, receipt_path, authorized=False, repair_author
     except Exception as exc:
         receipt["state"] = "interrupted"
         # Do not persist exception text, which may contain credentials.
-        record("interrupted", error_type=type(exc).__name__)
-        raise Refusal("Transaction interrupted; inspect receipt and remote state before recovery") from exc
+        try:
+            record("interrupted", error_type=type(exc).__name__)
+        except Exception:
+            raise Interrupted("Transaction interrupted and receipt persistence failed; inspect remote state and backup refs",
+                              journal_failed=True) from exc
+        raise Interrupted("Transaction interrupted; inspect receipt and remote state before recovery") from exc
     return receipt
 
 
@@ -210,7 +234,7 @@ def staged_resume_checkpoint(plan, stages, receipt_path):
     if (receipt.get("schema_version") != 1 or receipt.get("operation") != "stack.staged_merge"
             or receipt.get("plan") != plan):
         raise Refusal("Staged receipt does not match the authorized plan")
-    if receipt.get("state") not in {"interrupted", "complete"}:
+    if receipt.get("state") not in {"interrupted", "complete", "checkpoint", "preflight", "resuming"}:
         raise Refusal("Transaction is not at a resumable checkpoint")
     count = len(receipt["merged"])
     if receipt["merged"] != plan["selected"][:count] or receipt["pending"] != plan["selected"][count:]:
@@ -223,6 +247,11 @@ def staged_resume_checkpoint(plan, stages, receipt_path):
         if index > count:
             if stage_path.exists():
                 raise Refusal("An incomplete stage receipt exists; inspect partial operation before resuming")
+            checkpoint = next((entry for entry in reversed(receipt.get("stages", []))
+                               if entry.get("number") == stage["number"]), {})
+            if (checkpoint.get("state") in {"executing", "complete"}
+                    or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
+                raise Refusal("Stage journal may be missing; inspect remote state before resuming")
             continue
         if not stage_path.exists():
             raise Refusal("Completed stage receipt is missing")
@@ -322,6 +351,7 @@ def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
             stack_number = result.get("relink_result", {}).get("stack_number")
             checkpoint["verified_survivors"] = result["verification"]["survivors"]
             receipt["verified_stack_number"] = stack_number
+            receipt["state"] = "checkpoint"
             save_receipt(receipt_path, receipt)
         except Exception as exc:
             if started_stage and stage_path.exists():
@@ -336,8 +366,16 @@ def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
             checkpoint["state"] = "interrupted"
             checkpoint["error_type"] = type(exc).__name__
             receipt["state"] = "interrupted"
-            save_receipt(receipt_path, receipt)
-            raise Refusal("Staged transaction stopped; inspect receipts and re-plan explicitly") from exc
+            journal_failed = getattr(exc, "journal_failed", False)
+            if journal_failed:
+                checkpoint["receipt_persistence_failed"] = True
+            try:
+                save_receipt(receipt_path, receipt)
+            except Exception:
+                journal_failed = True
+            message = ("Staged transaction stopped and receipt persistence failed; inspect remote state and backup refs"
+                       if journal_failed else "Staged transaction stopped; inspect receipts and re-plan explicitly")
+            raise Interrupted(message, journal_failed=journal_failed) from exc
     receipt["state"] = "complete"
     save_receipt(receipt_path, receipt)
     return receipt
@@ -440,7 +478,7 @@ def remote_branch_head(repository, branch):
 
 
 def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_base,
-                  backup_ref, authorized=False):
+                  backup_ref, authorized=False, on_push_intent=None, on_push_confirmed=None):
     """Repair one descendant in a disposable worktree and push with an exact lease.
 
     The caller owns the transaction receipt, topology and review revalidation.
@@ -474,7 +512,11 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
             if (remote_branch_head(worktree, branch) != old_head
                     or remote_branch_head(worktree, new_base_branch) != new_base):
                 raise Refusal("Remote head or replacement base changed during repair")
+            if on_push_intent is not None:
+                on_push_intent(result_head)
             git_at(worktree, *proposal["push_command"][1:])
+            if on_push_confirmed is not None:
+                on_push_confirmed(result_head)
             if remote_branch_head(worktree, branch) != result_head:
                 raise Refusal("Remote branch differs after guarded push")
             return {**verification, "backup_ref": backup_ref, "head": result_head}
@@ -513,12 +555,17 @@ def check_origin(repository_path, repository):
         f"git@github.com:{repository}".casefold(),
         f"ssh://git@github.com/{repository}".casefold(),
     }
-    for args in (("remote", "get-url", "origin"), ("remote", "get-url", "--push", "origin")):
-        value = git_at(repository_path, *args).casefold().rstrip("/")
-        if value.endswith(".git"):
-            value = value[:-4]
-        if value not in expected:
-            raise Refusal("Git origin does not identify the inspected GitHub repository")
+    for args in (("remote", "get-url", "--all", "origin"),
+                 ("remote", "get-url", "--push", "--all", "origin")):
+        values = git_at(repository_path, *args).splitlines()
+        if not values:
+            raise Refusal("Git origin has no configured destination")
+        for url in values:
+            value = url.casefold().rstrip("/")
+            if value.endswith(".git"):
+                value = value[:-4]
+            if value not in expected:
+                raise Refusal("Git origin has a destination outside the inspected GitHub repository")
 
 
 def save_receipt(path, receipt, create=False):
@@ -568,16 +615,19 @@ def recovery_plan(receipt, receipt_path=None):
     backups = {e["number"]: e["ref"] for e in events if e.get("event") == "backup_created"}
     branches = {e["number"]: e["branch"] for e in plan.get("before", [])}
     restore = []
+    repair_evidence = {}
     for event in events:
-        if event.get("event") != "repair_branch_verified":
-            continue
-        number = event["number"]
+        if event.get("event") in {"repair_push_intent", "repair_push_confirmed", "repair_branch_verified"}:
+            repair_evidence[event["number"]] = event
+    for number, event in repair_evidence.items():
         if number not in backups or number not in branches:
             continue
         ref = "refs/heads/" + branches[number]
         if branches[number] == plan.get("default_branch"):
             continue
-        restore.append({"number": number, "requires": "Confirm current remote head and review recovery plan",
+        restore.append({"number": number,
+                        "outcome": "unknown" if event["event"] == "repair_push_intent" else "confirmed",
+                        "requires": "Inspect remote head, backup ref, and authorization before using this exact lease",
                         "expected_remote_head": event["head"],
                         "command": ["git", "push", f"--force-with-lease={ref}:{event['head']}",
                                     "origin", f"{backups[number]}:{ref}"]})
@@ -588,19 +638,62 @@ def recovery_plan(receipt, receipt_path=None):
                   and bool(merged) and len(repair_results) == len(plan.get("after", []))
                   and all(p.get("verified") for p in repair_results))
     commands = []
-    if receipt_path is not None:
-        if receipt.get("operation") == "stack.staged_merge" and receipt.get("pending"):
+    evidence = []
+    unknown = []
+    backup_refs = list(dict.fromkeys([*receipt.get("backup_refs", []), *backups.values()]))
+    merged = list(merged)
+    if receipt.get("operation") == "stack.staged_merge":
+        # Derive child paths from the parent path, never follow paths supplied by a receipt.
+        selected = plan.get("selected", [])
+        checkpoints = {entry["number"]: entry for entry in receipt.get("stages", [])}
+        for index, number in enumerate(selected, 1):
+            path = (Path(receipt_path).with_name(f"{Path(receipt_path).stem}.stage-{index:03d}.json")
+                    if receipt_path is not None else None)
+            checkpoint = checkpoints.get(number, {})
+            if path is None or not path.exists():
+                if (number in merged or checkpoint.get("state") in {"complete", "executing"}
+                        or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
+                    unknown.append(number)
+                    evidence.append({"number": number, "state": "missing or unreadable stage evidence"})
+                continue
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    stage = json.load(stream)
+                child_plan = stage["plan"]
+                if (stage.get("schema_version") != 1 or stage.get("operation") == "stack.staged_merge"
+                        or child_plan.get("repository") != repository or child_plan.get("selected") != [number]):
+                    raise ValueError("Mismatched child receipt")
+                child = recovery_plan(stage, path)
+            except (OSError, ValueError, KeyError, TypeError, Refusal):
+                unknown.append(number)
+                evidence.append({"number": number, "receipt": str(path), "state": "invalid stage evidence"})
+                continue
+            merged.extend(n for n in child["already_merged"] if n not in merged)
+            unresolved.extend(n for n in child["unconfirmed_merge_intents"] if n not in unresolved)
+            backup_refs.extend(ref for ref in child["backup_refs"] if ref not in backup_refs)
+            restore.extend(child["restore_candidates"])
+            commands.extend(child["recovery_candidates"])
+            evidence.append({"number": number, "receipt": str(path), "state": stage.get("state"),
+                             "already_merged": child["already_merged"],
+                             "unconfirmed_merge_intents": child["unconfirmed_merge_intents"],
+                             "restore_candidates": child["restore_candidates"]})
+            if stage.get("state") != "complete" or number not in receipt.get("merged", []):
+                unknown.append(number)
+        if (receipt_path is not None and receipt.get("pending") and not unknown and not unresolved
+                and receipt.get("state") in {"interrupted", "checkpoint", "preflight", "resuming"}):
             commands.append(["bin/github", "stack", "recover", str(receipt_path), "--resume",
                              "--yes", "--repair-branches"])
-        elif can_relink or can_restore_group:
-            commands.append(["bin/github", "stack", "recover", str(receipt_path), "--relink", "--yes"])
+    elif receipt_path is not None and (can_relink or can_restore_group):
+        commands.append(["bin/github", "stack", "recover", str(receipt_path), "--relink", "--yes"])
     return {"schema_version": 1, "dry_run": True, "already_merged": merged,
             "unconfirmed_merge_intents": unresolved,
-            "backup_refs": receipt.get("backup_refs", []),
-            "pending": receipt.get("pending", []),
+            "unknown_stage_outcomes": unknown,
+            "backup_refs": backup_refs,
+            "pending": [n for n in receipt.get("pending", []) if n not in merged],
             "inspection_commands": inspections, "restore_candidates": restore,
             "recovery_candidates": commands, "stage_receipts": receipt.get("stages", []),
-            "warning": "Published merges cannot be automatically undone. Re-read all refs, checks and reviews before recovery.",
+            "stage_evidence": evidence,
+            "warning": "Published merges cannot be automatically undone. Re-read all refs, checks and reviews before recovery. Live mutation requires an independent publication fence.",
             "receipt": receipt}
 
 
@@ -648,11 +741,15 @@ def latest_exact_approval(reviews, author, head):
         reviewer = (review.get("user") or {}).get("login")
         if reviewer and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
             latest[reviewer.casefold()] = review
+    trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
+    if any(name != (author or "").casefold() and review["state"] == "CHANGES_REQUESTED"
+           and review.get("author_association") in trusted for name, review in latest.items()):
+        return False
     return bool(author) and any(
         name != author.casefold()
         and review["state"] == "APPROVED"
         and review.get("commit_id") == head
-        and review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}
+        and review.get("author_association") in trusted
         for name, review in latest.items()
     )
 
@@ -673,11 +770,13 @@ def validate_merge_gate(remote, expected_head, expected_base):
     if labels & {"hold", "held", "do-not-merge", "blocked", "merge-hold"}:
         raise Refusal("PR has a hold label")
     checks = remote.get("statusCheckRollup") or []
-    if not checks or any(
-        (check.get("conclusion") or check.get("state")) != "SUCCESS"
-        for check in checks
-    ):
-        raise CheckFailure("Checks are missing or not successful")
+    if not checks:
+        raise CheckFailure("Checks are missing")
+    blocking = [f"{check.get('name') or check.get('context') or 'unnamed check'}: "
+                f"{check.get('conclusion') or check.get('state') or 'UNKNOWN'}"
+                for check in checks if (check.get("conclusion") or check.get("state")) != "SUCCESS"]
+    if blocking:
+        raise CheckFailure("Checks are not successful: " + "; ".join(blocking))
     if remote.get("mergeStateStatus") != "CLEAN" or remote.get("mergeable") != "MERGEABLE":
         raise Refusal("PR is not cleanly mergeable")
 
@@ -806,10 +905,11 @@ def normalize_native_stack(native, number, anchor=None):
     return data
 
 
-def unstack_native(repository, captured, authorized=False, run=command):
+def unstack_native(repository, captured, authorized=False, run=command, fence=None):
     """Dissolve only the observed stack. A partial unstack is a hard stop."""
     if not authorized:
         raise Refusal("Explicit unstack authorization required")
+    require_publication_fence(fence, repository)
     observed = discover_stack(repository, number=captured["number"], run=run)
     if observed != captured:
         raise Refusal("Native stack changed before dissolution")
@@ -819,6 +919,7 @@ def unstack_native(repository, captured, authorized=False, run=command):
                 or queue["baseRefOid"] != branch["native_base"]
                 or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
             raise Refusal("Stack member changed or is queued before dissolution")
+    require_publication_fence(fence, repository)
     response = stack_api("--method", "POST",
                          f"repos/{repository}/stacks/{captured['number']}/unstack", run=run)
     if response:
@@ -831,10 +932,11 @@ def unstack_native(repository, captured, authorized=False, run=command):
     return {"dissolved": True, "stack_number": captured["number"]}
 
 
-def relink_native(repository, survivors, authorized=False, run=command):
+def relink_native(repository, survivors, authorized=False, run=command, fence=None):
     """Create native grouping from the exact surviving PRs and verified refs."""
     if not authorized:
         raise Refusal("Explicit relink authorization required")
+    require_publication_fence(fence, repository)
     if not survivors:
         return {"relinked": False, "reason": "No surviving PRs"}
     numbers = [entry["number"] for entry in survivors]
@@ -865,6 +967,7 @@ def relink_native(repository, survivors, authorized=False, run=command):
     args = ["--method", "POST", f"repos/{repository}/stacks"]
     for number in numbers:
         args.extend(["-F", f"pull_requests[]={number}"])
+    require_publication_fence(fence, repository)
     native = json.loads(stack_api(*args, run=run))
     result = normalize_native_stack(native, native["number"])
     actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"])
@@ -969,10 +1072,22 @@ def validate_merge_method(settings, method):
         raise Refusal("Automatic branch deletion is enabled or unknown")
 
 
-def guarded_merge(repository, captured, method, authorized=False, run=command):
+def read_pr_identity(repository, number, run=command):
+    return json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
+                          "--json", "number,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository"))
+
+
+def validate_pr_identity(remote, number, branch, head, base, base_sha):
+    validate_remote(remote, branch, base)
+    if remote.get("number") != number or remote["headRefOid"] != head or remote["baseRefOid"] != base_sha:
+        raise Refusal("PR head or configured base changed at publication boundary")
+
+
+def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None):
     """Merge one approved head after fresh identity, queue, rules and review checks."""
     if not authorized:
         raise Refusal("Explicit merge authorization required")
+    require_publication_fence(fence, repository)
     number = captured["number"]
     if type(number) is not int or number < 1:
         raise Refusal("Invalid PR number")
@@ -984,6 +1099,10 @@ def guarded_merge(repository, captured, method, authorized=False, run=command):
     remote = remote_pr(repository, number, run=run)
     validate_remote(remote, captured["headRefName"], captured["baseRefName"])
     validate_merge_gate(remote, captured["headRefOid"], captured["baseRefOid"])
+    validate_pr_identity(read_pr_identity(repository, number, run=run), number,
+                         captured["headRefName"], captured["headRefOid"],
+                         captured["baseRefName"], captured["baseRefOid"])
+    require_publication_fence(fence, repository)
     response = json.loads(run("gh", "api", "--method", "PUT",
                               f"repos/{repository}/pulls/{number}/merge",
                               "-f", f"sha={captured['headRefOid']}",
@@ -997,13 +1116,17 @@ def guarded_merge(repository, captured, method, authorized=False, run=command):
 
 
 def retarget_pr(repository, number, branch, head, old_base, old_base_sha,
-                new_base, new_base_sha, authorized=False, run=command):
+                new_base, new_base_sha, authorized=False, run=command, fence=None):
     if not authorized:
         raise Refusal("Explicit retarget authorization required")
+    require_publication_fence(fence, repository)
     before = remote_pr(repository, number, run=run)
     validate_remote(before, branch, old_base)
     if before["headRefOid"] != head or before["baseRefOid"] != old_base_sha:
         raise Refusal("PR changed before retarget")
+    validate_pr_identity(read_pr_identity(repository, number, run=run), number,
+                         branch, head, old_base, old_base_sha)
+    require_publication_fence(fence, repository)
     response = json.loads(run("gh", "api", "--method", "PATCH",
                               f"repos/{repository}/pulls/{number}", "-f", f"base={new_base}"))
     if response.get("number") != number or response.get("base", {}).get("ref") != new_base:
@@ -1018,7 +1141,8 @@ def retarget_pr(repository, number, branch, head, old_base, old_base_sha,
 class SingleExtractionAdapter:
     """Coordinate one selected layer through guarded merge and repair operations."""
 
-    def __init__(self, repository_path, repository, transaction_id, run=command):
+    def __init__(self, repository_path, repository, transaction_id, run=command, fence=None):
+        self.fence = fence
         self.path = repository_path
         self.repository = repository
         self.run = run
@@ -1066,6 +1190,7 @@ class SingleExtractionAdapter:
             raise Refusal("; ".join(refusals))
 
     def validate(self, plan):
+        require_publication_fence(self.fence, self.repository)
         if len(plan["selected"]) != 1 or plan["merge_order"] != plan["selected"]:
             raise Refusal("Execution currently requires exactly one selected layer")
         if plan.get("repository") != self.repository:
@@ -1098,12 +1223,14 @@ class SingleExtractionAdapter:
         return refs
 
     def dissolve(self, plan):
+        require_publication_fence(self.fence, self.repository)
         self._check_worktrees(plan)
         self._same_refs(plan)
         if self._same_stack(plan) != self.native:
             raise Refusal("Native stack changed before unstack")
         if self.native["number"] is not None:
-            unstack_native(self.repository, self.native, authorized=True, run=self.run)
+            require_publication_fence(self.fence, self.repository)
+            unstack_native(self.repository, self.native, authorized=True, run=self.run, fence=self.fence)
 
     def revalidate(self, number, plan):
         if number != self.selected["number"]:
@@ -1121,7 +1248,7 @@ class SingleExtractionAdapter:
             if stack_memberships(self.repository, remote["number"], run=self.run):
                 raise Refusal("Stack member regrouped before merge")
         result = guarded_merge(self.repository, self.selected, plan["merge_method"],
-                               authorized=True, run=self.run)
+                               authorized=True, run=self.run, fence=self.fence)
         self.merge_sha = result["sha"]
         return result
 
@@ -1168,8 +1295,16 @@ class SingleExtractionAdapter:
                         raise Refusal("Branch rewrite is restricted")
                     self.record("repair_branch_intent", number=number, branch=branch,
                                 old_head=old_head, new_base=new_base, backup_ref=self._backup_name(number))
+                    def push_intent(result_head):
+                        require_publication_fence(self.fence, self.repository)
+                        check_origin(self.path, self.repository)
+                        self.record("repair_push_intent", number=number, head=result_head,
+                                    backup_ref=self._backup_name(number))
+                    def push_confirmed(result_head):
+                        self.record("repair_push_confirmed", number=number, head=result_head)
                     proof = repair_branch(self.path, branch, old_base, old_head, base, new_base,
-                                          self._backup_name(number), authorized=authorized)
+                                          self._backup_name(number), authorized=authorized,
+                                          on_push_intent=push_intent, on_push_confirmed=push_confirmed)
                     self.record("repair_branch_verified", number=number, head=proof["head"])
                 expected_head = proof["head"]
                 heads[branch] = expected_head
@@ -1180,7 +1315,7 @@ class SingleExtractionAdapter:
                 self.record("retarget_pr_intent", number=number, base=base, head=expected_head)
                 retarget_pr(self.repository, number, branch, expected_head,
                             original["baseRefName"], old_base, base, new_base,
-                            authorized=authorized, run=self.run)
+                            authorized=authorized, run=self.run, fence=self.fence)
                 self.record("retarget_pr_verified", number=number, base=base)
             self.survivors.append({**entry, "head_sha": expected_head, "base_sha": new_base})
             results.append({"number": number, "branch": branch, "base": base,
@@ -1188,7 +1323,8 @@ class SingleExtractionAdapter:
         return results
 
     def relink(self, plan):
-        self.relinked = relink_native(self.repository, self.survivors, authorized=True, run=self.run)
+        require_publication_fence(self.fence, self.repository)
+        self.relinked = relink_native(self.repository, self.survivors, authorized=True, run=self.run, fence=self.fence)
         return self.relinked
 
     def verify(self, plan):
@@ -1228,12 +1364,13 @@ def verify_group_membership(repository, entries, run=command):
     return memberships[0][0] if memberships and memberships[0] else None
 
 
-def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, run=command):
+def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, run=command, fence=None):
     stack_number = verify_group_membership(repository, entries, run=run)
     if stack_number is None:
         receipt["events"].append({"event": "recovery_relink_intent", "at": datetime.now(timezone.utc).isoformat()})
         save_receipt(receipt_path, receipt)
-        relinked = relink_native(repository, entries, authorized=True, run=run)
+        require_publication_fence(fence, repository)
+        relinked = relink_native(repository, entries, authorized=True, run=run, fence=fence)
         stack_number = relinked.get("stack_number")
     else:
         relinked = {"relinked": True, "stack_number": stack_number}
@@ -1248,7 +1385,7 @@ def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, r
     return relinked
 
 
-def restore_unmerged_group(receipt, receipt_path, repository_path, run=command):
+def restore_unmerged_group(receipt, receipt_path, repository_path, run=command, fence=None):
     """Restore grouping only if a pre-merge interruption left every ref intact."""
     plan = receipt["plan"]
     events = receipt.get("events", [])
@@ -1273,7 +1410,7 @@ def restore_unmerged_group(receipt, receipt_path, repository_path, run=command):
         git_at(repository_path, "merge-base", "--is-ancestor", captured["baseRefOid"], captured["headRefOid"])
         entries.append({**entry, "head_sha": captured["headRefOid"], "base_sha": captured["baseRefOid"]})
     receipt["relink_result"] = verify_or_restore_group(
-        repository, entries, plan["default_branch"], receipt, receipt_path, run=run)
+        repository, entries, plan["default_branch"], receipt, receipt_path, run=run, fence=fence)
     receipt["state"] = "restored"
     receipt["events"].append({"event": "original_group_restored", "at": datetime.now(timezone.utc).isoformat()})
     receipt["warning"] = "No selected PR was merged. Re-plan from current state; do not resume the interrupted merge."
@@ -1281,15 +1418,16 @@ def restore_unmerged_group(receipt, receipt_path, repository_path, run=command):
     return receipt
 
 
-def recover_relink(receipt, receipt_path, repository_path, authorized=False, run=command):
+def recover_relink(receipt, receipt_path, repository_path, authorized=False, run=command, fence=None):
     """Resume only verification and relinking after a fully recorded repair."""
     if not authorized:
         raise Refusal("Explicit recovery authorization required")
     plan = receipt["plan"]
     if receipt.get("state") in {"complete", "restored"}:
         return receipt
+    require_publication_fence(fence, plan["repository"])
     if not receipt.get("merged"):
-        return restore_unmerged_group(receipt, receipt_path, repository_path, run=run)
+        return restore_unmerged_group(receipt, receipt_path, repository_path, run=run, fence=fence)
     if (receipt.get("state") != "interrupted" or receipt.get("merged") != plan["selected"]
             or len(plan["selected"]) != 1):
         raise Refusal("Receipt does not prove a completed single-layer merge")
@@ -1334,7 +1472,7 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
             raise Refusal("Merged parent differs from captured merge")
         survivors.append({**entry, "head_sha": head, "base_sha": base_sha})
     relinked = verify_or_restore_group(repository, survivors, plan["default_branch"],
-                                      receipt, receipt_path, run=run)
+                                      receipt, receipt_path, run=run, fence=fence)
     adapter = SingleExtractionAdapter(repository_path, repository, "recovery", run=run)
     adapter.selected, adapter.merge_sha, adapter.survivors, adapter.relinked = selected, merge_sha, survivors, relinked
     receipt["verification"] = adapter.verify(plan)
@@ -1469,6 +1607,9 @@ def build_preflight(stack, repo, selected, method=None, run=command):
     result["repository"] = repo["nameWithOwner"]
     result["stack_number"] = stack["number"]
     result["default_branch"] = repo["defaultBranchRef"]["name"]
+    if method is not None:
+        result["publication_fence"] = "required; no live provider configured"
+        result["warnings"].append("Live mutation requires an independently enforced publication fence")
     return result
 
 
@@ -1479,15 +1620,16 @@ def make_receipt_path(repository_path):
 
 
 def execute_plan(result, receipt_path, transaction_id, repository_path, repair_authorized,
-                 run=command, resume=False):
+                 run=command, resume=False, fence=None):
     """Execute the captured plan with per-stage snapshots and isolated adapters."""
+    require_publication_fence(fence, result["repository"])
     def capture(number, stack_number):
         stack, repo = snapshot(stack_number, number, allow_ungrouped=stack_number is None, run=run)
         return build_preflight(stack, repo, [number], result["merge_method"], run=run)
 
     def adapter(index, stage):
         return SingleExtractionAdapter(repository_path, result["repository"],
-                                       f"{transaction_id}-{index:03d}", run=run)
+                                       f"{transaction_id}-{index:03d}", run=run, fence=fence)
     return run_staged_transaction(result, capture, adapter, receipt_path,
                                   authorized=True, repair_authorized=repair_authorized, resume=resume)
 
@@ -1533,8 +1675,21 @@ def authorize_execution(result, yes, repair_branches, quiet=False):
         raise Refusal("Transaction was not authorized")
 
 
-def main():
-    parser = argparse.ArgumentParser()
+def json_requested(argv):
+    return ("--format=json" in argv or "--plan=json" in argv or
+            any(a in {"--format", "--plan"} and b == "json" for a, b in zip(argv, argv[1:])) or
+            bool(argv and argv[0] == "recover"))
+
+
+class StackArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        if json_requested(sys.argv[1:]):
+            raise InvalidConfiguration("Invalid command arguments; see --help")
+        super().error(message)
+
+
+def main(fence=None):
+    parser = StackArgumentParser()
     sub = parser.add_subparsers(dest="operation", required=True)
     merge = sub.add_parser("merge")
     group = merge.add_mutually_exclusive_group(required=True)
@@ -1561,7 +1716,11 @@ def main():
     recovery_action.add_argument("--relink", action="store_true")
     recover.add_argument("--yes", action="store_true")
     recover.add_argument("--repair-branches", action="store_true")
-    args = parser.parse_args()
+    try:
+        args = parser.parse_args()
+    except InvalidConfiguration as exc:
+        operation = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in {"merge", "verify", "recover"} else "unknown"
+        return report_error(operation, 2, str(exc), as_json=True)
     as_json = getattr(args, "format", None) == "json" or getattr(args, "plan", None) == "json" or args.operation == "recover"
     result = None
     try:
@@ -1583,14 +1742,14 @@ def main():
             if args.relink:
                 if not args.yes:
                     raise Refusal("Relink recovery requires --yes after reviewing the receipt")
-                recovered = recover_relink(receipt, receipt_path, repository_path, authorized=True)
+                recovered = recover_relink(receipt, receipt_path, repository_path, authorized=True, fence=fence)
                 print(json.dumps(recovered, indent=2))
                 return 0
             with redirect_stdout(sys.stderr):
                 print_plan(result)
                 authorize_execution(result, args.yes, args.repair_branches)
             resumed = execute_plan(result, receipt_path, receipt_path.stem, repository_path,
-                                   args.repair_branches, resume=True)
+                                   args.repair_branches, resume=True, fence=fence)
             print(json.dumps(resumed, indent=2))
             return 0
         anchor = None
@@ -1618,13 +1777,16 @@ def main():
         with redirect_stdout(sys.stderr):
             print_plan(result, quiet=args.quiet and args.yes)
             authorize_execution(result, args.yes, args.repair_branches)
+        require_publication_fence(fence, result["repository"])
         repository_path = Path(command("git", "rev-parse", "--show-toplevel"))
         receipt_path, transaction_id = make_receipt_path(repository_path)
         result["receipt"] = str(receipt_path)
         try:
-            receipt = execute_plan(result, receipt_path, transaction_id, repository_path, args.repair_branches)
-        except Refusal:
-            return report_error(args.operation, 1, f"Transaction stopped. Inspect receipt: {receipt_path}",
+            receipt = execute_plan(result, receipt_path, transaction_id, repository_path,
+                                   args.repair_branches, fence=fence)
+        except Refusal as exc:
+            diagnostic = str(exc) if isinstance(exc, Interrupted) else "Transaction stopped"
+            return report_error(args.operation, 1, f"{diagnostic}. Inspect receipt: {receipt_path}",
                                 as_json, result)
         if as_json:
             print(json.dumps(receipt, indent=2))
