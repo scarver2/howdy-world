@@ -1,0 +1,113 @@
+# .github/workflows/endpoint-smoke.yml
+name: Endpoint container smoke
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: matrix
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -m unittest discover -s bin/tests -p test_ci_endpoint_matrix.py
+          python3 -m unittest discover -s bin/tests -p test_endpoint_smoke.py
+          if [[ -n "$BASE_SHA" ]]; then
+            BASE_SHA=$(git rev-parse HEAD^1)
+          fi
+          services=$(python3 bin/ci_endpoint_matrix.py "$BASE_SHA")
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+  smoke:
+    needs: select
+    if: needs.select.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        service: ${{ fromJSON(needs.select.outputs.services) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and smoke endpoint
+        run: |
+          set -euo pipefail
+          docker compose build "$SERVICE" infrastructure_proxy_nginx dashboard
+          docker compose up -d --no-build "$SERVICE" infrastructure_proxy_nginx dashboard
+          ready=false
+          for attempt in $(seq 1 60); do
+            code=$(curl -sS --max-time 5 -o response.html -w '%{http_code}' "http://127.0.0.1/$SERVICE/") || code=000
+            if [[ "$code" == 200 ]]; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then
+            docker compose logs "$SERVICE" infrastructure_proxy_nginx
+            exit 1
+          fi
+          dashboard_ready=false
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 5 http://127.0.0.1/ > dashboard.html &&
+               grep -Fq '<title>Howdy World</title>' dashboard.html; then
+              dashboard_ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$dashboard_ready" != true ]]; then
+            docker compose logs dashboard infrastructure_proxy_nginx
+            exit 1
+          fi
+          port=$(docker compose config --format json | python3 -c 'import json,os,sys; s=json.load(sys.stdin)["services"][os.environ["SERVICE"]]; print(str(s["expose"][0]).split("/")[0])')
+          if ! docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/$SERVICE/" > direct.html; then
+            docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/" > direct.html
+          fi
+          python3 bin/assert_endpoint_smoke.py response.html direct.html "http://127.0.0.1/$SERVICE/"
+      - name: Collect smoke evidence
+        if: always()
+        run: |
+          image=$(docker compose images -q "$SERVICE" 2>/dev/null | head -n1 || true)
+          if [[ -n "$image" ]]; then
+            docker image inspect "$image" --format '{{.Id}}' > image.txt || rm -f image.txt
+          fi
+          shopt -s nullglob
+          files=(response.html direct.html dashboard.html rendered.html browser.txt image.txt)
+          existing=()
+          for file in "${files[@]}"; do
+            [[ -f "$file" ]] && existing+=("$file")
+          done
+          if (( ${#existing[@]} )); then
+            sha256sum "${existing[@]}" > checksums.txt
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.service }}-amd64
+          path: |
+            image.txt
+            response.html
+            direct.html
+            dashboard.html
+            rendered.html
+            browser.txt
+            checksums.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Stop stack
+        if: always()
+        run: docker compose down --remove-orphans
