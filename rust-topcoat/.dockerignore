@@ -1,0 +1,4 @@
+# rust-topcoat/.dockerignore
+/target/
+.git
+*.md
