@@ -8,6 +8,7 @@ import hashlib
 from uuid import uuid4
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 import subprocess
@@ -451,8 +452,11 @@ def worktree_inventory(repository, git=git_at):
     return worktrees
 
 
-def worktree_refusals(worktrees, affected, trunk):
-    """Keep rewrites away from contributor worktrees and refuse dirty affected bases."""
+def worktree_refusals(worktrees, affected, trunk, rewrites=True):
+    """Keep rewrites away from contributor worktrees and refuse dirty affected bases.
+
+    Verification rewrites nothing, so it may run from a checked-out stack branch.
+    """
     refs = {"refs/heads/" + name for name in affected}
     refusals = []
     for w in worktrees:
@@ -461,7 +465,7 @@ def worktree_refusals(worktrees, affected, trunk):
             continue
         if w["dirty"] is not False:
             refusals.append("Current or affected worktree is dirty or cannot be inspected")
-        if affected_branch and w["branch"] != "refs/heads/" + trunk:
+        if rewrites and affected_branch and w["branch"] != "refs/heads/" + trunk:
             refusals.append("Affected non-trunk branch is checked out in a worktree")
     return list(dict.fromkeys(refusals))
 
@@ -773,8 +777,13 @@ def latest_exact_approval(reviews, author, head):
 def has_hold(remote):
     labels = {label["name"].casefold().replace("_", "-").replace(" ", "-")
               for label in remote.get("labels") or []}
-    title = (remote.get("title") or "").casefold().replace("-", " ").replace("_", " ")
-    return bool(labels & {"hold", "held", "do-not-merge", "blocked", "merge-hold"}) or "do not merge" in title
+    title = (remote.get("title") or "").casefold()
+    words = title.replace("-", " ").replace("_", " ")
+    # A leading "HOLD:" or "[held]" is a marker; "Hold the scroll position" is not.
+    return (bool(labels & {"hold", "held", "on-hold", "do-not-merge", "blocked", "merge-hold"})
+            or "do not merge" in words
+            or re.search(r"\bon hold\b", words) is not None
+            or re.match(r"[^\w]*(?:hold|held)\s*(?:[^\w\s]|$)", title) is not None)
 
 
 def validate_merge_gate(remote, expected_head, expected_base):
@@ -910,8 +919,12 @@ def discover_stack(repository, number=None, anchor=None, run=command):
     """Read one authoritative native stack without depending on gh-stack."""
     if number is None:
         if anchor is None:
-            anchor = json.loads(run("gh", "pr", "view", "--repo", repository,
-                                    "--json", "number"))["number"]
+            # gh refuses --repo without a PR number, so let it resolve the current
+            # branch, then require that PR to belong to the inspected repository.
+            current = json.loads(run("gh", "pr", "view", "--json", "number,url"))
+            anchor = current["number"]
+            if not current["url"].casefold().endswith(f"/{repository}/pull/{anchor}".casefold()):
+                raise Refusal("The current branch's PR belongs to another repository")
         if type(anchor) is not int or anchor < 1:
             raise Refusal("Invalid anchor PR number")
         listing = stack_api("--paginate", f"repos/{repository}/stacks?pull_request={anchor}&per_page=100",
@@ -1734,13 +1747,17 @@ def build_preflight(stack, repo, selected, method=None, run=command):
         affected = {p["headRefName"] for p in result["remote_snapshot"]}
         affected.update(p["baseRefName"] for p in result["remote_snapshot"])
         result["refusals"].extend(worktree_refusals(repo["worktrees"], affected,
-                                                     repo["defaultBranchRef"]["name"]))
+                                                     repo["defaultBranchRef"]["name"],
+                                                     rewrites=method is not None))
     result["repository"] = repo["nameWithOwner"]
     result["stack_number"] = stack["number"]
     result["default_branch"] = repo["defaultBranchRef"]["name"]
     if method is not None:
         result["publication_fence"] = "required; no live provider configured"
         result["warnings"].append("Live mutation requires an independently enforced publication fence")
+    else:
+        result["warnings"].append("Verify covers topology, commit continuity and worktrees only; "
+                                  "approvals, checks, holds and patches were not evaluated")
     return result
 
 
@@ -1858,6 +1875,8 @@ def main(fence=None):
         if args.operation == "recover":
             with open(args.receipt, encoding="utf-8") as f:
                 receipt = json.load(f)
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("plan"), dict):
+                raise InvalidConfiguration("Receipt is not a stack transaction receipt")
             if not (args.resume or args.relink):
                 print(json.dumps(recovery_plan(receipt, args.receipt), indent=2))
                 return 0
@@ -1927,7 +1946,7 @@ def main(fence=None):
         return 0
     except Refusal as exc:
         return report_error(args.operation, exc.exit_code, str(exc), as_json, result)
-    except (ValueError, KeyError, OSError, TypeError):
+    except (ValueError, KeyError, OSError, TypeError, AttributeError):
         # Raw subprocess/remote payload errors may include sensitive data.
         return report_error(args.operation, 2, "Invalid or unreadable configuration or snapshot", as_json, result)
 

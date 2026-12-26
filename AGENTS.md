@@ -130,11 +130,11 @@ build output) fails it locally but not in CI.
 - Conventional Commits. Never force-push `master`; never `--no-verify`.
 - PR body: `## Summary`, `## Test plan`.
 
+## 6. Selective stack merges
+
+Run `bin/github stack merge --only PR --dry-run` or `--plan=json` first. Preserve exact heads and the requested merge set. Stop on ambiguous topology, stale state, conflicts or failed verification. Never use the web merge button for selective merges. Report partial merges honestly. Review the dry-run plan before execution. Noninteractive execution requires `--yes`; possible history repair requires `--repair-branches`. Recover only from verified transaction receipts and do not automatically continue a partially failed merge. The shipped CLI is read-only until an independently enforced repository-wide publication fence is qualified; never use a local lock, user assertion, direct base push, or rules bypass as a substitute. Native stack members inherit trunk merge requirements: never unstack to escape them. Refuse protected-trunk interior extraction unless equivalent enforcement has been independently proven, and stop on held members, out-of-stack dependents or shared head refs.
+
 —
 Stan Carver II
 Made in Texas 🤠
 https://stancarver.com
-
-## Selective stack merges
-
-Run `bin/github stack merge --only PR --dry-run` or `--plan=json` first. Preserve exact heads and the requested merge set. Stop on ambiguous topology, stale state, conflicts or failed verification. Never use the web merge button for selective merges. Report partial merges honestly. Review the dry-run plan before execution. Noninteractive execution requires `--yes`; possible history repair requires `--repair-branches`. Recover only from verified transaction receipts and do not automatically continue a partially failed merge. The shipped CLI is read-only until an independently enforced repository-wide publication fence is qualified; never use a local lock, user assertion, direct base push, or rules bypass as a substitute. Native stack members inherit trunk merge requirements: never unstack to escape them. Refuse protected-trunk interior extraction unless equivalent enforcement has been independently proven, and stop on held members, out-of-stack dependents or shared head refs.

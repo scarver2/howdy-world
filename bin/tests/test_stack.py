@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # bin/tests/test_stack.py
 import importlib.util
+import json
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -512,9 +514,15 @@ class WorktreeAndConflictTests(unittest.TestCase):
     def test_inventory_and_dirty_linked_worktree_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             repo, old_base, old_head, new_base = self.fixture(directory)
-            linked = pathlib.Path(directory) / "linked checkout"
+            # git reports resolved paths; macOS's default TMPDIR is under a symlink.
+            linked = pathlib.Path(directory).resolve() / "linked checkout"
             stack.git_at(repo, "worktree", "add", str(linked), "feature")
+            clean = stack.worktree_inventory(repo)
+            self.assertEqual(len(stack.worktree_refusals(clean, {"feature"}, "main")), 1)
+            self.assertEqual(stack.worktree_refusals(clean, {"feature"}, "main", rewrites=False), [])
             (linked / "uncommitted").write_text("unsaved work\n")
+            self.assertEqual(len(stack.worktree_refusals(stack.worktree_inventory(repo), {"feature"},
+                                                         "main", rewrites=False)), 1)
             before = stack.worktree_inventory(repo)
             self.assertEqual(len(before), 2)
             self.assertTrue(next(w["dirty"] for w in before if w["path"] == str(linked)))
@@ -591,6 +599,46 @@ class NativeStackTests(unittest.TestCase):
         native["pull_requests"][1]["base"]["ref"] = "a"
         with self.assertRaises(stack.Refusal):
             stack.discover_stack("example/repo", number=42, anchor=999, run=run)
+
+    def test_current_branch_pr_is_the_default_anchor(self):
+        native = {"number": 42, "open": True, "base": {"ref": "main"}, "pull_requests": [
+            {"number": 101, "state": "open", "merged_at": None,
+             "head": {"ref": "a", "sha": "a" * 40}, "base": {"ref": "main", "sha": "0" * 40}}]}
+        url = "https://github.com/Example/Repo/pull/101"
+
+        def run(*args):
+            if args[:3] == ("gh", "pr", "view"):
+                # Like gh: --repo without a PR number is an argument error.
+                if "--repo" in args:
+                    raise stack.Refusal("argument required when using the --repo flag")
+                return json.dumps({"number": 101, "url": url})
+            return "42" if "--paginate" in args else json.dumps(native)
+
+        self.assertEqual(stack.discover_stack("example/repo", run=run)["number"], 42)
+        url = "https://github.com/other/example/repo-fork/pull/101"
+        with self.assertRaisesRegex(stack.Refusal, "another repository"):
+            stack.discover_stack("example/repo", run=run)
+
+    def test_hold_markers(self):
+        for label in ("on-hold", "On Hold", "on_hold", "hold", "held", "blocked", "do not merge", "merge-hold"):
+            self.assertTrue(stack.has_hold({"labels": [{"name": label}], "title": "Add endpoint"}), label)
+        for title in ("HOLD: wait for owner", "[HOLD] Add endpoint", "[held] Add endpoint", "Hold - wait",
+                      "HOLD", "Add endpoint (on hold)", "On-hold: add endpoint", "chore: canary (do not merge)"):
+            self.assertTrue(stack.has_hold({"labels": [], "title": title}), title)
+        for title in ("Hold the scroll position", "Raise the threshold: 5", "Add household endpoint", "", None):
+            self.assertFalse(stack.has_hold({"labels": [{"name": "ruby"}], "title": title}), title)
+
+    def test_malformed_receipts_are_reported_not_raised(self):
+        for body in ("[]", '"text"', "null", "{}", '{"plan": "text"}', "not json",
+                     '{"schema_version": 1, "plan": {}, "events": ["text"]}'):
+            with tempfile.TemporaryDirectory() as directory:
+                receipt = pathlib.Path(directory) / "receipt.json"
+                receipt.write_text(body)
+                result = subprocess.run([sys.executable, str(stack.__file__), "recover", str(receipt)],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2, body + result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(json.loads(result.stdout)["exit_code"], 2)
 
     def test_exact_approval_rejects_stale_self_or_dismissed(self):
         review = {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
