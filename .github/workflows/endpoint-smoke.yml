@@ -73,6 +73,26 @@ jobs:
             docker compose logs dashboard infrastructure_proxy_nginx
             exit 1
           fi
+          # Assert the running local stack binds only the proxy to loopback.
+          # Do not persist full docker inspect data (it can contain environment values).
+          : > bindings.jsonl
+          for service in infrastructure_proxy_nginx dashboard "$SERVICE"; do
+            id=$(docker compose ps -q "$service")
+            if [[ -z "$id" || "$id" == *$'\n'* ]]; then
+              echo "Expected one running container for $service" >&2
+              exit 1
+            fi
+            docker inspect --type container --format '{"running":{{json .State.Running}},"network_mode":{{json .HostConfig.NetworkMode}},"ports":{{json .NetworkSettings.Ports}}}' "$id" >> bindings.jsonl
+          done
+          python3 bin/assert_endpoint_smoke.py --bindings bindings.jsonl "$SERVICE"
+          # Preserve the root bin/test shared asset access contract.
+          for asset in /favicon.ico /apple-touch-icon.png /apple-touch-icon-precomposed.png /assets/howdy.css /assets/howdy.js; do
+            code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1$asset")
+            if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+              echo "$asset returned HTTP $code" >&2
+              exit 1
+            fi
+          done
           port=$(docker compose config --format json | python3 -c 'import json,os,sys; s=json.load(sys.stdin)["services"][os.environ["SERVICE"]]; print(str(s["expose"][0]).split("/")[0])')
           if ! docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/$SERVICE/" > direct.html; then
             docker compose exec -T infrastructure_proxy_nginx wget -qO- "http://$SERVICE:$port/" > direct.html
@@ -86,7 +106,7 @@ jobs:
             docker image inspect "$image" --format '{{.Id}}' > image.txt || rm -f image.txt
           fi
           shopt -s nullglob
-          files=(response.html direct.html dashboard.html rendered.html browser.txt image.txt)
+          files=(response.html direct.html dashboard.html rendered.html browser.txt image.txt bindings.jsonl)
           existing=()
           for file in "${files[@]}"; do
             [[ -f "$file" ]] && existing+=("$file")
@@ -105,6 +125,7 @@ jobs:
             dashboard.html
             rendered.html
             browser.txt
+            bindings.jsonl
             checksums.txt
           if-no-files-found: warn
           retention-days: 7

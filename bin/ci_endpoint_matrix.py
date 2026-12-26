@@ -17,7 +17,8 @@ def select(current, previous, paths):
         if path.startswith("_dashboard/") or path.startswith("_infrastructure/proxy/"):
             selected.update(services)
         if path in (".github/workflows/endpoint-smoke.yml", "bin/ci_endpoint_matrix.py",
-                    "bin/assert_endpoint_smoke.py"):
+                    "bin/assert_endpoint_smoke.py", "bin/tests/test_ci_endpoint_matrix.py",
+                    "bin/tests/test_endpoint_smoke.py"):
             selected.update(services)
     if "compose.yml" in paths:
         shared = {"dashboard", "infrastructure_proxy_nginx"}
