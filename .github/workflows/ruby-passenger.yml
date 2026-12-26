@@ -35,9 +35,9 @@ jobs:
           docker compose up -d --no-build ruby-passenger infrastructure_proxy_nginx
           for attempt in $(seq 1 120); do
             if curl -fsSL --max-time 5 http://127.0.0.1/ruby-passenger/ > /tmp/page.html; then
-              grep -F 'Howdy, World!' /tmp/page.html
-              curl -fsSI http://127.0.0.1/ruby-passenger | grep -i 'location: /ruby-passenger/'
-              docker compose exec -T infrastructure_proxy_nginx wget -qO- http://ruby-passenger:3000/ | grep -F 'Howdy, World!'
+              grep -F '<h1>Howdy, World!' /tmp/page.html
+              curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' http://127.0.0.1/ruby-passenger | grep -Fx '301 http://127.0.0.1/ruby-passenger/'
+              docker compose exec -T infrastructure_proxy_nginx wget -qO- http://ruby-passenger:3000/ | grep -F '<h1>Howdy, World!'
               exit 0
             fi
             sleep 2

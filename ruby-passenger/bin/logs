@@ -11,8 +11,8 @@ Usage:
   bin/logs --list              # list services
 
 Examples:
-  bin/logs nginx -f
-  bin/logs rust-leptos
+  bin/logs ruby-passenger
+  bin/logs ruby-passenger -f
   bin/logs -f
 USAGE
 }

@@ -1,1 +1,4 @@
 # ruby-passenger/.gitignore
+
+.bundle/
+vendor/bundle/

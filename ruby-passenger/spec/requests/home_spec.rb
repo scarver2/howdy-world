@@ -16,6 +16,6 @@ RSpec.describe 'Home', type: :request do
 
     expect(last_response.status).to eq(200)
     expect(last_response.content_type).to include('text/html')
-    expect(last_response.body).to include('Howdy, World!')
+    expect(last_response.body).to include('<h1>Howdy, World!</h1>')
   end
 end

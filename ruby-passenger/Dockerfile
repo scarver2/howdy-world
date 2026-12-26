@@ -8,6 +8,6 @@ RUN bundle config set without "development test" && bundle install && bundle exe
 COPY . .
 RUN useradd --create-home --uid 10001 app && chown -R app:app /app
 USER app
-ENV PORT=3000 RACK_ENV=production
+ENV HOST=0.0.0.0 PORT=3000 RACK_ENV=production
 EXPOSE 3000
 CMD ["bin/run"]
