@@ -114,11 +114,6 @@ services:
       ROOT_PATH: /python-fastapi # the proxy's fixed prefix (docs, openapi.json)
     expose:
       - "8000"
-  ruby-passenger:
-    build: ./ruby-passenger
-    container_name: ruby-passenger
-    expose:
-      - "3000"
   ruby-falcon:
     build: ./ruby-falcon
     container_name: ruby-falcon
@@ -139,6 +134,11 @@ services:
     container_name: ruby-on-rails
     expose:
       - "3000" # Ruby on Rails HTTP server listens on 3000
+  ruby-passenger:
+    build: ./ruby-passenger
+    container_name: ruby-passenger
+    expose:
+      - "3000"
   ruby-rage:
     build: ./ruby-rage
     container_name: ruby-rage
