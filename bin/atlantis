@@ -106,8 +106,13 @@ if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && (BASH_REMATCH[2] < 24 || (
   exit 1
 fi
 
+# Compose opens one SSH connection to Atlantis per container or image it works on,
+# about 20 at once for the full stack. The SSH server drops connections past its
+# limit on unauthenticated sessions (OpenSSH's MaxStartups starts dropping at 10 by
+# default), and the operation then fails partway. Cap every Compose call.
+MAX_PARALLEL=4
 compose() {
-  docker --context atlantis compose -p "$PROJECT" \
+  docker --context atlantis compose --parallel "$MAX_PARALLEL" -p "$PROJECT" \
     -f "$ROOT_DIR/compose.yml" -f "$ROOT_DIR/compose.atlantis.yml" "$@"
 }
 
@@ -136,13 +141,31 @@ check_services() {
   done
 }
 
+# --parallel does not cap builds: a build call opens about five connections plus
+# one per service. Build two services at a time; a failed batch stops the rest.
+BUILD_BATCH=2
+build_services() {
+  local services=("$@") i
+  if (( ${#services[@]} == 0 )); then
+    # Not a pipeline or process substitution: a failed lookup must stop here.
+    local known
+    known="$(compose config --services)" || return 1
+    [[ -n "$known" ]] || { echo 'No services to build.' >&2; return 1; }
+    # shellcheck disable=SC2206 # service names hold no spaces or glob characters
+    services=($known)
+  fi
+  for (( i = 0; i < ${#services[@]}; i += BUILD_BATCH )); do
+    compose build "${services[@]:i:BUILD_BATCH}" || return 1
+  done
+}
+
 case "$op" in
   info) printf '%s\n' "$daemon" ;;
   config) compose config --quiet ;;
-  build) check_services "$@"; check_builder; compose build "$@" ;;
+  build) check_services "$@"; check_builder; build_services "$@" ;;
   # Build (after the builder check), then start without building; a failed
   # build stops here.
-  up) check_services "$@"; check_builder; compose build "$@" && compose up -d --no-build "$@" ;;
+  up) check_services "$@"; check_builder; build_services "$@" && compose up -d --no-build "$@" ;;
   ps) compose ps ;;
   logs) check_services "$@"; compose logs --tail=200 "$@" ;;
   # compose.yml fixes container names, so this stack is one per daemon and down
