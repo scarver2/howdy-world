@@ -20,6 +20,13 @@ class MatrixTests(unittest.TestCase):
                      "_infrastructure/proxy/nginx/conf.d/removed.conf"):
             self.assertEqual(matrix.select(self.config, self.config, [path]), ["ruby", "rust"])
 
+    def test_smoke_contract_and_its_tests_select_every_endpoint(self):
+        for path in (".github/workflows/endpoint-smoke.yml", "bin/ci_endpoint_matrix.py",
+                     "bin/assert_endpoint_smoke.py", "bin/tests/test_ci_endpoint_matrix.py",
+                     "bin/tests/test_endpoint_smoke.py"):
+            with self.subTest(path=path):
+                self.assertEqual(matrix.select(self.config, self.config, [path]), ["ruby", "rust"])
+
     def test_shared_compose(self):
         old = {"services": dict(self.config["services"], dashboard={"build": "old"})}
         self.assertEqual(matrix.select(self.config, old, ["compose.yml"]), ["ruby", "rust"])
