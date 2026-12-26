@@ -1,0 +1,69 @@
+# .github/workflows/jquery-browser.yml
+name: jQuery browser smoke
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'javascript-jquery/**'
+      - '_infrastructure/proxy/nginx/**'
+      - 'compose.yml'
+      - '.github/workflows/jquery-browser.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'javascript-jquery/**'
+      - '_infrastructure/proxy/nginx/**'
+      - 'compose.yml'
+      - '.github/workflows/jquery-browser.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  offline-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Render production container and proxy without CDN access
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only the disposable GitHub runner's local Docker daemon is used.
+          unset DOCKER_CONTEXT
+          export DOCKER_HOST=unix:///var/run/docker.sock
+          cleanup() {
+            docker logs howdy-jquery-direct || true
+            docker compose logs javascript-jquery infrastructure_proxy_nginx || true
+            docker rm -f howdy-jquery-direct >/dev/null 2>&1 || true
+            docker compose down --remove-orphans
+          }
+          trap cleanup EXIT
+          docker compose build javascript-jquery infrastructure_proxy_nginx
+          docker compose up -d --no-build javascript-jquery infrastructure_proxy_nginx
+          image="$(docker compose images -q javascript-jquery)"
+          test -n "$image"
+          docker run -d --name howdy-jquery-direct -p 127.0.0.1:18080:8080 "$image"
+
+          for url in http://127.0.0.1:18080/ http://127.0.0.1/javascript-jquery/; do
+            for attempt in $(seq 1 30); do
+              if curl -fsS --max-time 2 "$url" > "$RUNNER_TEMP/jquery.html"; then
+                break
+              fi
+              sleep 1
+            done
+            curl -fsS --max-time 5 "$url" > "$RUNNER_TEMP/jquery.html"
+            grep -F 'src="vendor/jquery-4.0.0.min.js"' "$RUNNER_TEMP/jquery.html"
+            curl -fsS --max-time 5 "${url}vendor/jquery-4.0.0.min.js" > "$RUNNER_TEMP/jquery.js"
+            cmp javascript-jquery/vendor/jquery-4.0.0.min.js "$RUNNER_TEMP/jquery.js"
+            google-chrome --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+              --disable-background-networking --no-proxy-server \
+              --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" \
+              --virtual-time-budget=10000 --dump-dom "$url" > "$RUNNER_TEMP/jquery.dom"
+            grep -F '<h1>Howdy, World!</h1>' "$RUNNER_TEMP/jquery.dom"
+          done
