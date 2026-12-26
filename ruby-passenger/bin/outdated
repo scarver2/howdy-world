@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# ruby-passenger/bin/outdated
+
+source "$(dirname "$0")/_lib.sh"
+
+banner
+
+require_command bundle
+
+outdated_command ruby
+
+echo
+bundle outdated

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# ruby-passenger/bin/doctor
+
+source "$(dirname "$0")/_lib.sh"
+require_command ruby
+require_command bundle
+bundle check
