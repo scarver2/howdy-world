@@ -10,10 +10,11 @@ open http://localhost:3000/javascript-inertia/
 or
 
 ```bash
-npm run dev:ts
+npm ci
+npm run dev
 ```
 
-and visit http://localhost:3000/
+and visit http://localhost:3000/. The development command builds the client first. For client edits, run `npm run dev:client` in a second terminal to watch and rebuild the bundle.
 
 ## Build and Run
 

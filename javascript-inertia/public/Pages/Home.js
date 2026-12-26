@@ -1,4 +1,4 @@
-import { h } from "https://esm.sh/vue@3";
+import { h } from "vue";
 
 export default {
     props: { message: String },
