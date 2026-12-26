@@ -2,3 +2,5 @@
 
 .bundle/
 vendor/bundle/
+passenger.*.log
+passenger.*.pid*

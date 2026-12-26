@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify toolchain
         run: |
-          docker run --rm -v "$PWD/ruby-passenger:/app" -w /app ruby:4.0.10 sh -c "gem install bundler -v 4.1.0 --no-document && bundle install && bundle exec rspec && bundle exec rubocop"
+          docker run --rm -e BUNDLE_FROZEN=true -v "$PWD:/repo" -w /repo/ruby-passenger ruby:4.0.10 sh -c "gem install bundler -v 4.1.0 --no-document && bundle install && bin/test && bundle exec rubocop"
       - name: Verify container and proxy
         run: |
           set -euo pipefail

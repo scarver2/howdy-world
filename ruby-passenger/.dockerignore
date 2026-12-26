@@ -6,3 +6,5 @@
 compose.yml
 Dockerfile
 vendor/bundle/
+passenger.*.log
+passenger.*.pid*
