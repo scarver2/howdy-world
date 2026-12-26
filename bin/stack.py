@@ -1003,6 +1003,10 @@ def unstack_native(repository, captured, authorized=False, run=command, fence=No
                 or queue["baseRefOid"] != branch["native_base"]
                 or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
             raise Refusal("Stack member changed or is queued before dissolution")
+    require_named_refs(repository, [
+        pair for branch in observed["branches"]
+        for pair in ((branch["name"], branch["native_head"]),
+                     (branch["base"], branch["native_base"]))], run=run)
     require_publication_fence(fence, repository)
     response = stack_api("--method", "POST",
                          f"repos/{repository}/stacks/{captured['number']}/unstack", run=run)
@@ -1046,6 +1050,10 @@ def relink_native(repository, survivors, authorized=False, run=command, fence=No
             raise Refusal("Survivor is already grouped; inspect membership before relink")
         prev = entry["branch"]
         previous_head = entry["head_sha"]
+    require_named_refs(repository, [
+        pair for entry in survivors
+        for pair in ((entry["branch"], entry["head_sha"]),
+                     (entry["base"], entry["base_sha"]))], run=run)
     if len(survivors) == 1:
         return {"relinked": False, "reason": "One verified ungrouped survivor"}
     args = ["--method", "POST", f"repos/{repository}/stacks"]
@@ -1211,6 +1219,8 @@ def guarded_merge(repository, captured, method, authorized=False, run=command, f
     validate_pr_identity(read_pr_identity(repository, number, run=run), number,
                          captured["headRefName"], captured["headRefOid"],
                          captured["baseRefName"], captured["baseRefOid"])
+    require_named_refs(repository, [(captured["headRefName"], captured["headRefOid"]),
+                                    (captured["baseRefName"], captured["baseRefOid"])], run=run)
     require_publication_fence(fence, repository)
     response = json.loads(run("gh", "api", "--method", "PUT",
                               f"repos/{repository}/pulls/{number}/merge",
@@ -1237,6 +1247,8 @@ def retarget_pr(repository, number, branch, head, old_base, old_base_sha,
         raise Refusal("PR changed before retarget")
     validate_pr_identity(read_pr_identity(repository, number, run=run), number,
                          branch, head, old_base, old_base_sha)
+    require_named_refs(repository, [(branch, head), (old_base, old_base_sha),
+                                    (new_base, new_base_sha)], run=run)
     require_publication_fence(fence, repository)
     response = json.loads(run("gh", "api", "--method", "PATCH",
                               f"repos/{repository}/pulls/{number}", "-f", f"base={new_base}"))
@@ -1630,6 +1642,36 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
     return receipt
 
 
+def read_named_commit(repository, name, run=command):
+    """Read and validate a named branch ref rather than a cached PR base OID."""
+    path = f"repos/{repository}/git/ref/heads/{quote(name, safe='/')}"
+    try:
+        data = json.loads(run("gh", "api", path))
+    except MissingPrerequisite:
+        raise
+    except Refusal as exc:
+        raise Refusal(f"Unable to read branch {name}; it may be deleted, or GitHub access failed") from exc
+    obj = data.get("object") if isinstance(data, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if (not isinstance(obj, dict) or data.get("ref") != "refs/heads/" + name
+            or obj.get("type") != "commit" or not isinstance(sha, str)
+            or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
+        raise Refusal(f"Unable to verify exact branch ref identity: {name}")
+    return sha
+
+
+def require_named_refs(repository, refs, run=command):
+    """Independently compare named branch tips immediately before publication."""
+    expected = {}
+    for name, sha in refs:
+        if name in expected and expected[name] != sha:
+            raise Refusal(f"Conflicting expected branch identities: {name}")
+        expected[name] = sha
+    for name, sha in expected.items():
+        if read_named_commit(repository, name, run=run) != sha:
+            raise Refusal(f"Named branch changed at publication boundary: {name}")
+
+
 def verify_snapshot_refs(repository, remotes, run=command):
     """Read named Git refs directly; PR/native stack OIDs can lag branch tips.
 
@@ -1643,19 +1685,7 @@ def verify_snapshot_refs(repository, remotes, run=command):
     heads = {remote["headRefName"]: remote["headRefOid"] for remote in remotes}
     observed = {}
     for name in sorted(set(heads) | {remote["baseRefName"] for remote in remotes}):
-        path = f"repos/{repository}/git/ref/heads/{quote(name, safe='/')}"
-        try:
-            data = json.loads(run("gh", "api", path))
-        except MissingPrerequisite:
-            raise
-        except Refusal as exc:
-            raise Refusal(f"Unable to read branch {name}; it may be deleted, or GitHub access failed") from exc
-        obj = data.get("object") if isinstance(data, dict) else None
-        sha = obj.get("sha") if isinstance(obj, dict) else None
-        if (not isinstance(obj, dict) or data.get("ref") != "refs/heads/" + name
-                or obj.get("type") != "commit" or not isinstance(sha, str)
-                or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
-            raise Refusal(f"Unable to verify exact branch ref identity: {name}")
+        sha = read_named_commit(repository, name, run=run)
         if name in heads and sha != heads[name]:
             raise Refusal(f"Branch ref changed since PR snapshot: {name}")
         observed[name] = sha

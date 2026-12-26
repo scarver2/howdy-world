@@ -765,9 +765,14 @@ class NativeMutationTests(unittest.TestCase):
         self.queued = False
         self.detached = False
         self.leave_grouped = False
+        self.tips = {"main": "0" * 40, "a": "a" * 40, "b": "b" * 40}
 
     def fake(self, *args):
         import json
+        if args[:2] == ("gh", "api") and "/git/ref/heads/" in args[2]:
+            name = args[2].split("/git/ref/heads/", 1)[1]
+            return json.dumps({"ref": "refs/heads/" + name,
+                               "object": {"type": "commit", "sha": self.tips[name]}})
         if "graphql" in args:
             number = int(next(a.split("=")[1] for a in args if a.startswith("number=")))
             pr = next(p for p in self.native["pull_requests"] if p["number"] == number)
@@ -832,6 +837,21 @@ class NativeMutationTests(unittest.TestCase):
         self.assertIn("pull_requests[]=101", self.writes[0])
         self.assertIn("pull_requests[]=102", self.writes[0])
 
+    def test_unstack_and_relink_refuse_stale_named_base_even_if_native_and_pr_agree(self):
+        initial = stack.discover_stack("example/repo", number=42, run=self.fake)
+        entries = [{"number": p["number"], "branch": p["head"]["ref"],
+                    "head_sha": p["head"]["sha"], "base": p["base"]["ref"],
+                    "base_sha": p["base"]["sha"]} for p in self.native["pull_requests"]]
+        self.tips["main"] = "9" * 40
+        with self.assertRaisesRegex(stack.Refusal, "publication boundary: main"):
+            stack.unstack_native("example/repo", initial, authorized=True, run=self.fake,
+                                 fence=FixtureFence())
+        self.detached = True
+        with self.assertRaisesRegex(stack.Refusal, "publication boundary: main"):
+            stack.relink_native("example/repo", entries, authorized=True, run=self.fake,
+                                fence=FixtureFence())
+        self.assertEqual(self.writes, [])
+
 class GuardedMergeTests(unittest.TestCase):
     def setUp(self):
         self.remote = {"number": 104, "headRefName": "feature/104",
@@ -855,9 +875,14 @@ class GuardedMergeTests(unittest.TestCase):
         self.fence = FixtureFence()
         self.pr_reads = 0
         self.drift_final_base = False
+        self.tips = {"feature/104": "a" * 40, "feature/103": "b" * 40, "main": "0" * 40}
 
     def fake(self, *args):
         import json
+        if args[:2] == ("gh", "api") and "/git/ref/heads/" in args[2]:
+            name = args[2].split("/git/ref/heads/", 1)[1]
+            return json.dumps({"ref": "refs/heads/" + name,
+                               "object": {"type": "commit", "sha": self.tips[name]}})
         if args[:3] == ("gh", "repo", "view"):
             return json.dumps(self.settings)
         if args[:3] == ("gh", "pr", "view"):
@@ -900,6 +925,20 @@ class GuardedMergeTests(unittest.TestCase):
     def test_retarget_final_base_drift_refuses(self):
         self.drift_final_base = True
         with self.assertRaisesRegex(stack.Refusal, "publication boundary"):
+            stack.retarget_pr("example/repo", 104, "feature/104", "a" * 40,
+                              "feature/103", "b" * 40, "main", "0" * 40,
+                              authorized=True, run=self.fake, fence=self.fence)
+        self.assertEqual(self.writes, [])
+
+    def test_merge_refuses_stale_named_base_even_if_pr_reports_expected_oid(self):
+        self.tips["feature/103"] = "e" * 40
+        with self.assertRaisesRegex(stack.Refusal, "publication boundary: feature/103"):
+            self.merge()
+        self.assertEqual(self.writes, [])
+
+    def test_retarget_refuses_stale_named_replacement_base_before_patch(self):
+        self.tips["main"] = "e" * 40
+        with self.assertRaisesRegex(stack.Refusal, "publication boundary: main"):
             stack.retarget_pr("example/repo", 104, "feature/104", "a" * 40,
                               "feature/103", "b" * 40, "main", "0" * 40,
                               authorized=True, run=self.fake, fence=self.fence)
@@ -1139,6 +1178,11 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                 for n in self.members]}
 
                 def fake(self, *args):
+                    if args[:2] == ("gh", "api") and "/git/ref/heads/" in args[2]:
+                        from urllib.parse import unquote
+                        branch = unquote(args[2].split("/git/ref/heads/", 1)[1])
+                        return json.dumps({"ref": "refs/heads/" + branch,
+                                           "object": {"type": "commit", "sha": remote_head(branch)}})
                     if args[:3] == ("gh", "repo", "view"):
                         return json.dumps({"nameWithOwner": "example/repo", "defaultBranchRef": {"name": "main"},
                                            "deleteBranchOnMerge": False, "squashMergeAllowed": True,
