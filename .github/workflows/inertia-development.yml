@@ -1,3 +1,4 @@
+# .github/workflows/inertia-development.yml
 name: Inertia development browser smoke
 
 on:
