@@ -8,13 +8,15 @@ require "fileutils"
 require "tmpdir"
 
 # (ns name ...), allowing comments and metadata (^:key, ^Tag, ^{...}) before the name.
+# It must be the file's first form: only whitespace and ; comments may come before it,
+# so an ns inside a string, (comment ...) or a discarded #_ form never counts.
 NS = /
   (?<string> "(?:\\.|[^"\\])*" ){0}
   (?<comment> ;[^\n]* ){0}
   (?<map> \{ (?: \g<string> | \g<comment> | \\. | \g<map> | [^{}"\\;] )* \} ){0}
   (?<space> (?: [\s,] | \g<comment> )+ ){0}
   (?<meta> \#?\^ (?: \g<map> | \g<string> | [^\s,(){}\[\]";^]++ ) ){0}
-  ^\s*\(ns \g<space> (?: \g<meta> \g<space>? )*+ (?<name> [^\s,(){}\[\]";^]+ )
+  \A \g<space>? \(ns \g<space> (?: \g<meta> \g<space>? )*+ (?<name> [^\s,(){}\[\]";^]+ )
 /mx
 
 def check(root)
@@ -45,7 +47,12 @@ MISMATCH = "expected app.a-test, found"
   "mismatch behind metadata" => ["(ns ^{:doc \"app.a-test\"} app.other)", B, ["#{MISMATCH} app.other"]],
   "duplicate behind metadata" => ["(ns ^:slow app.b-test)", B, ["#{MISMATCH} app.b-test", "duplicate namespace app.b-test"]],
   "metadata without a name" => ["(ns ^:slow)", B, ["#{MISMATCH} no namespace"]],
-  "no namespace" => ["(def x 1)", B, ["#{MISMATCH} no namespace"]]
+  "no namespace" => ["(def x 1)", B, ["#{MISMATCH} no namespace"]],
+  "after comments and blank lines" => [";; (ns app.wrong)\n\n  ; two\n(ns app.a-test)", B, []],
+  "only in a string" => ["(def doc \"\n(ns app.a-test)\n\")", B, ["#{MISMATCH} no namespace"]],
+  "only in a comment form" => ["(comment\n  (ns app.a-test))", B, ["#{MISMATCH} no namespace"]],
+  "only in a discarded form" => ["#_\n(ns app.a-test)\n(ns app.other)", B, ["#{MISMATCH} no namespace"]],
+  "other ns text after the real one" => ["(ns app.other)\n(comment\n(ns app.a-test))", B, ["#{MISMATCH} app.other"]]
 }.each do |label, (a, b, expected)|
   Dir.mktmpdir do |dir|
     FileUtils.mkdir_p("#{dir}/clojure/test/app")
