@@ -1400,6 +1400,64 @@ class StagedSelectionTests(unittest.TestCase):
         self.exercise(True, interrupt_idle=True)
 
 
+class SnapshotRefFreshnessTests(unittest.TestCase):
+    def snapshot(self, tips):
+        from unittest.mock import patch
+        trunk, feature = "0" * 40, "a" * 40
+        native = {"number": 42, "trunk": "main", "branches": [
+            {"name": "feature/101", "base": "main", "pr": {"number": 101, "state": "open"},
+             "native_head": feature, "native_base": trunk}]}
+        remote = {"number": 101, "headRefName": "feature/101", "baseRefName": "main",
+                  "headRefOid": feature, "baseRefOid": trunk, "state": "OPEN"}
+        calls = []
+        def run(*args):
+            calls.append(args)
+            if args[:3] == ("gh", "auth", "status"):
+                return ""
+            if args[:3] == ("gh", "repo", "view"):
+                return json.dumps({"nameWithOwner": "example/repo", "defaultBranchRef": {"name": "main"}})
+            if args[:2] == ("gh", "api"):
+                from urllib.parse import unquote
+                prefix = "repos/example/repo/git/ref/heads/"
+                self.assertTrue(args[2].startswith(prefix), args)
+                branch = unquote(args[2][len(prefix):])
+                value = tips[branch]
+                if value is None:
+                    raise stack.Refusal("Ref missing")
+                if isinstance(value, dict):
+                    return json.dumps(value)
+                return json.dumps({"ref": "refs/heads/" + branch,
+                                   "object": {"type": "commit", "sha": value}})
+            if args[:2] == ("git", "rev-parse"):
+                return "/tmp/repo"
+            self.fail("Unexpected command: " + repr(args))
+        with patch.object(stack, "discover_stack", return_value=native), patch.object(
+            stack, "remote_pr", return_value=remote
+        ), patch.object(stack, "worktree_inventory", return_value=[{"current": True, "dirty": False}]), patch.object(
+            stack, "open_pr_inventory", return_value=[inventory_entry(101, "feature/101", "main")]
+        ):
+            result = stack.snapshot(number=42, run=run)
+        self.assertTrue(all("--method" not in call for call in calls))
+        return result
+
+    def test_snapshot_refuses_stale_trunk_and_member_even_when_native_and_pr_agree(self):
+        for tips in ({"main": "b" * 40, "feature/101": "a" * 40},
+                     {"main": "0" * 40, "feature/101": "b" * 40}):
+            with self.subTest(tips=tips), self.assertRaisesRegex(stack.Refusal, "Branch ref changed"):
+                self.snapshot(tips)
+
+    def test_snapshot_refuses_missing_or_wrong_ref_identity(self):
+        wrong = {"ref": "refs/heads/not-main", "object": {"type": "commit", "sha": "0" * 40}}
+        for tip in (None, wrong):
+            with self.subTest(tip=tip), self.assertRaises(stack.Refusal):
+                self.snapshot({"main": tip, "feature/101": "a" * 40})
+
+    def test_snapshot_records_verified_read_only_refs(self):
+        tips = {"main": "0" * 40, "feature/101": "a" * 40}
+        _, repo = self.snapshot(tips)
+        self.assertEqual(repo["branch_ref_snapshot"], tips)
+
+
 class CliExecutionTests(unittest.TestCase):
     def make_snapshot(self):
         branches = []
@@ -1419,7 +1477,8 @@ class CliExecutionTests(unittest.TestCase):
             inventory.append(inventory_entry(number, name, base))
             base, base_sha = name, head
         repo = {"defaultBranchRef": {"name": "main"}, "nameWithOwner": "example/repo",
-                "worktrees": "", "worktree_status": "", "open_prs": inventory}
+                "worktrees": "", "worktree_status": "", "open_prs": inventory,
+                "branch_ref_snapshot": {"main": "0" * 40, "feature/101": "1" * 40, "feature/102": "2" * 40}}
         return {"number": 42, "trunk": "main", "branches": branches}, repo
 
     def invoke(self, args, snapshot_error=None, execution_error=None, failed_check=False, actions=False, fenced=True):

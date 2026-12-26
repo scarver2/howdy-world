@@ -1617,6 +1617,33 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
     return receipt
 
 
+def verify_snapshot_refs(repository, remotes, run=command):
+    """Read named Git refs directly; PR/native stack OIDs can lag branch tips.
+
+    These read-only observations detect disagreement, not an atomic snapshot or
+    a publication fence. Mutation still requires an independently enforced fence.
+    """
+    expected = {}
+    for remote in remotes:
+        for name_field, oid_field in (("headRefName", "headRefOid"), ("baseRefName", "baseRefOid")):
+            name, oid = remote[name_field], remote[oid_field]
+            if name in expected and expected[name] != oid:
+                raise Refusal("Inconsistent branch OIDs in the PR snapshot")
+            expected[name] = oid
+    observed = {}
+    for name, oid in sorted(expected.items()):
+        path = f"repos/{repository}/git/ref/heads/{quote(name, safe='/')}"
+        data = json.loads(run("gh", "api", path))
+        obj = data.get("object") if isinstance(data, dict) else None
+        if (not isinstance(obj, dict) or data.get("ref") != "refs/heads/" + name
+                or obj.get("type") != "commit"):
+            raise Refusal("Unable to verify exact branch ref identity")
+        if obj.get("sha") != oid:
+            raise Refusal(f"Branch ref changed since PR snapshot: {name}")
+        observed[name] = oid
+    return observed
+
+
 def snapshot(number=None, anchor=None, allow_ungrouped=False, run=command):
     try:
         run("gh", "auth", "status", "--hostname", "github.com")
@@ -1641,6 +1668,8 @@ def snapshot(number=None, anchor=None, allow_ungrouped=False, run=command):
     repo["worktrees"] = worktree_inventory(current, git=lambda path, *args: run("git", "-C", str(path), *args))
     repo["worktree_status"] = next(w["dirty"] for w in repo["worktrees"] if w["current"])
     repo["open_prs"] = open_pr_inventory(repo["nameWithOwner"], run=run)
+    repo["branch_ref_snapshot"] = verify_snapshot_refs(
+        repo["nameWithOwner"], [branch["remote"] for branch in data["branches"]], run=run)
     return data, repo
 
 
@@ -1741,6 +1770,7 @@ def build_preflight(stack, repo, selected, method=None, run=command):
     if method is not None:
         result = inspect_constraints(repo["nameWithOwner"], result, method, run=run)
     result["remote_snapshot"] = [b["remote"] for b in stack["branches"]]
+    result["branch_ref_snapshot"] = repo["branch_ref_snapshot"]
     result["worktrees"] = repo["worktrees"]
     result["worktree_status"] = repo["worktree_status"]
     if isinstance(repo["worktrees"], list):
