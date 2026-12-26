@@ -4,6 +4,10 @@ Curious how the raw performance of various software languages and frameworks com
 
 ## Results
 
+In the March 2026 table below, `Avg(ms)` values are seconds, and `P95(ms)` and `Errors` were not
+measured: `bin/benchmark` misread its load tool's report until it was fixed. `Req/sec` is
+as reported, but could include failed requests.
+
 ```bash
 bin/benchmark
 ```
