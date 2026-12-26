@@ -5,6 +5,7 @@ source "$(dirname "$0")/_lib.sh"
 
 banner
 
+require_command ruby
 require_command bundle
 require_command curl
 
