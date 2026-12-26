@@ -748,6 +748,37 @@ class NativeStackTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertIs(stack.body_has_hold(body), held)
 
+    def test_common_explicit_hold_wording_is_recognized(self):
+        for body in ("Please do not merge yet.", "Please, **do not merge** this branch.",
+                     "This PR is on hold.", "The pull request is on hold pending review.",
+                     "Status: HOLD", "**Status:** HOLD", "**Status**: **HELD**",
+                     "1. HOLD: wait", "2) **Merge hold:** wait",
+                     "- [ ] HOLD: wait", "- [x] Please do not merge yet.",
+                     "⛔ HOLD: wait", "⚠️ **Do not merge**", "🚫 Do not merge",
+                     "> [!WARNING]\n> Do not merge", "> [!CAUTION]\n> **Merge hold:** wait"):
+            with self.subTest(body=body):
+                remote = stack.capture_body_hold({"body": body})
+                self.assertTrue(stack.has_hold(remote))
+                self.assertNotIn("body", remote)
+
+    def test_hold_wording_ignores_ordinary_prose_quotes_and_code(self):
+        for body in ("Please check the merge hold wording.",
+                     "This PR adds on-hold detection.", "Status: completed",
+                     "1. Hold the scroll position", "- [ ] Review merge hold tests",
+                     "> Please do not merge yet.", "> [!NOTE]\n> The hold policy is documented.",
+                     "```text\nPlease do not merge yet.\n```",
+                     "> [!WARNING]\n> ```text\n> HOLD: example\n> ```",
+                     "```text\n> [!WARNING]\n> HOLD: example\n```"):
+            with self.subTest(body=body):
+                self.assertFalse(stack.body_has_hold(body))
+
+    def test_alert_code_cannot_hide_a_later_hold(self):
+        for body in ("> [!WARNING]\n> ```text\n> HOLD: example\n> ```\n> HOLD: wait",
+                     "> [!WARNING]\n> ```text\n> example\n\n**Merge hold:** wait",
+                     "> [!WARNING]\n> A note about testing.\n\nPlease do not merge yet."):
+            with self.subTest(body=body):
+                self.assertTrue(stack.body_has_hold(body))
+
     def test_malformed_receipts_are_reported_not_raised(self):
         for body in ("[]", '"text"', "null", "{}", '{"plan": "text"}', "not json",
                      '{"schema_version": 1, "plan": {}, "events": ["text"]}'):

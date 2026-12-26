@@ -787,15 +787,30 @@ def latest_exact_approval(reviews, author, head):
 
 
 def body_has_hold(body):
-    """Recognize explicit body-line hold markers, not ordinary prose.
+    """Recognize explicit, documented body-line holds, not arbitrary prose.
 
-    Treat Markdown headings/emphasis/list prefixes as presentation. Fenced
-    examples, quoted lines and indented code are not directives. As on GitHub,
-    a backtick fence has no other backtick on its opening line, and a closing
-    fence has nothing after it; otherwise a visible hold could be skipped.
+    Treat Markdown headings, lists, task markers, emphasis and safety icons
+    as presentation. Ordinary quotes and code examples are not directives,
+    but a GitHub alert may contain an explicit hold.
     """
     fence = None
+    alert = False
     for line in body.splitlines():
+        quote = re.match(r"^ {0,3}>[ \t]?(.*)$", line)
+        if alert:
+            if quote:
+                line = quote.group(1)
+            else:
+                # An alert's code block cannot hide a later unquoted hold.
+                alert = False
+                fence = None
+        elif fence is None and quote:
+            alert = bool(re.fullmatch(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*",
+                                      quote.group(1), re.IGNORECASE))
+            continue
+
+        # As on GitHub, backtick fence info cannot contain a backtick and a
+        # closing fence cannot contain a language name or other text.
         delimiter = re.match(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$", line)
         if delimiter:
             marker = delimiter.group(1)
@@ -807,9 +822,17 @@ def body_has_hold(body):
             continue
         if fence or line.startswith(("    ", "\t")):
             continue
-        marker = re.sub(r"^ {0,3}(?:#{1,6}\s+)?(?:[-*+]\s+)?[*_\[]*", "", line).casefold()
-        if re.match(r"do[- ]not[- ]merge\b|(?:merge[- ]hold|hold|held|on[- ]hold)(?=\s*(?:[:\]*_–—-]|$))",
-                    marker):
+
+        # Strip one heading/list/task prefix and optional warning icon.
+        marker = re.sub(r"^ {0,3}(?:#{1,6}[ \t]+)?"
+                        r"(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?",
+                        "", line)
+        marker = re.sub(r"^(?:(?:⛔|🚫|⚠)\ufe0f?[ \t]*)?[*_\[]*", "", marker).casefold()
+        hold = r"(?:merge[- ]hold|hold|held|on[- ]hold)"
+        if re.match(r"(?:please,?[ \t]+[*_]*)?do[- ]not[- ]merge\b"
+                    r"|(?:this |the )?(?:pr|pull request) is on[- ]hold\b"
+                    r"|(?:status[*_]*[ \t]*:[ \t]*[*_]*[ \t]*)?" + hold
+                    + r"(?=[ \t]*(?:[:\]*_.!–—-]|$))", marker):
             return True
     return False
 
