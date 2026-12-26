@@ -104,6 +104,59 @@ class AssetTests(unittest.TestCase):
                     smoke.check_assets(page, URL)
 
 
+class BindingTests(unittest.TestCase):
+    def setUp(self):
+        self.proxy = {"running": True, "network_mode": "howdy-world_default",
+                      "ports": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "80"}]}}
+        self.dashboard = {"running": True, "network_mode": "howdy-world_default",
+                          "ports": {"8080/tcp": None}}
+        self.endpoint = {"running": True, "network_mode": "howdy-world_default",
+                         "ports": {"3000/tcp": None}}
+
+    def check(self):
+        smoke.assert_root_bindings([self.proxy, self.dashboard, self.endpoint], "ruby")
+
+    def test_only_proxy_publishes_loopback(self):
+        self.proxy["ports"]["443/tcp"] = None
+        self.endpoint["ports"]["3001/tcp"] = []
+        self.check()
+
+    def test_missing_wrong_or_additional_proxy_binding(self):
+        for bindings in ([], [{"HostIp": "0.0.0.0", "HostPort": "80"}],
+                         [{"HostIp": "::", "HostPort": "80"}],
+                         [{"HostIp": "127.0.0.1", "HostPort": "8080"}],
+                         [{"HostIp": "127.0.0.1", "HostPort": "80"},
+                          {"HostIp": "::", "HostPort": "80"}]):
+            with self.subTest(bindings=bindings):
+                self.proxy["ports"]["80/tcp"] = bindings
+                with self.assertRaisesRegex(SystemExit, "infrastructure_proxy_nginx: unexpected"):
+                    self.check()
+
+    def test_endpoint_and_dashboard_must_not_publish(self):
+        for record, service, port in ((self.dashboard, "dashboard", "8080/tcp"),
+                                      (self.endpoint, "ruby", "3000/tcp")):
+            record["ports"][port] = [{"HostIp": "127.0.0.1", "HostPort": "9999"}]
+            with self.assertRaisesRegex(SystemExit, service + ": unexpected"):
+                self.check()
+            record["ports"][port] = None
+
+    def test_missing_stopped_or_host_network_containers_are_refused(self):
+        with self.assertRaisesRegex(SystemExit, "three running"):
+            smoke.assert_root_bindings([self.proxy, self.dashboard], "ruby")
+        for mode in ("host", "none", "container:other", "", None):
+            self.endpoint["network_mode"] = mode
+            with self.subTest(mode=mode), self.assertRaisesRegex(SystemExit, "unsafe or missing network mode"):
+                self.check()
+        self.endpoint["network_mode"] = "howdy-world_default"
+        self.endpoint["running"] = False
+        with self.assertRaisesRegex(SystemExit, "not running"):
+            self.check()
+        self.endpoint["running"] = True
+        self.endpoint["ports"] = None
+        with self.assertRaisesRegex(SystemExit, "missing runtime port mappings"):
+            self.check()
+
+
 class RenderTests(unittest.TestCase):
     """Runs a stand-in browser, so the evidence is checked without Chrome."""
 

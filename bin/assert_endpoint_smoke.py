@@ -2,6 +2,7 @@
 # bin/assert_endpoint_smoke.py
 """Compare direct and proxied pages, rendering client-side headings when needed."""
 from html.parser import HTMLParser
+import json
 import shutil
 import subprocess
 import sys
@@ -124,7 +125,41 @@ def render(url, evidence, browser=None):
     return dom
 
 
+def assert_root_bindings(records, endpoint):
+    """Validate runtime-only Docker inspect fields in proxy/dashboard/endpoint order.
+
+    Never capture full inspect output: it may contain environment credentials.
+    Exposed but unpublished container ports have null (or empty) bindings.
+    """
+    services = ("infrastructure_proxy_nginx", "dashboard", endpoint)
+    if len(records) != len(services):
+        raise SystemExit("Expected three running root-stack containers")
+    for service, record in zip(services, records):
+        if not isinstance(record, dict) or record.get("running") is not True:
+            raise SystemExit(f"{service}: container is not running")
+        mode = record.get("network_mode")
+        if (not isinstance(mode, str) or not mode or mode in ("host", "none")
+                or mode.startswith("container:")):
+            raise SystemExit(f"{service}: unsafe or missing network mode")
+        ports = record.get("ports")
+        if not isinstance(ports, dict):
+            raise SystemExit(f"{service}: missing runtime port mappings")
+        # Unpublished ports are permitted; nonempty mappings must match the
+        # exact sole publication on the proxy.
+        published = {port: mappings for port, mappings in ports.items()
+                     if mappings is not None and mappings != []}
+        expected = ({"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "80"}]}
+                    if service == "infrastructure_proxy_nginx" else {})
+        if published != expected:
+            raise SystemExit(f"{service}: unexpected runtime host port bindings")
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--bindings":
+        records = [json.loads(line) for line in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()]
+        assert_root_bindings(records, sys.argv[3])
+        print("Runtime root-stack bindings: proxy on 127.0.0.1:80; dashboard and endpoint unpublished")
+        return
     proxy, direct, url = sys.argv[1:]
     validate(parse(Path(proxy).read_text(encoding="utf-8")),
              parse(Path(direct).read_text(encoding="utf-8")),
