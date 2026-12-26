@@ -151,6 +151,7 @@ services:
       - "3000" # Ruby HTTP server listens on this port
   rust-topcoat:
     build: ./rust-topcoat
+    container_name: rust-topcoat
     expose:
       - "3000"
   rust-leptos:
