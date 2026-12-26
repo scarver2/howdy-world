@@ -10,10 +10,11 @@ open http://localhost:3000/javascript-inertia/
 or
 
 ```bash
-npm run dev:ts
+npm ci
+npm run dev
 ```
 
-and visit http://localhost:3000/
+and visit http://localhost:3000/. The development command builds the client first. For client edits, run `npm run dev:client` in a second terminal to watch and rebuild the bundle.
 
 ## Build and Run
 
@@ -35,4 +36,4 @@ node dist/server.js
 
 &copy;2026 [Stan Carver II](http://stancarver.com)
 
-![Made in Texas](https://raw.githubusercontent.com/scarver2/howdy-world/master/_dashboard/www/assets/made-in-texas.png)
+![Made in Texas](../_dashboard/www/assets/made-in-texas.png)
