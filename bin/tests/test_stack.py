@@ -1458,6 +1458,54 @@ class SnapshotRefFreshnessTests(unittest.TestCase):
         self.assertEqual(repo["branch_ref_snapshot"], tips)
 
 
+class PublicationBoundaryRegressionTests(unittest.TestCase):
+    def test_each_mutation_entry_refuses_without_fence_before_any_remote_call(self):
+        def no_remote(*args):
+            self.fail("Unfenced operation reached the remote: " + repr(args))
+        operations = [
+            lambda: stack.unstack_native("example/repo", {"number": 42}, authorized=True, run=no_remote),
+            lambda: stack.relink_native("example/repo", [], authorized=True, run=no_remote),
+            lambda: stack.guarded_merge("example/repo", {"number": 104}, "squash",
+                                        authorized=True, run=no_remote),
+            lambda: stack.retarget_pr("example/repo", 104, "feature/104", "a" * 40,
+                                      "feature/103", "b" * 40, "main", "0" * 40,
+                                      authorized=True, run=no_remote),
+            lambda: stack.execute_plan({"repository": "example/repo"}, "unused", "test",
+                                       "/unused", True, run=no_remote),
+        ]
+        for operation in operations:
+            with self.subTest(operation=operation), self.assertRaisesRegex(stack.Refusal, "publication fence"):
+                operation()
+
+    def test_ref_recheck_rejects_both_head_and_base_drift(self):
+        from unittest.mock import patch
+        adapter = stack.SingleExtractionAdapter("/unused", "example/repo", "test")
+        plan = {"remote_snapshot": [{"headRefName": "feature/104", "headRefOid": "a" * 40,
+                                    "baseRefName": "main", "baseRefOid": "0" * 40}]}
+        for head, base in (("a" * 40, "0" * 40), ("b" * 40, "0" * 40), ("a" * 40, "c" * 40)):
+            tips = {"feature/104": head, "main": base}
+            with self.subTest(tips=tips), patch.object(stack, "remote_branch_head",
+                                                       side_effect=lambda path, name: tips[name]):
+                if head == "a" * 40 and base == "0" * 40:
+                    adapter._same_refs(plan)
+                else:
+                    with self.assertRaisesRegex(stack.Refusal, "Remote branch changed"):
+                        adapter._same_refs(plan)
+
+    def test_merge_tree_mismatch_stops_before_survivor_repair(self):
+        from unittest.mock import patch
+        adapter = stack.SingleExtractionAdapter("/unused", "example/repo", "test")
+        adapter.selected = {"baseRefName": "main", "headRefOid": "a" * 40}
+        adapter.merge_sha = "b" * 40
+        with patch.object(stack, "fetch_exact") as fetch, patch.object(
+            stack, "git_at", side_effect=["tree-one", "tree-two"]
+        ), patch.object(stack, "remote_branch_head") as remote:
+            with self.assertRaisesRegex(stack.Refusal, "Merged result tree differs"):
+                adapter.repair_and_retarget({"repairs": []}, authorized=True)
+            fetch.assert_called_once_with("/unused", "main", "b" * 40)
+            remote.assert_not_called()
+
+
 class CliExecutionTests(unittest.TestCase):
     def make_snapshot(self):
         branches = []
