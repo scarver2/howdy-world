@@ -1401,13 +1401,13 @@ class StagedSelectionTests(unittest.TestCase):
 
 
 class SnapshotRefFreshnessTests(unittest.TestCase):
-    def snapshot(self, tips):
+    def snapshot(self, tips, feature_name="feature/101"):
         from unittest.mock import patch
         trunk, feature = "0" * 40, "a" * 40
         native = {"number": 42, "trunk": "main", "branches": [
-            {"name": "feature/101", "base": "main", "pr": {"number": 101, "state": "open"},
+            {"name": feature_name, "base": "main", "pr": {"number": 101, "state": "open"},
              "native_head": feature, "native_base": trunk}]}
-        remote = {"number": 101, "headRefName": "feature/101", "baseRefName": "main",
+        remote = {"number": 101, "headRefName": feature_name, "baseRefName": "main",
                   "headRefOid": feature, "baseRefOid": trunk, "state": "OPEN"}
         calls = []
         def run(*args):
@@ -1420,6 +1420,7 @@ class SnapshotRefFreshnessTests(unittest.TestCase):
                 from urllib.parse import unquote
                 prefix = "repos/example/repo/git/ref/heads/"
                 self.assertTrue(args[2].startswith(prefix), args)
+                self.assertNotRegex(args[2], "[#? ]")
                 branch = unquote(args[2][len(prefix):])
                 value = tips[branch]
                 if value is None:
@@ -1433,29 +1434,72 @@ class SnapshotRefFreshnessTests(unittest.TestCase):
             self.fail("Unexpected command: " + repr(args))
         with patch.object(stack, "discover_stack", return_value=native), patch.object(
             stack, "remote_pr", return_value=remote
-        ), patch.object(stack, "worktree_inventory", return_value=[{"current": True, "dirty": False}]), patch.object(
-            stack, "open_pr_inventory", return_value=[inventory_entry(101, "feature/101", "main")]
+        ), patch.object(stack, "worktree_inventory", return_value=[
+            {"path": "/tmp/repo", "branch": "main", "current": True, "dirty": False}]), patch.object(
+            stack, "open_pr_inventory", return_value=[inventory_entry(101, feature_name, "main")]
         ):
             result = stack.snapshot(number=42, run=run)
         self.assertTrue(all("--method" not in call for call in calls))
         return result
 
-    def test_snapshot_refuses_stale_trunk_and_member_even_when_native_and_pr_agree(self):
-        for tips in ({"main": "b" * 40, "feature/101": "a" * 40},
-                     {"main": "0" * 40, "feature/101": "b" * 40}):
-            with self.subTest(tips=tips), self.assertRaisesRegex(stack.Refusal, "Branch ref changed"):
-                self.snapshot(tips)
+    def refs(self, tips, *layers):
+        """Run the ref check alone; layers are (number, head, head_oid, base, base_oid)."""
+        fields = ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")
 
-    def test_snapshot_refuses_missing_or_wrong_ref_identity(self):
-        wrong = {"ref": "refs/heads/not-main", "object": {"type": "commit", "sha": "0" * 40}}
-        for tip in (None, wrong):
-            with self.subTest(tip=tip), self.assertRaises(stack.Refusal):
-                self.snapshot({"main": tip, "feature/101": "a" * 40})
+        def run(*args):
+            name = args[2].split("/git/ref/heads/")[1]
+            return json.dumps({"ref": "refs/heads/" + name, "object": {"type": "commit", "sha": tips[name]}})
+        return stack.verify_snapshot_refs("example/repo", [dict(zip(fields, layer)) for layer in layers], run=run)
+
+    def test_snapshot_refuses_moved_head(self):
+        with self.assertRaisesRegex(stack.Refusal, "Branch ref changed since PR snapshot: feature/101"):
+            self.snapshot({"main": "0" * 40, "feature/101": "b" * 40})
+
+    def test_moved_trunk_is_a_plan_refusal_that_names_the_remedy(self):
+        tips = {"main": "b" * 40, "feature/101": "a" * 40}
+        data, repo = self.snapshot(tips)
+        self.assertEqual(repo["branch_ref_snapshot"], tips)
+        result = stack.build_preflight(data, repo, [])
+        self.assertEqual(result["refusals"], ["PR #101: main has moved since the PR's base was recorded; "
+                                              "update the PR branch and push"])
+        self.assertEqual(result["branch_ref_snapshot"], tips)
+        self.assertEqual([e["number"] for e in result["before"]], [101])
+        self.assertEqual(stack.preflight_exit_code(result), 4)
+
+    def test_interior_base_behind_its_predecessor_refuses(self):
+        tips = {"main": "0" * 40, "one": "a" * 40, "two": "c" * 40}
+        bottom = (101, "one", "a" * 40, "main", "0" * 40)
+        self.assertEqual(self.refs(tips, bottom, (102, "two", "c" * 40, "one", "a" * 40)), (tips, []))
+        with self.assertRaisesRegex(stack.Refusal, "PR #102: recorded base differs from the head of one"):
+            self.refs(tips, bottom, (102, "two", "c" * 40, "one", "9" * 40))
+
+    def test_snapshot_refuses_wrong_ref_identity(self):
+        commit = {"type": "commit", "sha": "0" * 40}
+        for wrong in ({"ref": "refs/heads/not-main", "object": commit},
+                      {"ref": "refs/heads/main", "object": dict(commit, type="tag")},
+                      {"ref": "refs/heads/main"}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(stack.Refusal, "exact branch ref identity: main"):
+                self.snapshot({"main": wrong, "feature/101": "a" * 40})
+
+    def test_unreadable_branch_is_named_but_missing_gh_stays_a_prerequisite(self):
+        with self.assertRaisesRegex(stack.Refusal, "Unable to read branch main"):
+            self.snapshot({"main": None, "feature/101": "a" * 40})
+
+        def no_gh(*args):
+            raise stack.MissingPrerequisite("gh unavailable")
+        with self.assertRaisesRegex(stack.MissingPrerequisite, "gh unavailable"):
+            stack.verify_snapshot_refs("example/repo", [
+                {"number": 1, "headRefName": "a", "headRefOid": "1", "baseRefName": "main", "baseRefOid": "0"}],
+                run=no_gh)
 
     def test_snapshot_records_verified_read_only_refs(self):
-        tips = {"main": "0" * 40, "feature/101": "a" * 40}
-        _, repo = self.snapshot(tips)
-        self.assertEqual(repo["branch_ref_snapshot"], tips)
+        for name in ("feature/101", "fix/#101 100%?"):
+            tips = {"main": "0" * 40, name: "a" * 40}
+            with self.subTest(name=name):
+                data, repo = self.snapshot(tips, name)
+                self.assertEqual((repo["branch_ref_snapshot"], repo["stale_bases"]), (tips, []))
+                result = stack.build_preflight(data, repo, [])
+                self.assertEqual((result["branch_ref_snapshot"], result["refusals"]), (tips, []))
 
 
 class PublicationBoundaryRegressionTests(unittest.TestCase):
@@ -1526,15 +1570,18 @@ class CliExecutionTests(unittest.TestCase):
             base, base_sha = name, head
         repo = {"defaultBranchRef": {"name": "main"}, "nameWithOwner": "example/repo",
                 "worktrees": "", "worktree_status": "", "open_prs": inventory,
-                "branch_ref_snapshot": {"main": "0" * 40, "feature/101": "1" * 40, "feature/102": "2" * 40}}
+                "branch_ref_snapshot": {"main": "0" * 40, "feature/101": "1" * 40, "feature/102": "2" * 40},
+                "stale_bases": []}
         return {"number": 42, "trunk": "main", "branches": branches}, repo
 
-    def invoke(self, args, snapshot_error=None, execution_error=None, failed_check=False, actions=False, fenced=True):
+    def invoke(self, args, snapshot_error=None, execution_error=None, failed_check=False, actions=False, fenced=True,
+               stale_bases=()):
         import contextlib
         import io
         import json
         from unittest.mock import patch
         supplied = self.make_snapshot()
+        supplied[1]["stale_bases"] = list(stale_bases)
         if failed_check:
             supplied[0]["branches"][0]["remote"]["statusCheckRollup"] = [{"conclusion": "FAILURE"}]
         output, errors = io.StringIO(), io.StringIO()
@@ -1594,6 +1641,19 @@ class CliExecutionTests(unittest.TestCase):
                 self.assertEqual(payload["exit_code"], expected)
                 self.assertEqual(count, 0)
                 self.assertIn("::error::", errors)
+
+    def test_stale_base_keeps_the_verify_plan_and_blocks_merge(self):
+        import json
+        stale = "PR #101: main has moved"
+        code, output, _, _ = self.invoke(["verify", "--format=json"], stale_bases=[stale])
+        payload = json.loads(output)
+        self.assertEqual((code, payload["exit_code"], payload["refusals"]), (4, 4, [stale]))
+        self.assertEqual([e["number"] for e in payload["before"]], [101, 102])
+        code, output, _, _ = self.invoke(["verify"], stale_bases=[stale])
+        self.assertEqual(code, 4)
+        self.assertIn("Refusal: " + stale, output)
+        code, _, _, count = self.invoke(["merge", "--only", "101", "--yes", "--repair-branches"], stale_bases=[stale])
+        self.assertEqual((code, count), (4, 0))
 
     def test_json_interruption_has_receipt_path(self):
         import json
