@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# rust-topcoat/bin/lint
+
+source "$(dirname "$0")/_lib.sh"
+cargo fmt --check
+exec cargo clippy --locked --all-targets -- -D warnings
