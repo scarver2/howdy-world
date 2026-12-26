@@ -790,16 +790,19 @@ def body_has_hold(body):
     """Recognize explicit body-line hold markers, not ordinary prose.
 
     Treat Markdown headings/emphasis/list prefixes as presentation. Fenced
-    examples, quoted lines and indented code are not directives.
+    examples, quoted lines and indented code are not directives. As on GitHub,
+    a backtick fence has no other backtick on its opening line, and a closing
+    fence has nothing after it; otherwise a visible hold could be skipped.
     """
     fence = None
     for line in body.splitlines():
-        delimiter = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        delimiter = re.match(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$", line)
         if delimiter:
             marker = delimiter.group(1)
             if fence is None:
                 fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence):
+            elif (marker[0] == fence[0] and len(marker) >= len(fence)
+                  and not delimiter.group(2).strip()):
                 fence = None
             continue
         if fence or line.startswith(("    ", "\t")):

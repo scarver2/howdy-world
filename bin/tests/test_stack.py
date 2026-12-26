@@ -738,6 +738,16 @@ class NativeStackTests(unittest.TestCase):
             with self.assertRaisesRegex(stack.Refusal, "body hold state"):
                 stack.capture_body_hold(remote)
 
+    def test_code_fences_do_not_hide_a_visible_body_hold(self):
+        for body, held in (("```cmd``` is new\n\n**Merge hold:** wait", True),
+                           ("```\n```bash\n```\n\nHOLD: wait", True),
+                           ("```\nexample\n```\nHOLD: wait", True),
+                           ("```text\nHOLD: example\n```", False),
+                           ("```\n```bash\nHOLD: example\n```", False),
+                           ("~~~\nHOLD: example\n~~~", False)):
+            with self.subTest(body=body):
+                self.assertIs(stack.body_has_hold(body), held)
+
     def test_malformed_receipts_are_reported_not_raised(self):
         for body in ("[]", '"text"', "null", "{}", '{"plan": "text"}', "not json",
                      '{"schema_version": 1, "plan": {}, "events": ["text"]}'):
@@ -981,6 +991,28 @@ class GuardedMergeTests(unittest.TestCase):
                               "feature/103", "b" * 40, "main", "0" * 40,
                               authorized=True, run=self.fake, fence=self.fence)
         self.assertEqual(self.writes, [])
+
+    def test_merge_refuses_moved_named_head_even_if_pr_reports_expected_oid(self):
+        self.tips["feature/104"] = "e" * 40
+        with self.assertRaisesRegex(stack.Refusal, "publication boundary: feature/104"):
+            self.merge()
+        self.assertEqual(self.writes, [])
+
+    def test_retarget_refuses_moved_named_head_or_old_base_before_patch(self):
+        for name in ("feature/104", "feature/103"):
+            with self.subTest(name=name), patch.dict(self.tips, {name: "e" * 40}):
+                with self.assertRaisesRegex(stack.Refusal, f"publication boundary: {name}"):
+                    stack.retarget_pr("example/repo", 104, "feature/104", "a" * 40,
+                                      "feature/103", "b" * 40, "main", "0" * 40,
+                                      authorized=True, run=self.fake, fence=self.fence)
+        self.assertEqual(self.writes, [])
+
+    def test_conflicting_expected_identities_refuse_before_any_read(self):
+        def unexpected(*args):
+            self.fail("A conflicting request must not reach GitHub")
+        with self.assertRaisesRegex(stack.Refusal, "Conflicting expected branch identities: main"):
+            stack.require_named_refs("example/repo", [("main", "0" * 40), ("main", "1" * 40)],
+                                     run=unexpected)
 
     def test_inherited_trunk_policy_refuses_interior_merge_despite_green_checks(self):
         for rules, protected in (([], True), ([{"type": "required_status_checks"}], False)):
