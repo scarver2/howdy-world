@@ -87,6 +87,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [Falcon](./ruby-falcon)
     * [Hanami](./ruby-hanami)
     * [Kino](./ruby-kino)
+    * [Passenger](./ruby-passenger)
     * [Rage](./ruby-rage)
     * [Ruby on Rails](./ruby-on-rails)
     * [WEBrick](./ruby-webrick)
