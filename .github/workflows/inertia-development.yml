@@ -1,0 +1,105 @@
+# .github/workflows/inertia-development.yml
+name: Inertia development browser smoke
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'javascript-inertia/**'
+      - '.github/workflows/inertia-development.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'javascript-inertia/**'
+      - '.github/workflows/inertia-development.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  dev-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        base_path: ["/", "/javascript-inertia/"]
+    env:
+      BASE_PATH: ${{ matrix.base_path }}
+      NODE_IMAGE: node:24.24.0-alpine3.25
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Clean development start, browser render, watch and clean
+        working-directory: javascript-inertia
+        shell: bash
+        run: |
+          set -euo pipefail
+          container_args=(--user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/app" -w /app)
+          cleanup() {
+            docker logs inertia-dev || true
+            docker logs inertia-watch || true
+            docker rm -f inertia-dev inertia-watch >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          test ! -e public/bundle.js
+          docker run --rm "${container_args[@]}" "$NODE_IMAGE" npm ci
+          git diff --exit-code -- package-lock.json
+          docker run --rm "${container_args[@]}" "$NODE_IMAGE" npm run typecheck
+          test ! -e public/bundle.js
+
+          docker run -d --name inertia-dev "${container_args[@]}" \
+            -e BASE_PATH -e PORT=3000 -p 127.0.0.1:13000:3000 \
+            "$NODE_IMAGE" npm run dev
+          url="http://127.0.0.1:13000${BASE_PATH}"
+          for attempt in $(seq 1 45); do
+            if curl -fsS --max-time 2 "$url" > "$RUNNER_TEMP/inertia.html"; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS --max-time 5 "$url" > "$RUNNER_TEMP/inertia.html"
+          grep -F "src=\"${BASE_PATH}bundle.js\"" "$RUNNER_TEMP/inertia.html"
+          curl -fsS --max-time 5 "${url}bundle.js" > "$RUNNER_TEMP/inertia.bundle.js"
+          test -s "$RUNNER_TEMP/inertia.bundle.js"
+          cmp public/bundle.js "$RUNNER_TEMP/inertia.bundle.js"
+
+          render() {
+            google-chrome --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+              --disable-background-networking --no-proxy-server \
+              --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" \
+              --virtual-time-budget=10000 --dump-dom "$url" > "$RUNNER_TEMP/inertia.dom"
+            grep -F "$1" "$RUNNER_TEMP/inertia.dom"
+          }
+          render '<h1>Howdy, World!</h1>'
+
+          # Confirm the documented client watcher rebuilds a changed page.
+          docker run -d --name inertia-watch "${container_args[@]}" "$NODE_IMAGE" npm run dev:client
+          for attempt in $(seq 1 30); do
+            if docker logs inertia-watch 2>&1 | grep -Fq 'watching for changes'; then
+              break
+            fi
+            sleep 1
+          done
+          docker logs inertia-watch 2>&1 | grep -F 'watching for changes'
+          sed -i 's/this.message || "Howdy, World!"/"Howdy, watch!"/' public/Pages/Home.js
+          for attempt in $(seq 1 30); do
+            if grep -Fq 'Howdy, watch!' public/bundle.js; then
+              break
+            fi
+            sleep 1
+          done
+          grep -Fq 'Howdy, watch!' public/bundle.js
+          render '<h1>Howdy, watch!</h1>'
+
+          docker rm -f inertia-watch inertia-dev
+          git restore -- public/Pages/Home.js
+          docker run --rm "${container_args[@]}" "$NODE_IMAGE" npm run build
+          test -s public/bundle.js
+          test -s dist/server.js
+          docker run --rm "${container_args[@]}" "$NODE_IMAGE" npm run clean
+          test ! -e public/bundle.js
+          test ! -e dist
