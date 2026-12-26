@@ -52,7 +52,7 @@ function respond(req: Request, res: Response, inertiaPage: InertiaPage) {
   </head>
   <body>
     <div id="app" data-page='${escapeHtml(JSON.stringify(inertiaPage))}'></div>
-    <script type="module" src="${BASE_PATH}app.js"></script>
+    <script type="module" src="${BASE_PATH}bundle.js"></script>
   </body>
 </html>`;
 
