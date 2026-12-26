@@ -35,27 +35,50 @@ printf "%-25s %-12s %-12s %-12s %-8s\n" "Endpoint" "Req/sec" "Avg(ms)" "P95(ms)"
 printf "%-25s %-12s %-12s %-12s %-8s\n" "--------" "--------" "-------" "-------" "------"
 
 # -----------------------------
+# Parse hey's report: requests/sec, average ms, P95 ms, failed requests
+# -----------------------------
+# hey reports seconds. It omits the 95% line when there are too few samples, and
+# prints NaN when nothing succeeded; both become n/a. Failed requests are the
+# responses outside 2xx and 3xx plus those that got no response.
+parse_hey() {
+  awk '
+    function ms(seconds) { return seconds ~ /^[0-9.]+$/ ? sprintf("%.1f", seconds * 1000) : "n/a" }
+    /^[A-Z][A-Za-z ]*( \([^)]*\))?:/ { section = $0 }
+    $1 == "Requests/sec:" { rps = $2 }
+    $1 == "Average:"      { avg = ms($2) }
+    $1 ~ /^95%+$/         { p95 = ms($3) }
+    section ~ /^Status code/ && /^ *\[[0-9]+\]/ {
+      seen = 1
+      code = $1
+      gsub(/[^0-9]/, "", code)
+      if (code < 200 || code >= 400) errors += $2
+    }
+    section ~ /^Error/ && /^ *\[[0-9]+\]/ {
+      seen = 1
+      count = $1
+      gsub(/[^0-9]/, "", count)
+      errors += count
+    }
+    END {
+      print (rps == "" ? "n/a" : rps), (avg == "" ? "n/a" : avg), (p95 == "" ? "n/a" : p95), (seen ? errors + 0 : "n/a")
+    }
+  '
+}
+
+# -----------------------------
 # Bench loop
 # -----------------------------
 while IFS= read -r service; do
   url="$BASE_URL/$service/"
 
   if [[ "$REQUESTS" -gt 0 ]]; then
-    output=$(hey -c "$CONCURRENCY" -n "$REQUESTS" -t "$TIMEOUT" "$url" 2>/dev/null)
+    load=(-n "$REQUESTS")
   else
-    output=$(hey -c "$CONCURRENCY" -z "$DURATION" -t "$TIMEOUT" "$url" 2>/dev/null)
+    load=(-z "$DURATION")
   fi
+  output="$(hey -c "$CONCURRENCY" "${load[@]}" -t "$TIMEOUT" "$url")" || abort "hey failed for $url"
 
-  rps=$(printf "%s" "$output" | awk '/Requests\/sec/ {print $2}')
-  avg=$(printf "%s" "$output" | awk '/Average:/ {print $2}' | sed 's/ms//')
-  p95=$(printf "%s" "$output" | awk '/95%/ {print $2}' | sed 's/ms//')
-  errors=$(printf "%s" "$output" | awk '/Non-2xx or 3xx responses/ {print $5}')
-
-  rps=${rps:-0}
-  avg=${avg:-0}
-  p95=${p95:-0}
-  errors=${errors:-0}
-
+  read -r rps avg p95 errors < <(parse_hey <<<"$output")
   printf "%-25s %-12s %-12s %-12s %-8s\n" "$service" "$rps" "$avg" "$p95" "$errors"
 
 done < <(discover_endpoints)
