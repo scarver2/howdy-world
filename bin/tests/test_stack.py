@@ -717,6 +717,27 @@ class NativeStackTests(unittest.TestCase):
         for title in ("Hold the scroll position", "Raise the threshold: 5", "Add household endpoint", "", None):
             self.assertFalse(stack.has_hold({"labels": [{"name": "ruby"}], "title": title}), title)
 
+    def test_explicit_body_markers_are_detected_and_redacted(self):
+        for body in ("**Merge hold: live publication safety is not qualified.**",
+                     "## DO NOT MERGE until owner approval",
+                     "- [HOLD] Wait for owner",
+                     "On-hold: awaiting G3"):
+            with self.subTest(body=body):
+                remote = stack.capture_body_hold({"body": body, "labels": [], "title": "Add endpoint"})
+                self.assertTrue(stack.has_hold(remote))
+                self.assertNotIn("body", remote)
+                self.assertIs(remote["body_hold"], True)
+        for body in ("This does not change the retirement hold for another PR.",
+                     "Hold the scroll position", "> HOLD: cited text",
+                     "```text\nHOLD: example\n```", "    HOLD: code", ""):
+            with self.subTest(body=body):
+                remote = stack.capture_body_hold({"body": body})
+                self.assertFalse(stack.has_hold(remote))
+                self.assertNotIn("body", remote)
+        for remote in ({}, {"body": None}, {"body": []}):
+            with self.assertRaisesRegex(stack.Refusal, "body hold state"):
+                stack.capture_body_hold(remote)
+
     def test_malformed_receipts_are_reported_not_raised(self):
         for body in ("[]", '"text"', "null", "{}", '{"plan": "text"}', "not json",
                      '{"schema_version": 1, "plan": {}, "events": ["text"]}'):
@@ -765,6 +786,7 @@ class NativeMutationTests(unittest.TestCase):
         self.queued = False
         self.detached = False
         self.leave_grouped = False
+        self.bodies = {}
         self.tips = {"main": "0" * 40, "a": "a" * 40, "b": "b" * 40}
 
     def fake(self, *args):
@@ -785,7 +807,8 @@ class NativeMutationTests(unittest.TestCase):
             pr = next(p for p in self.native["pull_requests"] if p["number"] == number)
             return json.dumps({"number": number, "headRefName": pr["head"]["ref"],
                                "headRefOid": pr["head"]["sha"], "baseRefName": pr["base"]["ref"],
-                               "baseRefOid": pr["base"]["sha"], "state": "OPEN", "isCrossRepository": False})
+                               "baseRefOid": pr["base"]["sha"], "state": "OPEN", "isCrossRepository": False,
+                               "labels": [], "title": "", "body": self.bodies.get(number, "")})
         if any("/stacks?pull_request=" in a for a in args):
             return "" if self.detached else "42"
         if "--method" in args:
@@ -837,6 +860,21 @@ class NativeMutationTests(unittest.TestCase):
         self.assertIn("pull_requests[]=101", self.writes[0])
         self.assertIn("pull_requests[]=102", self.writes[0])
 
+    def test_native_unstack_and_relink_refuse_body_only_hold(self):
+        initial = stack.discover_stack("example/repo", number=42, run=self.fake)
+        entries = [{"number": p["number"], "branch": p["head"]["ref"],
+                    "head_sha": p["head"]["sha"], "base": p["base"]["ref"],
+                    "base_sha": p["base"]["sha"]} for p in self.native["pull_requests"]]
+        self.bodies[entries[-1]["number"]] = "**Merge hold: no live publication.**"
+        with self.assertRaisesRegex(stack.Refusal, "explicit hold marker"):
+            stack.unstack_native("example/repo", initial, authorized=True, run=self.fake,
+                                 fence=FixtureFence())
+        self.detached = True
+        with self.assertRaisesRegex(stack.Refusal, "explicit hold marker"):
+            stack.relink_native("example/repo", entries, authorized=True, run=self.fake,
+                                fence=FixtureFence())
+        self.assertEqual(self.writes, [])
+
     def test_unstack_and_relink_refuse_stale_named_base_even_if_native_and_pr_agree(self):
         initial = stack.discover_stack("example/repo", number=42, run=self.fake)
         entries = [{"number": p["number"], "branch": p["head"]["ref"],
@@ -860,7 +898,7 @@ class GuardedMergeTests(unittest.TestCase):
                        "isCrossRepository": False, "reviewDecision": "APPROVED",
                        "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
                        "statusCheckRollup": [{"conclusion": "SUCCESS"}],
-                       "author": {"login": "author"}, "labels": []}
+                       "author": {"login": "author"}, "labels": [], "title": "", "body": ""}
         self.captured = dict(self.remote)
         self.settings = {"nameWithOwner": "example/repo", "deleteBranchOnMerge": False,
                          "squashMergeAllowed": True, "defaultBranchRef": {"name": "main"}}
@@ -965,6 +1003,7 @@ class GuardedMergeTests(unittest.TestCase):
         for changed in ({"headRefOid": "d" * 40}, {"baseRefOid": "d" * 40},
                         {"reviewDecision": "REVIEW_REQUIRED"},
                         {"labels": [{"name": "DO NOT MERGE"}]},
+                        {"body": "**Merge hold: live publication not qualified.**"},
                         {"statusCheckRollup": [{"conclusion": "FAILURE"}]},
                         {"isDraft": True}, {"state": "CLOSED"}, {"state": "MERGED"}):
             self.remote = dict(self.captured, **changed)
@@ -974,6 +1013,24 @@ class GuardedMergeTests(unittest.TestCase):
         self.review["commit_id"] = "d" * 40
         with self.assertRaises(stack.Refusal):
             self.merge()
+        self.assertEqual(self.writes, [])
+
+    def test_remote_read_retains_boolean_hold_not_body(self):
+        self.remote["body"] = "**Merge hold: private fixture text.**"
+        projected = stack.remote_pr("example/repo", 104, run=self.fake)
+        self.assertTrue(stack.has_hold(projected))
+        self.assertNotIn("body", projected)
+        self.assertNotIn("private fixture text", json.dumps(projected))
+        self.remote.pop("body")
+        with self.assertRaisesRegex(stack.Refusal, "body hold state"):
+            stack.remote_pr("example/repo", 104, run=self.fake)
+
+    def test_retarget_refuses_body_only_hold(self):
+        self.remote["body"] = "**Merge hold: do not retarget.**"
+        with self.assertRaisesRegex(stack.Refusal, "explicit hold marker"):
+            stack.retarget_pr("example/repo", 104, "feature/104", "a" * 40,
+                              "feature/103", "b" * 40, "main", "0" * 40,
+                              authorized=True, run=self.fake, fence=self.fence)
         self.assertEqual(self.writes, [])
 
     def test_queue_rules_and_branch_deletion_refuse(self):
@@ -1107,6 +1164,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_new_survivor_hold_after_backup_refuses_before_unstack(self):
         self.exercise(104, "squash", before_unstack_drift="hold")
 
+    def test_new_body_hold_after_backup_refuses_before_unstack(self):
+        self.exercise(104, "squash", before_unstack_drift="body_hold")
+
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
                  before_unstack_drift=None):
         import json
@@ -1155,6 +1215,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.trunk_protected = False
                     self.extra_inventory = []
                     self.held = set()
+                    self.body_held = set()
 
                 def pr(self, number):
                     p = branches[number]
@@ -1166,6 +1227,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             "reviewDecision": "APPROVED" if unchanged else "REVIEW_REQUIRED",
                             "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
                             "labels": [{"name": "hold"}] if number in self.held else [], "author": {"login": "author"},
+                            "title": "", "body": "**Merge hold: no live publication.**" if number in self.body_held else "",
                             "statusCheckRollup": [{"conclusion": "SUCCESS" if unchanged else "PENDING"}],
                             "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
 
@@ -1287,6 +1349,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             host.trunk_protected = True
                         elif before_unstack_drift == "inventory":
                             host.extra_inventory = [inventory_entry(999, "feature/105", "main")]
+                        elif before_unstack_drift == "body_hold":
+                            host.body_held.add(105)
                         else:
                             host.held.add(105)
                         return refs

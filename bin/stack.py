@@ -786,13 +786,48 @@ def latest_exact_approval(reviews, author, head):
     )
 
 
+def body_has_hold(body):
+    """Recognize explicit body-line hold markers, not ordinary prose.
+
+    Treat Markdown headings/emphasis/list prefixes as presentation. Fenced
+    examples, quoted lines and indented code are not directives.
+    """
+    fence = None
+    for line in body.splitlines():
+        delimiter = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if delimiter:
+            marker = delimiter.group(1)
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence):
+                fence = None
+            continue
+        if fence or line.startswith(("    ", "\t")):
+            continue
+        marker = re.sub(r"^ {0,3}(?:#{1,6}\s+)?(?:[-*+]\s+)?[*_\[]*", "", line).casefold()
+        if re.match(r"do[- ]not[- ]merge\b|(?:merge[- ]hold|hold|held|on[- ]hold)(?=\s*(?:[:\]*_–—-]|$))",
+                    marker):
+            return True
+    return False
+
+
+def capture_body_hold(remote):
+    """Retain only the hold decision, never raw PR prose in plans or receipts."""
+    body = remote.pop("body", None)
+    if not isinstance(body, str):
+        raise Refusal("Unable to establish PR body hold state")
+    remote["body_hold"] = body_has_hold(body)
+    return remote
+
+
 def has_hold(remote):
     labels = {label["name"].casefold().replace("_", "-").replace(" ", "-")
               for label in remote.get("labels") or []}
     title = (remote.get("title") or "").casefold()
     words = title.replace("-", " ").replace("_", " ")
     # A leading "HOLD:" or "[held]" is a marker; "Hold the scroll position" is not.
-    return (bool(labels & {"hold", "held", "on-hold", "do-not-merge", "blocked", "merge-hold"})
+    return (remote.get("body_hold") is True
+            or bool(labels & {"hold", "held", "on-hold", "do-not-merge", "blocked", "merge-hold"})
             or "do not merge" in words
             or re.search(r"\bon hold\b", words) is not None
             or re.match(r"[^\w]*(?:hold|held)\s*(?:[^\w\s]|$)", title) is not None)
@@ -998,7 +1033,11 @@ def unstack_native(repository, captured, authorized=False, run=command, fence=No
     if observed != captured:
         raise Refusal("Native stack changed before dissolution")
     for branch in observed["branches"]:
-        queue = queue_snapshot(repository, branch["pr"]["number"], run=run)
+        number = branch["pr"]["number"]
+        validate_pr_identity(read_pr_identity(repository, number, run=run), number,
+                             branch["name"], branch["native_head"], branch["base"],
+                             branch["native_base"])
+        queue = queue_snapshot(repository, number, run=run)
         if (queue["headRefOid"] != branch["native_head"]
                 or queue["baseRefOid"] != branch["native_base"]
                 or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
@@ -1035,13 +1074,9 @@ def relink_native(repository, survivors, authorized=False, run=command, fence=No
     for entry in survivors:
         if entry["base"] != prev or (previous_head is not None and entry["base_sha"] != previous_head):
             raise Refusal("Surviving chain is non-linear")
-        remote = json.loads(run("gh", "pr", "view", str(entry["number"]),
-                                "--repo", repository, "--json",
-                                "number,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository"))
-        validate_remote(remote, entry["branch"], entry["base"])
-        if (remote["number"] != entry["number"] or remote["headRefOid"] != entry["head_sha"]
-                or remote["baseRefOid"] != entry["base_sha"]):
-            raise Refusal("Surviving PR changed before relink")
+        validate_pr_identity(read_pr_identity(repository, entry["number"], run=run),
+                             entry["number"], entry["branch"], entry["head_sha"],
+                             entry["base"], entry["base_sha"])
         queue = queue_snapshot(repository, entry["number"], run=run)
         if (queue["headRefOid"] != entry["head_sha"] or queue["baseRefOid"] != entry["base_sha"]
                 or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
@@ -1102,7 +1137,7 @@ def review_snapshot(repository, number, run=command):
 
 REMOTE_FIELDS = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
                  "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,"
-                 "statusCheckRollup,author,labels,title")
+                 "statusCheckRollup,author,labels,title,body")
 
 
 def remote_pr(repository, number, run=command):
@@ -1110,6 +1145,7 @@ def remote_pr(repository, number, run=command):
                             "--json", REMOTE_FIELDS))
     if remote.get("number") != number:
         raise Refusal("Unexpected PR identity")
+    capture_body_hold(remote)
     queue = queue_snapshot(repository, number, run=run)
     if (queue["headRefOid"] != remote["headRefOid"]
             or queue["baseRefOid"] != remote["baseRefOid"]):
@@ -1180,14 +1216,17 @@ def validate_merge_method(settings, method):
 
 
 def read_pr_identity(repository, number, run=command):
-    return json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
-                          "--json", "number,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository"))
+    return capture_body_hold(json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
+                                           "--json", "number,headRefName,headRefOid,baseRefName,baseRefOid,"
+                                           "state,isCrossRepository,labels,title,body")))
 
 
 def validate_pr_identity(remote, number, branch, head, base, base_sha):
     validate_remote(remote, branch, base)
     if remote.get("number") != number or remote["headRefOid"] != head or remote["baseRefOid"] != base_sha:
         raise Refusal("PR head or configured base changed at publication boundary")
+    if has_hold(remote):
+        raise Refusal(f"PR #{number} has an explicit hold marker at publication boundary")
 
 
 def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None, trunk=None):
