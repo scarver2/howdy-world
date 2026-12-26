@@ -42,6 +42,10 @@ if ! "$ROOT_DIR/_infrastructure/proxy/nginx/test/proxy-contract-cases.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
+if ! bash "$ROOT_DIR/bin/tests/clojure_namespaces.sh"; then
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+fi
+
 contracts_exit_if_failed
 
 # TODO: continue with docker builds / tests
