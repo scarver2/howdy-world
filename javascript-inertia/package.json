@@ -3,11 +3,14 @@
     "private": true,
     "type": "module",
     "scripts": {
+        "predev": "npm run build:client",
         "dev": "tsx watch server.ts",
+        "dev:client": "esbuild public/app.js --bundle --format=esm --define:process.env.NODE_ENV='\"development\"' --outfile=public/bundle.js --watch=forever",
         "typecheck": "tsc --noEmit",
-        "build": "tsc && esbuild public/app.js --bundle --format=esm --define:process.env.NODE_ENV='\"production\"' --outfile=public/bundle.js",
+        "build:client": "esbuild public/app.js --bundle --format=esm --define:process.env.NODE_ENV='\"production\"' --outfile=public/bundle.js",
+        "build": "tsc && npm run build:client",
         "start": "node dist/server.js",
-        "clean": "rm -rf dist",
+        "clean": "rm -rf dist public/bundle.js",
         "prestart": "npm run build"
     },
     "dependencies": {
