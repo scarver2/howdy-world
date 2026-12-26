@@ -469,14 +469,16 @@ class GuardedRepairIntegrationTests(unittest.TestCase):
             self.assertEqual(stack.remote_branch_head(repo, "descendant"), old_head)
             self.assertEqual(git("for-each-ref", "refs/howdy/backups"), "")
             result = stack.repair_branch(repo, "descendant", old_base, old_head, "main",
-                                         new_base, backup, authorized=True)
+                                         new_base, backup, authorized=True, fence=FixtureFence(),
+                                         publication_repository="example/repo")
             self.assertTrue(result["verified"])
             self.assertNotEqual(result["head"], old_head)
             self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
             self.assertEqual(git("rev-parse", backup), old_head)
             with self.assertRaises(stack.Refusal):
                 stack.repair_branch(repo, "descendant", old_base, old_head, "main",
-                                    new_base, backup + "-stale", authorized=True)
+                                    new_base, backup + "-stale", authorized=True, fence=FixtureFence(),
+                                    publication_repository="example/repo")
             self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
 
 class WorktreeAndConflictTests(unittest.TestCase):
@@ -531,7 +533,8 @@ class WorktreeAndConflictTests(unittest.TestCase):
             self.assertEqual(stack.worktree_refusals(before, {"main"}, "main"), [])
             with self.assertRaises(stack.Refusal):
                 stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
-                                    "refs/howdy/backups/test/dirty", authorized=True)
+                                    "refs/howdy/backups/test/dirty", authorized=True, fence=FixtureFence(),
+                                    publication_repository="example/repo")
             self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
             self.assertEqual(stack.git_at(repo, "for-each-ref", "refs/howdy/backups"), "")
             self.assertEqual((linked / "uncommitted").read_text(), "unsaved work\n")
@@ -539,6 +542,38 @@ class WorktreeAndConflictTests(unittest.TestCase):
             (repo / "uncommitted").write_text("trunk work\n")
             from_linked = stack.worktree_inventory(linked)
             self.assertTrue(stack.worktree_refusals(from_linked, {"main"}, "main"))
+
+    def test_direct_repair_requires_fence_before_any_remote_or_backup_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            ref = "refs/howdy/backups/test/unfenced"
+            for options in ({}, {"publication_repository": "example/repo"},
+                            {"publication_repository": "wrong/repo", "fence": FixtureFence()}):
+                with self.subTest(options=options), self.assertRaisesRegex(stack.Refusal, "publication fence"):
+                    stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                        ref, authorized=True, **options)
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "for-each-ref", "refs/howdy/backups"), "")
+
+    def test_repair_refuses_if_fence_lost_after_push_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            ref = "refs/howdy/backups/test/fence-lost"
+            fence = FixtureFence()
+            intents, confirmations = [], []
+            def lose_fence(new_head):
+                intents.append(new_head)
+                fence.held = False
+            with self.assertRaisesRegex(stack.Refusal, "publication fence"):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True, on_push_intent=lose_fence,
+                                    on_push_confirmed=confirmations.append,
+                                    fence=fence, publication_repository="example/repo")
+            self.assertEqual(len(intents), 1)
+            self.assertEqual(confirmations, [])
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
+            self.assertEqual(len(stack.worktree_inventory(repo)), 1)
 
     def test_push_intent_outlives_failure_after_actual_push(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -550,7 +585,8 @@ class WorktreeAndConflictTests(unittest.TestCase):
             with self.assertRaisesRegex(stack.Refusal, "persistence failure after push"):
                 stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
                                     ref, authorized=True, on_push_intent=intents.append,
-                                    on_push_confirmed=interrupted)
+                                    on_push_confirmed=interrupted, fence=FixtureFence(),
+                                    publication_repository="example/repo")
             self.assertEqual(len(intents), 1)
             self.assertNotEqual(intents[0], old_head)
             self.assertEqual(stack.remote_branch_head(repo, "feature"), intents[0])
@@ -563,7 +599,7 @@ class WorktreeAndConflictTests(unittest.TestCase):
             ref = "refs/howdy/backups/test/conflict"
             with self.assertRaisesRegex(stack.Refusal, "Git rebase failed"):
                 stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
-                                    ref, authorized=True)
+                                    ref, authorized=True, fence=FixtureFence(), publication_repository="example/repo")
             self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
             self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
             self.assertEqual(len(stack.worktree_inventory(repo)), 1)
@@ -1480,6 +1516,12 @@ class SnapshotRefFreshnessTests(unittest.TestCase):
                       {"ref": "refs/heads/main"}):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(stack.Refusal, "exact branch ref identity: main"):
                 self.snapshot({"main": wrong, "feature/101": "a" * 40})
+
+    def test_malformed_trunk_object_id_refuses_instead_of_reporting_staleness(self):
+        for sha in (None, "", "not-a-sha", "g" * 40, ["0" * 40]):
+            with self.subTest(sha=sha), self.assertRaisesRegex(stack.Refusal, "exact branch ref identity: main"):
+                self.snapshot({"main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": sha}},
+                               "feature/101": "a" * 40})
 
     def test_unreadable_branch_is_named_but_missing_gh_stays_a_prerequisite(self):
         with self.assertRaisesRegex(stack.Refusal, "Unable to read branch main"):

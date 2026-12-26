@@ -483,7 +483,8 @@ def remote_branch_head(repository, branch):
 
 
 def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_base,
-                  backup_ref, authorized=False, on_push_intent=None, on_push_confirmed=None):
+                  backup_ref, authorized=False, on_push_intent=None, on_push_confirmed=None,
+                  fence=None, publication_repository=None):
     """Repair one descendant in a disposable worktree and push with an exact lease.
 
     The caller owns the transaction receipt, topology and review revalidation.
@@ -491,6 +492,9 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
     """
     if not authorized:
         raise Refusal("Explicit branch repair authorization required")
+    if not publication_repository:
+        raise Refusal("Repository identity is required for the publication fence")
+    require_publication_fence(fence, publication_repository)
     if branch in {"main", "master"} or branch == new_base_branch:
         raise Refusal("Refusing to rewrite trunk or replacement base")
     remote_head = remote_branch_head(repository, branch)
@@ -519,6 +523,9 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
                 raise Refusal("Remote head or replacement base changed during repair")
             if on_push_intent is not None:
                 on_push_intent(result_head)
+            # An intent may take time to persist. Recheck the independently
+            # enforced fence immediately before any branch publication.
+            require_publication_fence(fence, publication_repository)
             git_at(worktree, *proposal["push_command"][1:])
             if on_push_confirmed is not None:
                 on_push_confirmed(result_head)
@@ -1427,7 +1434,8 @@ class SingleExtractionAdapter:
                         self.record("repair_push_confirmed", number=number, head=result_head)
                     proof = repair_branch(self.path, branch, old_base, old_head, base, new_base,
                                           self._backup_name(number), authorized=authorized,
-                                          on_push_intent=push_intent, on_push_confirmed=push_confirmed)
+                                          on_push_intent=push_intent, on_push_confirmed=push_confirmed,
+                                          fence=self.fence, publication_repository=self.repository)
                     self.record("repair_branch_verified", number=number, head=proof["head"])
                 expected_head = proof["head"]
                 heads[branch] = expected_head
@@ -1638,12 +1646,14 @@ def verify_snapshot_refs(repository, remotes, run=command):
         except Refusal as exc:
             raise Refusal(f"Unable to read branch {name}; it may be deleted, or GitHub access failed") from exc
         obj = data.get("object") if isinstance(data, dict) else None
+        sha = obj.get("sha") if isinstance(obj, dict) else None
         if (not isinstance(obj, dict) or data.get("ref") != "refs/heads/" + name
-                or obj.get("type") != "commit"):
+                or obj.get("type") != "commit" or not isinstance(sha, str)
+                or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
             raise Refusal(f"Unable to verify exact branch ref identity: {name}")
-        if name in heads and obj.get("sha") != heads[name]:
+        if name in heads and sha != heads[name]:
             raise Refusal(f"Branch ref changed since PR snapshot: {name}")
-        observed[name] = obj.get("sha")
+        observed[name] = sha
     stale = []
     for remote in remotes:
         number, base, recorded = remote["number"], remote["baseRefName"], remote["baseRefOid"]

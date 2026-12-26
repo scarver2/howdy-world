@@ -1,5 +1,5 @@
-import { createApp, h } from "https://esm.sh/vue@3";
-import { createInertiaApp } from "https://esm.sh/@inertiajs/vue3";
+import { createApp, h } from "vue";
+import { createInertiaApp } from "@inertiajs/vue3";
 
 const pages = {
     Home: () => import("./Pages/Home.js")

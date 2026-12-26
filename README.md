@@ -1,4 +1,4 @@
-![Howdy World](https://raw.githubusercontent.com/scarver2/howdy-world/master/_dashboard/www/assets/howdy-world.png)
+![Howdy World](./_dashboard/www/assets/howdy-world.png)
 
 # Howdy World
 
@@ -27,7 +27,7 @@ bin/atlantis up infrastructure_proxy_nginx dashboard ruby-webrick
 bin/atlantis doctor
 ```
 
-`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `BUILDX_BUILDER`, `BUILDX_CONFIG` and `BUILDKIT_HOST`. Service names must be ones `compose.yml` defines. Builds run on the `atlantis` context's own docker builder: before building, the wrapper asks buildx which builder is current for the context (`buildx inspect`, which starts nothing) and refuses unless it is that builder. Compose rejects the context's builder when it is named, so builds name none. `up` builds first, then starts with `--no-build`. If a saved buildx builder is also named `atlantis`, `build` and `up` refuse to run rather than guess which builder would run. If another builder is current (after `docker buildx use`), run `docker --context atlantis buildx use atlantis`.
+`bin/atlantis` offers only these operations: `info`, `config`, `build [service…]`, `up [service…]`, `ps`, `logs [service]`, `down` and `doctor`. It always uses the `atlantis` context, the `howdy-world` project, `compose.yml` and [`compose.atlantis.yml`](./compose.atlantis.yml). It runs no raw Docker commands or project scripts, and it ignores `DOCKER_HOST`, `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `BUILDX_BUILDER`, `BUILDX_CONFIG` and `BUILDKIT_HOST`. Service names must be ones `compose.yml` defines. Builds run on the `atlantis` context's own docker builder: before building, the wrapper asks buildx which builder is current for the context (`buildx inspect`, which starts nothing) and refuses unless it is that builder. Compose rejects the context's builder when it is named, so builds name none. The wrapper builds two services at a time and caps Compose at four parallel operations, because working on the whole stack at once opens more SSH connections than Atlantis accepts. `up` builds first, then starts with `--no-build`. If a build step stops making progress, interrupt it and run the same command again; finished images come from the cache. If a saved buildx builder is also named `atlantis`, `build` and `up` refuse to run rather than guess which builder would run. If another builder is current (after `docker buildx use`), run `docker --context atlantis buildx use atlantis`.
 
 The overlay uses Compose's `!override` tag, so `bin/atlantis` needs the Docker Compose plugin at v2.24.4 or later, and refuses every operation, `down` included, on an older or unreadable one. Before taking over the shared stack from another workstation, run `bin/atlantis config` there. It parses the overlay, so a workstation that couldn't stop the stack finds out before it needs to.
 
@@ -57,7 +57,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
 
 ### Supported Servers, Languages and Frameworks.
 
-* [.NET](./dotnet)
+* .NET
     * [ASP.NET](./dotnet-aspnet)
 * [Astro](./astro)
 * [Caddy](./caddy)
@@ -68,6 +68,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [Bandit](./elixir-bandit)
     * [Phoenix](./elixir-phoenix)
 * [Go](./go)
+    * [Fiber](./go-fiber)
 * Java
     * [Spring Boot](./java-spring-boot)
 * [JavaScript](./javascript)
@@ -76,11 +77,11 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [React](./javascript-react)
     * [Stimulus](./javascript-stimulus)
     * [Vue](./javascript-vue)
-* [NGINX](./nginx) (static HTML file)
+* [NGINX](./_infrastructure/proxy/nginx) (static HTML file)
 * [Odin](./odin)
     * [Odin HTTP](./odin-http) (not working)
 * [PHP](./php)
-* [Python](./python)
+* Python
     * [FastAPI](./python-fastapi)
 * Ruby
     * [Falcon](./ruby-falcon)
@@ -88,12 +89,11 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [Kino](./ruby-kino)
     * [Rage](./ruby-rage)
     * [Ruby on Rails](./ruby-on-rails)
-    * [Sinatra](./ruby-sinatra)
     * [WEBrick](./ruby-webrick)
-* [Rust](./rust)
+* Rust
     * [Leptos](./rust-leptos)
 * [Zig](./zig)
 
 &copy;2026 [Stan Carver II](http://stancarver.com)
 
-![Made in Texas](https://raw.githubusercontent.com/scarver2/howdy-world/master/_dashboard/www/assets/made-in-texas.png)
+![Made in Texas](./_dashboard/www/assets/made-in-texas.png)
