@@ -82,11 +82,12 @@ contract_run() {
   # Validate the effective configuration with nginx itself, using the image the
   # proxy Dockerfile builds FROM, when that image is already present locally.
   # Never pulls; skipped (with a note) otherwise.
-  local image
+  source "$ROOT_DIR/bin/functions/local_docker.sh"
+  local image endpoint
   image="$(awk 'toupper($1) == "FROM" { print $2; exit }' "$base/Dockerfile")"
   [[ -n "$image" ]] || contract_error "No FROM line in the nginx Dockerfile"
-  if [[ -n "$image" ]] && command -v docker >/dev/null 2>&1 && docker image inspect "$image" >/dev/null 2>&1; then
-    if out="$(docker run --rm --network none \
+  if [[ -n "$image" ]] && command -v docker >/dev/null 2>&1 && endpoint="$(ci_local_docker_endpoint)" && ci_local_docker "$endpoint" image inspect "$image" >/dev/null 2>&1; then
+    if out="$(ci_local_docker "$endpoint" run --rm --network none \
         -v "$base/nginx.conf:/etc/nginx/nginx.conf:ro" \
         -v "$base/conf.d:/etc/nginx/conf.d:ro" \
         "$image" nginx -t 2>&1)"; then
@@ -95,6 +96,6 @@ contract_run() {
       contract_error "nginx -t failed: $(grep -m1 'emerg' <<<"$out" | sed 's/^.*\[emerg\] [0-9#]*: //')"
     fi
   else
-    contract_info "nginx -t skipped (${image:-nginx} image not present locally)"
+    contract_info "nginx -t skipped (${image:-nginx} local Docker socket or image unavailable)"
   fi
 }
