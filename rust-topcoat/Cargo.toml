@@ -1,0 +1,10 @@
+# rust-topcoat/Cargo.toml
+[package]
+name = "rust-topcoat"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[dependencies]
+topcoat = "=0.12.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
