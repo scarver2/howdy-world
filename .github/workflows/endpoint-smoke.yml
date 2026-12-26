@@ -14,6 +14,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: matrix
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -39,6 +40,8 @@ jobs:
       SERVICE: ${{ matrix.service }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Build and smoke endpoint
         run: |
           set -euo pipefail
@@ -83,7 +86,7 @@ jobs:
             docker image inspect "$image" --format '{{.Id}}' > image.txt || rm -f image.txt
           fi
           shopt -s nullglob
-          files=(response.html direct.html dashboard.html image.txt)
+          files=(response.html direct.html dashboard.html rendered.html browser.txt image.txt)
           existing=()
           for file in "${files[@]}"; do
             [[ -f "$file" ]] && existing+=("$file")
@@ -100,6 +103,8 @@ jobs:
             response.html
             direct.html
             dashboard.html
+            rendered.html
+            browser.txt
             checksums.txt
           if-no-files-found: warn
           retention-days: 7
