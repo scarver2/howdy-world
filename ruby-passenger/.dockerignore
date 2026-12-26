@@ -1,0 +1,10 @@
+# ruby-passenger/.dockerignore
+
+.dockerignore
+*.md
+.bundle/
+compose.yml
+Dockerfile
+vendor/bundle/
+passenger.*.log
+passenger.*.pid*

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# ruby-passenger/bin/run
+
+source "$(dirname "$0")/_lib.sh"
+if declare -F banner >/dev/null; then banner; fi
+# The image has no root library, so require_command is not available there.
+command -v bundle >/dev/null 2>&1 || { echo "❌ Missing required command: bundle"; exit 1; }
+exec bundle exec passenger start --address "${HOST:-127.0.0.1}" --port "${PORT:-3000}" "$ENDPOINT_DIR"
