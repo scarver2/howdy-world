@@ -47,5 +47,6 @@ fn home_returns_html() {
     assert!(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200"));
     assert!(response.to_lowercase().contains("content-type: text/html"));
     assert!(response.contains("<title>Howdy from Rust Topcoat</title>"));
+    assert!(response.contains("<h1>Howdy, World!"));
     assert_eq!(response.matches("Howdy, World!").count(), 1);
 }
