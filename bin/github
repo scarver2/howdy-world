@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# bin/github
+
+set -euo pipefail
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" != stack ]]; then
+  echo "Usage: bin/github stack {merge|verify|recover}" >&2
+  exit 2
+fi
+shift
+source "$script_dir/functions/commands.sh"
+# Map the shared prerequisite helper's failure to the stack CLI contract.
+if ! (require_command python3 >&2); then
+  exit 3
+fi
+exec python3 "$script_dir/stack.py" "$@"

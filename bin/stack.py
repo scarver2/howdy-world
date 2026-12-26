@@ -1,0 +1,2009 @@
+#!/usr/bin/env python3
+# bin/stack.py
+"""Guarded planning and execution for selective stacked pull request merges."""
+import argparse
+from datetime import datetime, timezone
+from contextlib import redirect_stdout
+import hashlib
+from uuid import uuid4
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import quote
+
+
+class Refusal(Exception):
+    """The requested operation cannot be proven safe."""
+    exit_code = 4
+
+
+class InvalidConfiguration(Refusal):
+    exit_code = 2
+
+
+class MissingPrerequisite(Refusal):
+    exit_code = 3
+
+
+class CheckFailure(Refusal):
+    exit_code = 1
+
+
+class Interrupted(Refusal):
+    exit_code = 1
+
+    def __init__(self, message, journal_failed=False):
+        super().__init__(message)
+        self.journal_failed = journal_failed
+
+
+def require_publication_fence(fence, repository):
+    """Require a provider that independently serializes remote repository writers.
+
+    GitHub merge/retarget endpoints have no atomic expected-base precondition.
+    A local lock or operator assertion cannot establish this control. No live
+    provider is bundled; the CLI remains read-only until one is qualified.
+    The simulated host supplies the test-only provider.
+    """
+    if fence is None or fence.assert_held(repository) is not True:
+        raise Refusal("No verified repository-wide publication fence; live stack mutation refused")
+
+
+def command(*args):
+    try:
+        result = subprocess.run(args, text=True, capture_output=True, check=False)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise MissingPrerequisite(f"Required executable {args[0]} is unavailable") from exc
+    if result.returncode:
+        raise Refusal(f"{args[0]} command failed (exit {result.returncode}); inspect local authentication and prerequisites")
+    return result.stdout.strip()
+
+
+def select(numbers, only=None, through=None, start=None, end=None):
+    if len(numbers) != len(set(numbers)) or not numbers:
+        raise InvalidConfiguration("Empty or duplicate stack membership")
+    requested = only or ([through] if through is not None else [start, end])
+    if any(n not in numbers for n in requested):
+        raise InvalidConfiguration("Selection contains a PR outside the stack")
+    if only:
+        if len(only) != len(set(only)):
+            raise InvalidConfiguration("Duplicate PR selection")
+        return [n for n in numbers if n in only]
+    if through is not None:
+        return numbers[:numbers.index(through) + 1]
+    a, b = numbers.index(start), numbers.index(end)
+    if a > b:
+        raise InvalidConfiguration("--from must precede --to")
+    return numbers[a:b + 1]
+
+
+def selection_stages(trunk, entries, selected):
+    """Plan each collapse against the surviving predecessor chain, bottom-up."""
+    current = [dict(entry) for entry in entries]
+    ordered = []
+    for number in selected:
+        index = next((i for i, e in enumerate(current) if e["number"] == number), None)
+        if index is None:
+            raise InvalidConfiguration("Selection stage is missing from the stack")
+        target = current[index]
+        after = [dict(e) for e in current if e["number"] != number]
+        predecessor = trunk
+        retarget = []
+        for entry in after:
+            if entry["base"] != predecessor:
+                retarget.append({"number": entry["number"], "base": predecessor})
+                entry["base"] = predecessor
+            predecessor = entry["branch"]
+        ordered.append({
+            "number": number, "configured_base": target["base"],
+            "before": [dict(e) for e in current], "after": after,
+            "retarget": retarget,
+            "possible_repairs": [e["number"] for e in current[index + 1:]],
+            "fresh_snapshot_required": True,
+        })
+        current = after
+    return ordered
+
+
+def plan(stack, selected):
+    branches = stack["branches"]
+    trunk = stack["trunk"]["name"] if isinstance(stack["trunk"], dict) else stack["trunk"]
+    numbers = [(b.get("pr") or {}).get("number") for b in branches]
+    names = [b.get("name") for b in branches]
+    if (not numbers or None in numbers or len(set(numbers)) != len(numbers)
+            or None in names or len(set(names)) != len(names) or trunk in names):
+        raise InvalidConfiguration("Missing or duplicate stack membership")
+    if len(set(selected)) != len(selected) or any(n not in numbers for n in selected):
+        raise InvalidConfiguration("Invalid selected PR membership")
+    selected = [n for n in numbers if n in selected]
+    previous = trunk
+    before, after, retarget, repairs = [], [], [], []
+    parent = trunk
+    for branch in branches:
+        pr = branch.get("pr") or {}
+        number = pr.get("number")
+        name = branch["name"]
+        if not number or branch.get("base") != previous:
+            raise InvalidConfiguration("Stack has missing PRs or a non-linear base chain")
+        if pr.get("state", "").upper() != "OPEN" or branch.get("isQueued"):
+            raise Refusal(f"PR #{number} is not open and unqueued")
+        before.append({"number": number, "branch": name, "base": previous})
+        if number not in selected:
+            after.append({"number": number, "branch": name, "base": parent})
+            if previous != parent:
+                retarget.append({"number": number, "base": parent})
+            # A collapsed ancestor may require a history repair after squash/rebase.
+            if any(b["number"] in selected for b in before[:-1]):
+                repairs.append({"number": number, "branch": name,
+                                "reason": "ancestry must be checked after merge"})
+            parent = name
+        previous = name
+    return {"schema_version": 1, "operation": "stack.merge",
+            "selected": selected, "merge_order": selected, "before": before,
+            "after": after, "retarget": retarget, "repairs": repairs,
+            "stages": selection_stages(trunk, before, selected),
+            "warnings": ["Remote state and required checks must be revalidated before mutation."],
+            "refusals": [], "receipt": None}
+
+
+def run_transaction(plan, adapter, receipt_path, authorized=False, repair_authorized=False):
+    """Coordinate a verified adapter. The adapter must enforce remote SHA guards.
+
+    The caller must authorize execution and any descendant repairs explicitly.
+    """
+    if not authorized:
+        raise Refusal("Explicit transaction authorization required")
+    if plan.get("refusals"):
+        raise Refusal("Preflight contains unresolved refusals")
+    if plan.get("repairs") and not repair_authorized:
+        raise Refusal("Explicit branch repair authorization required")
+    receipt = {"schema_version": 1, "plan": plan, "merged": [], "pending": list(plan["merge_order"]),
+               "backup_refs": [], "events": [], "state": "preflight"}
+    adapter.validate(plan)
+    save_receipt(receipt_path, receipt, create=True)
+    def record(event, **details):
+        receipt["events"].append({"event": event, "at": datetime.now(timezone.utc).isoformat(), **details})
+        save_receipt(receipt_path, receipt)
+    if hasattr(adapter, "set_recorder"):
+        adapter.set_recorder(record)
+    try:
+        # Backups precede any history changes or dissolution of stack metadata.
+        receipt["backup_refs"] = adapter.backup(plan)
+        record("backups")
+        record("dissolve_intent")
+        adapter.dissolve(plan)
+        record("dissolved")
+        for number in plan["merge_order"]:
+            adapter.revalidate(number, plan)
+            record("merge_intent", number=number)
+            result = adapter.merge(number, plan)
+            if not result.get("merged"):
+                raise Refusal(f"Merge failed for #{number}")
+            receipt["merged"].append(number)
+            receipt["pending"].remove(number)
+            record("merged", number=number, sha=result.get("sha"))
+        record("repair_intent")
+        repair_result = adapter.repair_and_retarget(plan, repair_authorized)
+        if repair_result is not None:
+            receipt["repair_result"] = repair_result
+            record("repairs_complete")
+        record("relink_intent")
+        relinked = adapter.relink(plan)
+        if relinked is not None:
+            receipt["relink_result"] = relinked
+            record("relinked")
+        verified = adapter.verify(plan)
+        if verified is not None:
+            receipt["verification"] = verified
+        receipt["state"] = "complete"
+        receipt["completed_at"] = datetime.now(timezone.utc).isoformat()
+        record("verified")
+    except Exception as exc:
+        receipt["state"] = "interrupted"
+        # Do not persist exception text, which may contain credentials.
+        try:
+            record("interrupted", error_type=type(exc).__name__)
+        except Exception:
+            raise Interrupted("Transaction interrupted and receipt persistence failed; inspect remote state and backup refs",
+                              journal_failed=True) from exc
+        raise Interrupted("Transaction interrupted; inspect receipt and remote state before recovery") from exc
+    return receipt
+
+
+def stage_context(rows):
+    """Exact PR identities and configured base SHAs for checkpoint comparison."""
+    return {p["number"]: (p["headRefName"], p["baseRefName"], p["headRefOid"], p["baseRefOid"])
+            for p in rows}
+
+
+def verified_context(stage, receipt):
+    expected = {entry["number"]: entry for entry in stage["after"]}
+    verified = receipt.get("verification", {}).get("survivors", [])
+    if len(verified) != len(expected) or {p["number"] for p in verified} != set(expected):
+        raise Refusal("Stage receipt does not verify every survivor")
+    return {p["number"]: (expected[p["number"]]["branch"], expected[p["number"]]["base"],
+                         p["head"], p["base"]) for p in verified}
+
+
+def staged_resume_checkpoint(plan, stages, receipt_path):
+    """Reconstruct the last verified checkpoint; reject any uncertain in-flight stage."""
+    with receipt_path.open(encoding="utf-8") as stream:
+        receipt = json.load(stream)
+    if (receipt.get("schema_version") != 1 or receipt.get("operation") != "stack.staged_merge"
+            or receipt.get("plan") != plan):
+        raise Refusal("Staged receipt does not match the authorized plan")
+    if receipt.get("state") not in {"interrupted", "complete", "checkpoint", "preflight", "resuming"}:
+        raise Refusal("Transaction is not at a resumable checkpoint")
+    count = len(receipt["merged"])
+    if receipt["merged"] != plan["selected"][:count] or receipt["pending"] != plan["selected"][count:]:
+        raise Refusal("Recorded merges differ from the requested selection")
+    expected = stage_context(plan["remote_snapshot"])
+    fresh_since = {}
+    stack_number = plan["stack_number"]
+    for index, stage in enumerate(stages, 1):
+        stage_path = receipt_path.with_name(f"{receipt_path.stem}.stage-{index:03d}.json")
+        if index > count:
+            if stage_path.exists():
+                raise Refusal("An incomplete stage receipt exists; inspect partial operation before resuming")
+            checkpoint = next((entry for entry in reversed(receipt.get("stages", []))
+                               if entry.get("number") == stage["number"]), {})
+            if (checkpoint.get("state") in {"executing", "complete"}
+                    or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
+                raise Refusal("Stage journal may be missing; inspect remote state before resuming")
+            continue
+        if not stage_path.exists():
+            raise Refusal("Completed stage receipt is missing")
+        with stage_path.open(encoding="utf-8") as stream:
+            result = json.load(stream)
+        actual_plan = result.get("plan", {})
+        if (result.get("state") != "complete" or result.get("merged") != [stage["number"]]
+                or actual_plan.get("repository") != plan["repository"]
+                or actual_plan.get("merge_method") != plan["merge_method"]
+                or actual_plan.get("selected") != [stage["number"]]
+                or actual_plan.get("before") != stage["before"] or actual_plan.get("after") != stage["after"]
+                or stage_context(actual_plan["remote_snapshot"]) != expected):
+            raise Refusal("Completed stage receipt does not prove authorized topology")
+        updated = verified_context(stage, result)
+        for n, context in updated.items():
+            if expected[n] != context:
+                fresh_since[n] = result["completed_at"]
+        expected = updated
+        stack_number = result.get("relink_result", {}).get("stack_number")
+    return receipt, count, expected, fresh_since, stack_number
+
+
+def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
+                           authorized=False, repair_authorized=False, resume=False):
+    """Execute only planned layers, re-reading exact survivor context after each stage.
+
+    An interrupted stage never triggers another mutation. A later stage with outdated
+    approval or CI stops before the next unstack and leaves a durable receipt.
+    """
+    if not authorized:
+        raise Refusal("Explicit transaction authorization required")
+    if plan.get("refusals"):
+        raise Refusal("Preflight contains unresolved refusals")
+    stages = selection_stages(plan["default_branch"], plan["before"], plan["selected"])
+    if stages != plan.get("stages") or plan["merge_order"] != plan["selected"]:
+        raise Refusal("Stage topology differs from the preflight plan")
+    if any(s["possible_repairs"] for s in stages) and not repair_authorized:
+        raise Refusal("Explicit branch repair authorization required")
+    receipt_path = Path(receipt_path)
+    if resume:
+        receipt, completed, expected, fresh_since, stack_number = staged_resume_checkpoint(plan, stages, receipt_path)
+        if receipt["state"] == "complete":
+            if receipt["pending"]:
+                raise Refusal("Complete receipt still has pending selections")
+            return receipt
+        receipt["state"] = "resuming"
+        save_receipt(receipt_path, receipt)
+    else:
+        receipt = {"schema_version": 1, "operation": "stack.staged_merge", "plan": plan,
+                   "merged": [], "pending": list(plan["selected"]), "stages": [], "state": "preflight"}
+        save_receipt(receipt_path, receipt, create=True)
+        expected = stage_context(plan["remote_snapshot"])
+        fresh_since = {}
+        stack_number = plan["stack_number"]
+        completed = 0
+    for index, stage in enumerate(stages, 1):
+        if index <= completed:
+            continue
+        number = stage["number"]
+        stage_path = receipt_path.with_name(f"{receipt_path.stem}.stage-{index:03d}.json")
+        checkpoint = {"number": number, "receipt": str(stage_path), "state": "checking"}
+        receipt["stages"].append(checkpoint)
+        save_receipt(receipt_path, receipt)
+        started_stage = False
+        try:
+            if stage_path.exists():
+                raise Refusal("Stage receipt already exists; inspect existing transaction")
+            fresh = capture_stage(number, stack_number)
+            if (fresh["repository"] != plan["repository"] or fresh["default_branch"] != plan["default_branch"]
+                    or fresh["merge_method"] != plan["merge_method"] or fresh.get("stack_number") != stack_number
+                    or fresh["selected"] != [number] or fresh["merge_order"] != [number]
+                    or fresh["before"] != stage["before"] or fresh["after"] != stage["after"]):
+                raise Refusal("Fresh stage topology differs from preflight")
+            observed = stage_context(fresh["remote_snapshot"])
+            if observed != expected:
+                raise Refusal("Stage refs differ from verified checkpoint")
+            if fresh.get("refusals"):
+                raise Refusal("Fresh stage has unresolved checks or review gates")
+            if number in fresh_since:
+                remote = next(p for p in fresh["remote_snapshot"] if p["number"] == number)
+                require_fresh_context(remote, fresh_since[number])
+            checkpoint["state"] = "executing"
+            save_receipt(receipt_path, receipt)
+            started_stage = True
+            result = run_transaction(fresh, adapter_factory(index, fresh), stage_path,
+                                     authorized=True, repair_authorized=repair_authorized)
+            if result["merged"] != [number] or result["state"] != "complete":
+                raise Refusal("Stage did not complete exactly the selected merge")
+            receipt["merged"].append(number)
+            receipt["pending"].remove(number)
+            checkpoint["state"] = "complete"
+            updated = verified_context(stage, result)
+            for n, context in updated.items():
+                if expected[n] != context:
+                    fresh_since[n] = result["completed_at"]
+            expected = updated
+            stack_number = result.get("relink_result", {}).get("stack_number")
+            checkpoint["verified_survivors"] = result["verification"]["survivors"]
+            receipt["verified_stack_number"] = stack_number
+            receipt["state"] = "checkpoint"
+            save_receipt(receipt_path, receipt)
+        except Exception as exc:
+            if started_stage and stage_path.exists():
+                try:
+                    with stage_path.open(encoding="utf-8") as stream:
+                        partial = json.load(stream)
+                    if partial.get("merged") == [number] and number in receipt["pending"]:
+                        receipt["merged"].append(number)
+                        receipt["pending"].remove(number)
+                except (OSError, ValueError):
+                    checkpoint["receipt_unreadable"] = True
+            checkpoint["state"] = "interrupted"
+            checkpoint["error_type"] = type(exc).__name__
+            receipt["state"] = "interrupted"
+            journal_failed = getattr(exc, "journal_failed", False)
+            if journal_failed:
+                checkpoint["receipt_persistence_failed"] = True
+            try:
+                save_receipt(receipt_path, receipt)
+            except Exception:
+                journal_failed = True
+            message = ("Staged transaction stopped and receipt persistence failed; inspect remote state and backup refs"
+                       if journal_failed else "Staged transaction stopped; inspect receipts and re-plan explicitly")
+            raise Interrupted(message, journal_failed=journal_failed) from exc
+    receipt["state"] = "complete"
+    save_receipt(receipt_path, receipt)
+    return receipt
+
+
+def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
+    """Return guarded commands for a proposed linear descendant repair."""
+    if remote_head != old_head:
+        raise Refusal("Remote branch moved since the snapshot")
+    for sha in (old_base, old_head, new_base):
+        if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise Refusal("Repair requires full commit SHAs")
+    if not branch or branch.startswith("-") or not backup_ref.startswith("refs/howdy/backups/"):
+        raise Refusal("Invalid branch or backup reference")
+    return {
+        "branch": branch, "expected_head": old_head, "old_base": old_base,
+        "new_base": new_base, "backup_ref": backup_ref,
+        "backup_command": ["git", "update-ref", backup_ref, old_head, "0" * 40],
+        "rebase_command": ["git", "rebase", "--onto", new_base, old_base],
+        "push_command": ["git", "push", "--force-with-lease=refs/heads/" + branch + ":" + old_head,
+                         "origin", "HEAD:refs/heads/" + branch],
+        "requires": ["explicit repair authorization", "clean worktree",
+                     "verify patch identity before push"],
+    }
+
+
+def git_at(repository, *args):
+    """Run Git against original objects without exposing remote URLs on failure."""
+    try:
+        result = subprocess.run(["git", "--no-replace-objects", "-C", str(repository), *args], capture_output=True,
+                                text=True, check=False)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise MissingPrerequisite("Required executable git is unavailable") from exc
+    if result.returncode:
+        raise Refusal(f"Git {args[0]} failed; inspect the repository before continuing")
+    return result.stdout.strip()
+
+
+def worktree_inventory(repository, git=git_at):
+    """Read every registered worktree, preserving even whitespace in its path."""
+    raw = git(repository, "worktree", "list", "--porcelain", "-z")
+    worktrees = []
+    for block in raw.split("\0\0"):
+        if not block:
+            continue
+        fields = {}
+        for line in block.split("\0"):
+            if not line:
+                continue
+            key, _, value = line.partition(" ")
+            if key in fields:
+                raise Refusal("Duplicate worktree metadata field")
+            fields[key] = value
+        if "worktree" not in fields:
+            raise Refusal("Incomplete worktree metadata")
+        entry = {"path": fields["worktree"], "head": fields.get("HEAD"),
+                 "branch": fields.get("branch"), "bare": "bare" in fields,
+                 "prunable": "prunable" in fields, "locked": "locked" in fields,
+                 "current": Path(fields["worktree"]).resolve() == Path(repository).resolve(),
+                 "dirty": None}
+        if not entry["bare"] and not entry["prunable"]:
+            try:
+                status = git(entry["path"], "--no-optional-locks", "status",
+                             "--porcelain=v1", "--untracked-files=all")
+                entry["dirty"] = bool(status)
+            except Refusal:
+                # A missing or unreadable worktree must not be treated as clean.
+                pass
+        worktrees.append(entry)
+    if not worktrees or not any(w["current"] for w in worktrees):
+        raise Refusal("Current worktree missing from worktree inventory")
+    return worktrees
+
+
+def worktree_refusals(worktrees, affected, trunk, rewrites=True):
+    """Keep rewrites away from contributor worktrees and refuse dirty affected bases.
+
+    Verification rewrites nothing, so it may run from a checked-out stack branch.
+    """
+    refs = {"refs/heads/" + name for name in affected}
+    refusals = []
+    for w in worktrees:
+        affected_branch = w["branch"] in refs
+        if not (w["current"] or affected_branch):
+            continue
+        if w["dirty"] is not False:
+            refusals.append("Current or affected worktree is dirty or cannot be inspected")
+        if rewrites and affected_branch and w["branch"] != "refs/heads/" + trunk:
+            refusals.append("Affected non-trunk branch is checked out in a worktree")
+    return list(dict.fromkeys(refusals))
+
+
+def remote_branch_head(repository, branch):
+    ref = "refs/heads/" + branch
+    git_at(repository, "check-ref-format", ref)
+    rows = git_at(repository, "ls-remote", "--exit-code", "--heads", "origin", ref).splitlines()
+    if len(rows) != 1:
+        raise Refusal("Expected exactly one remote branch")
+    sha, observed_ref = rows[0].split()
+    if observed_ref != ref:
+        raise Refusal("Remote branch identity differs from requested ref")
+    return sha
+
+
+def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_base,
+                  backup_ref, authorized=False, on_push_intent=None, on_push_confirmed=None,
+                  fence=None, publication_repository=None):
+    """Repair one descendant in a disposable worktree and push with an exact lease.
+
+    The caller owns the transaction receipt, topology and review revalidation.
+    A failed comparison or push leaves the backup ref available.
+    """
+    if not authorized:
+        raise Refusal("Explicit branch repair authorization required")
+    if not publication_repository:
+        raise Refusal("Repository identity is required for the publication fence")
+    require_publication_fence(fence, publication_repository)
+    if branch in {"main", "master"} or branch == new_base_branch:
+        raise Refusal("Refusing to rewrite trunk or replacement base")
+    remote_head = remote_branch_head(repository, branch)
+    proposal = repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref)
+    git_at(repository, "check-ref-format", backup_ref)
+    if remote_branch_head(repository, new_base_branch) != new_base:
+        raise Refusal("Replacement base changed")
+    worktrees = worktree_inventory(repository)
+    # The base may itself be a surviving branch; keep its worktree untouched too.
+    refusals = worktree_refusals(worktrees, {branch, new_base_branch}, new_base_branch)
+    if refusals:
+        raise Refusal("; ".join(refusals))
+    git_at(repository, "merge-base", "--is-ancestor", old_base, old_head)
+    git_at(repository, "cat-file", "-e", new_base + "^{commit}")
+    ensure_backup_ref(repository, backup_ref, old_head)
+    with tempfile.TemporaryDirectory(prefix="howdy-stack-repair-") as directory:
+        worktree = Path(directory) / "checkout"
+        git_at(repository, "worktree", "add", "--detach", str(worktree), old_head)
+        try:
+            git_at(worktree, *proposal["rebase_command"][1:])
+            result_head = git_at(worktree, "rev-parse", "HEAD")
+            verification = verify_surviving_patch(old_base, old_head, new_base,
+                                                  result_head, worktree)
+            if (remote_branch_head(worktree, branch) != old_head
+                    or remote_branch_head(worktree, new_base_branch) != new_base):
+                raise Refusal("Remote head or replacement base changed during repair")
+            if on_push_intent is not None:
+                on_push_intent(result_head)
+            # An intent may take time to persist. Recheck the independently
+            # enforced fence immediately before any branch publication.
+            require_publication_fence(fence, publication_repository)
+            git_at(worktree, *proposal["push_command"][1:])
+            if on_push_confirmed is not None:
+                on_push_confirmed(result_head)
+            if remote_branch_head(worktree, branch) != result_head:
+                raise Refusal("Remote branch differs after guarded push")
+            return {**verification, "backup_ref": backup_ref, "head": result_head}
+        finally:
+            # Remove only the disposable worktree created by this invocation.
+            git_at(repository, "worktree", "remove", "--force", str(worktree))
+
+
+def ensure_backup_ref(repository, ref, sha):
+    """Create a durable ref once, or verify the transaction's existing backup."""
+    git_at(repository, "check-ref-format", ref)
+    if not ref.startswith("refs/howdy/backups/"):
+        raise Refusal("Invalid transaction backup namespace")
+    existing = git_at(repository, "for-each-ref", "--format=%(refname) %(objectname)", ref)
+    if existing:
+        if existing != f"{ref} {sha}":
+            raise Refusal("Backup ref already exists with different content")
+    else:
+        git_at(repository, "update-ref", ref, sha, "0" * 40)
+
+
+def fetch_exact(repository, branch, expected_head):
+    if remote_branch_head(repository, branch) != expected_head:
+        raise Refusal(f"Branch {branch} changed before fetch")
+    git_at(repository, "fetch", "--no-tags", "origin", "refs/heads/" + branch)
+    if git_at(repository, "rev-parse", "FETCH_HEAD") != expected_head:
+        raise Refusal(f"Fetched branch {branch} differs from captured head")
+    git_at(repository, "cat-file", "-e", expected_head + "^{commit}")
+    return expected_head
+
+
+def check_origin(repository_path, repository):
+    """Require the fetch and push origins to identify the inspected GitHub repository."""
+    expected = {
+        f"https://github.com/{repository}".casefold(),
+        f"git@github.com:{repository}".casefold(),
+        f"ssh://git@github.com/{repository}".casefold(),
+    }
+    for args in (("remote", "get-url", "--all", "origin"),
+                 ("remote", "get-url", "--push", "--all", "origin")):
+        values = git_at(repository_path, *args).splitlines()
+        if not values:
+            raise Refusal("Git origin has no configured destination")
+        for url in values:
+            value = url.casefold().rstrip("/")
+            if value.endswith(".git"):
+                value = value[:-4]
+            if value not in expected:
+                raise Refusal("Git origin has a destination outside the inspected GitHub repository")
+
+
+def save_receipt(path, receipt, create=False):
+    """Atomically persist a transaction journal outside disposable worktrees."""
+    if receipt.get("schema_version") != 1:
+        raise Refusal("Unsupported receipt schema")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(receipt, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if create:
+            try:
+                os.link(temporary, path)
+            except FileExistsError as exc:
+                raise Refusal("Receipt already exists; recover or use a new transaction") from exc
+        else:
+            os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def recovery_plan(receipt, receipt_path=None):
+    """Describe recorded progress without performing any recovery mutations."""
+    if receipt.get("schema_version") != 1:
+        raise Refusal("Unsupported receipt schema")
+    plan = receipt.get("plan", {})
+    repository = plan.get("repository")
+    events = receipt.get("events", [])
+    merged = receipt.get("merged", [])
+    unresolved = [e["number"] for e in events if e.get("event") == "merge_intent"
+                  and e.get("number") not in merged]
+    inspections = []
+    if repository:
+        for entry in plan.get("before", []):
+            inspections.append(["gh", "pr", "view", str(entry["number"]), "--repo", repository,
+                                "--json", "number,state,headRefOid,baseRefOid,baseRefName,mergeCommit"])
+    backups = {e["number"]: e["ref"] for e in events if e.get("event") == "backup_created"}
+    branches = {e["number"]: e["branch"] for e in plan.get("before", [])}
+    restore = []
+    repair_evidence = {}
+    for event in events:
+        if event.get("event") in {"repair_push_intent", "repair_push_confirmed", "repair_branch_verified"}:
+            repair_evidence[event["number"]] = event
+    for number, event in repair_evidence.items():
+        if number not in backups or number not in branches:
+            continue
+        ref = "refs/heads/" + branches[number]
+        if branches[number] == plan.get("default_branch"):
+            continue
+        restore.append({"number": number,
+                        "outcome": "unknown" if event["event"] == "repair_push_intent" else "confirmed",
+                        "requires": "Inspect remote head, backup ref, and authorization before using this exact lease",
+                        "expected_remote_head": event["head"],
+                        "command": ["git", "push", f"--force-with-lease={ref}:{event['head']}",
+                                    "origin", f"{backups[number]}:{ref}"]})
+    repair_results = receipt.get("repair_result", [])
+    can_restore_group = (receipt.get("state") == "interrupted" and not merged and not unresolved
+                         and any(e.get("event") == "dissolve_intent" for e in events))
+    can_relink = (receipt.get("state") == "interrupted" and merged == plan.get("selected")
+                  and bool(merged) and len(repair_results) == len(plan.get("after", []))
+                  and all(p.get("verified") for p in repair_results))
+    commands = []
+    evidence = []
+    unknown = []
+    backup_refs = list(dict.fromkeys([*receipt.get("backup_refs", []), *backups.values()]))
+    merged = list(merged)
+    if receipt.get("operation") == "stack.staged_merge":
+        # Derive child paths from the parent path, never follow paths supplied by a receipt.
+        selected = plan.get("selected", [])
+        checkpoints = {entry["number"]: entry for entry in receipt.get("stages", [])}
+        for index, number in enumerate(selected, 1):
+            path = (Path(receipt_path).with_name(f"{Path(receipt_path).stem}.stage-{index:03d}.json")
+                    if receipt_path is not None else None)
+            checkpoint = checkpoints.get(number, {})
+            if path is None or not path.exists():
+                if (number in merged or checkpoint.get("state") in {"complete", "executing"}
+                        or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
+                    unknown.append(number)
+                    evidence.append({"number": number, "state": "missing or unreadable stage evidence"})
+                continue
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    stage = json.load(stream)
+                child_plan = stage["plan"]
+                if (stage.get("schema_version") != 1 or stage.get("operation") == "stack.staged_merge"
+                        or child_plan.get("repository") != repository or child_plan.get("selected") != [number]):
+                    raise ValueError("Mismatched child receipt")
+                child = recovery_plan(stage, path)
+            except (OSError, ValueError, KeyError, TypeError, Refusal):
+                unknown.append(number)
+                evidence.append({"number": number, "receipt": str(path), "state": "invalid stage evidence"})
+                continue
+            merged.extend(n for n in child["already_merged"] if n not in merged)
+            unresolved.extend(n for n in child["unconfirmed_merge_intents"] if n not in unresolved)
+            backup_refs.extend(ref for ref in child["backup_refs"] if ref not in backup_refs)
+            restore.extend(child["restore_candidates"])
+            commands.extend(child["recovery_candidates"])
+            evidence.append({"number": number, "receipt": str(path), "state": stage.get("state"),
+                             "already_merged": child["already_merged"],
+                             "unconfirmed_merge_intents": child["unconfirmed_merge_intents"],
+                             "restore_candidates": child["restore_candidates"]})
+            if stage.get("state") != "complete" or number not in receipt.get("merged", []):
+                unknown.append(number)
+        if (receipt_path is not None and receipt.get("pending") and not unknown and not unresolved
+                and receipt.get("state") in {"interrupted", "checkpoint", "preflight", "resuming"}):
+            commands.append(["bin/github", "stack", "recover", str(receipt_path), "--resume",
+                             "--yes", "--repair-branches"])
+    elif receipt_path is not None and (can_relink or can_restore_group):
+        commands.append(["bin/github", "stack", "recover", str(receipt_path), "--relink", "--yes"])
+    return {"schema_version": 1, "dry_run": True, "already_merged": merged,
+            "unconfirmed_merge_intents": unresolved,
+            "unknown_stage_outcomes": unknown,
+            "backup_refs": backup_refs,
+            "pending": [n for n in receipt.get("pending", []) if n not in merged],
+            "inspection_commands": inspections, "restore_candidates": restore,
+            "recovery_candidates": commands, "stage_receipts": receipt.get("stages", []),
+            "stage_evidence": evidence,
+            "warning": "Published merges cannot be automatically undone. Re-read all refs, checks and reviews before recovery. Live mutation requires an independent publication fence.",
+            "receipt": receipt}
+
+
+def exact_tree_delta(base, head, cwd=None):
+    """Return canonical path/mode/old-object/new-object records of a committed delta."""
+    for sha in (base, head):
+        if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise Refusal("Patch comparison requires full commit SHAs")
+    # Patch-id deliberately ignores hunk positions, so an edit to a repeated
+    # block can have the same identity even if it changed the wrong occurrence.
+    # Raw tree deltas bind each path to its exact before/after object and mode.
+    output = subprocess.run(["git", "--no-replace-objects", "diff-tree", "--no-commit-id",
+                             "-r", "--raw", "-z", "--no-abbrev", "--no-renames",
+                             "--no-relative", "--no-ext-diff", "--no-textconv",
+                             "--ignore-submodules=none", base, head, "--"],
+                            cwd=cwd, capture_output=True, check=True).stdout
+    if not output:
+        raise Refusal("Cannot verify an empty patch")
+    fields = output.split(b"\0")
+    if fields[-1] != b"" or (len(fields) - 1) % 2:
+        raise Refusal("Unexpected raw tree delta format")
+    records = {}
+    for metadata, path in zip(fields[0:-1:2], fields[1:-1:2]):
+        parts = metadata.split()
+        if (len(parts) != 5 or not parts[0].startswith(b":")
+                or parts[-1] not in {b"A", b"D", b"M", b"T"} or not path or path in records):
+            raise Refusal("Unexpected raw tree delta record")
+        records[path] = metadata
+    return b"".join(records[path] + b"\0" + path + b"\0" for path in sorted(records))
+
+
+def verify_surviving_patch(old_base, old_head, new_base, new_head, cwd=None):
+    before = exact_tree_delta(old_base, old_head, cwd)
+    after = exact_tree_delta(new_base, new_head, cwd)
+    if before != after:
+        raise Refusal("Surviving patch changed or affected base objects differ; retain backup refs and stop")
+    return {"before": hashlib.sha256(before).hexdigest(), "after": hashlib.sha256(after).hexdigest(),
+            "proof": "exact-tree-delta-sha256-v1", "verified": True}
+
+
+def validate_remote(remote, branch, base):
+    """Validate the remote identity before accepting a planning snapshot."""
+    number = remote.get("number")
+    if remote.get("isCrossRepository"):
+        raise Refusal(f"PR #{number} comes from another repository")
+    if remote.get("headRefName") != branch or remote.get("baseRefName") != base:
+        raise Refusal(f"PR #{number} differs from local stack metadata")
+    for field in ("headRefOid", "baseRefOid"):
+        sha = remote.get(field, "")
+        if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise Refusal(f"PR #{number} lacks a valid {field}")
+    if remote.get("state") != "OPEN":
+        raise Refusal(f"PR #{number} is not open")
+
+
+def latest_exact_approval(reviews, author, head):
+    """Require an independent, trusted approval on the captured commit."""
+    latest = {}
+    for review in sorted(reviews, key=lambda item: (item.get("submitted_at") or "", item["id"])):
+        reviewer = (review.get("user") or {}).get("login")
+        if reviewer and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            latest[reviewer.casefold()] = review
+    trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
+    if any(name != (author or "").casefold() and review["state"] == "CHANGES_REQUESTED"
+           and review.get("author_association") in trusted for name, review in latest.items()):
+        return False
+    return bool(author) and any(
+        name != author.casefold()
+        and review["state"] == "APPROVED"
+        and review.get("commit_id") == head
+        and review.get("author_association") in trusted
+        for name, review in latest.items()
+    )
+
+
+def has_hold(remote):
+    labels = {label["name"].casefold().replace("_", "-").replace(" ", "-")
+              for label in remote.get("labels") or []}
+    title = (remote.get("title") or "").casefold()
+    words = title.replace("-", " ").replace("_", " ")
+    # A leading "HOLD:" or "[held]" is a marker; "Hold the scroll position" is not.
+    return (bool(labels & {"hold", "held", "on-hold", "do-not-merge", "blocked", "merge-hold"})
+            or "do not merge" in words
+            or re.search(r"\bon hold\b", words) is not None
+            or re.match(r"[^\w]*(?:hold|held)\s*(?:[^\w\s]|$)", title) is not None)
+
+
+def validate_merge_gate(remote, expected_head, expected_base):
+    """Check snapshot freshness and explicit approval before any merge adapter runs."""
+    if remote.get("headRefOid") != expected_head or remote.get("baseRefOid") != expected_base:
+        raise Refusal("Remote head or base changed")
+    if (remote.get("isDraft") or remote.get("state") != "OPEN"
+            or remote.get("reviewDecision") != "APPROVED"):
+        raise Refusal("PR is not open, ready and approved")
+    if not latest_exact_approval(remote.get("reviews") or [],
+                                 (remote.get("author") or {}).get("login") or "",
+                                 expected_head):
+        raise Refusal("No independent approval on the exact head")
+    if has_hold(remote):
+        raise Refusal("PR has an explicit hold marker")
+    checks = remote.get("statusCheckRollup") or []
+    if not checks:
+        raise CheckFailure("Checks are missing")
+    blocking = [f"{check.get('name') or check.get('context') or 'unnamed check'}: "
+                f"{check.get('conclusion') or check.get('state') or 'UNKNOWN'}"
+                for check in checks if (check.get("conclusion") or check.get("state")) != "SUCCESS"]
+    if blocking:
+        raise CheckFailure("Checks are not successful: " + "; ".join(blocking))
+    if remote.get("mergeStateStatus") != "CLEAN" or remote.get("mergeable") != "MERGEABLE":
+        raise Refusal("PR is not cleanly mergeable")
+
+
+def at_or_after(value, boundary):
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) >= datetime.fromisoformat(
+            boundary.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def require_fresh_context(remote, boundary):
+    """Require newly completed checks and approval after a changed base/head context."""
+    validate_merge_gate(remote, remote["headRefOid"], remote["baseRefOid"])
+    reviews = [r for r in remote.get("reviews", []) if at_or_after(r.get("submitted_at"), boundary)]
+    if not latest_exact_approval(reviews, (remote.get("author") or {}).get("login") or "",
+                                 remote["headRefOid"]):
+        raise Refusal("Fresh independent approval required after stage context changed")
+    for check in remote.get("statusCheckRollup", []):
+        if not at_or_after(check.get("completedAt") or check.get("createdAt"), boundary):
+            raise Refusal("Fresh checks required after stage context changed")
+
+
+def open_pr_inventory(repository, run=command):
+    """Read every open PR, including head repository identity for shared branches."""
+    rows = run("gh", "api", "--paginate",
+               f"repos/{repository}/pulls?state=open&per_page=100",
+               "--jq", ".[] | {number, baseRefName: .base.ref, headRefName: .head.ref, "
+               "baseRepository: .base.repo.full_name, headRepository: .head.repo.full_name}")
+    return [json.loads(row) for row in rows.splitlines()]
+
+
+def validate_open_pr_inventory(repository, entries, open_prs):
+    """Refuse dependencies and shared head refs even outside native stack metadata."""
+    expected = {entry["number"]: entry for entry in entries}
+    if len(expected) != len(entries):
+        raise InvalidConfiguration("Duplicate stack member")
+    branches = {entry["branch"] for entry in entries}
+    affected_heads = branches | ({entries[0]["base"]} if entries else set())
+    observed = {}
+    repository = repository.casefold()
+    for pr in open_prs:
+        number = pr.get("number")
+        base = pr.get("baseRefName")
+        head = pr.get("headRefName")
+        base_repo = pr.get("baseRepository")
+        head_repo = pr.get("headRepository")
+        if (type(number) is not int or number < 1 or number in observed
+                or not isinstance(base, str) or not base or not isinstance(head, str) or not head
+                or not isinstance(base_repo, str) or base_repo.casefold() != repository
+                or "headRepository" not in pr
+                or (head_repo is not None and not isinstance(head_repo, str))):
+            raise InvalidConfiguration("Incomplete or duplicate open PR inventory")
+        observed[number] = pr
+        if number in expected:
+            member = expected[number]
+            if (head != member["branch"] or base != member["base"]
+                    or not head_repo or head_repo.casefold() != repository):
+                raise InvalidConfiguration("Open PR inventory disagrees with stack identity")
+        elif base in branches:
+            raise InvalidConfiguration(f"Out-of-stack dependent PR #{number} on an affected branch")
+        elif head in affected_heads and (head_repo is None or head_repo.casefold() == repository):
+            raise InvalidConfiguration(f"Out-of-stack PR #{number} shares an affected head branch")
+    if not set(expected) <= set(observed):
+        raise InvalidConfiguration("Open PR inventory is missing a stack member")
+
+
+def validate_snapshot(stack, repository, selected, open_prs):
+    """Check branch identities, base SHA continuity and out-of-stack dependents."""
+    result = plan(stack, selected)
+    trunk = stack["trunk"]["name"] if isinstance(stack["trunk"], dict) else stack["trunk"]
+    if trunk != repository["defaultBranchRef"]["name"]:
+        raise InvalidConfiguration("Stack trunk differs from repository default branch")
+    validate_open_pr_inventory(repository["nameWithOwner"], result["before"], open_prs)
+    result["open_pr_inventory"] = open_prs
+    previous_head = None
+    for branch in stack["branches"]:
+        remote = branch["remote"]
+        validate_remote(remote, branch["name"], branch["base"])
+        if remote["number"] != branch["pr"]["number"]:
+            raise Refusal("Remote PR number differs from stack metadata")
+        if previous_head is not None and remote["baseRefOid"] != previous_head:
+            raise Refusal("Stack base SHA differs from predecessor head")
+        previous_head = remote["headRefOid"]
+        if selected and has_hold(remote) and remote["number"] not in selected:
+            result["refusals"].append(f"PR #{remote['number']}: held survivor would be affected by stack mutation")
+        if remote["number"] in selected:
+            try:
+                validate_merge_gate(remote, remote["headRefOid"], remote["baseRefOid"])
+            except Refusal as exc:
+                message = f"PR #{remote['number']}: {exc}"
+                result["refusals"].append(message)
+                if isinstance(exc, CheckFailure):
+                    result.setdefault("check_failures", []).append(message)
+    result["remote_snapshot"] = [b["remote"] for b in stack["branches"]]
+    return result
+
+
+STACK_API_VERSION = "2026-03-10"
+
+
+def stack_api(*args, run=command):
+    """Use GitHub's documented stack endpoints through the authenticated CLI."""
+    return run("gh", "api", "-H", "Accept: application/vnd.github+json",
+               "-H", f"X-GitHub-Api-Version: {STACK_API_VERSION}", *args)
+
+
+def discover_stack(repository, number=None, anchor=None, run=command):
+    """Read one authoritative native stack without depending on gh-stack."""
+    if number is None:
+        if anchor is None:
+            # gh refuses --repo without a PR number, so let it resolve the current
+            # branch, then require that PR to belong to the inspected repository.
+            current = json.loads(run("gh", "pr", "view", "--json", "number,url"))
+            anchor = current["number"]
+            if not current["url"].casefold().endswith(f"/{repository}/pull/{anchor}".casefold()):
+                raise Refusal("The current branch's PR belongs to another repository")
+        if type(anchor) is not int or anchor < 1:
+            raise Refusal("Invalid anchor PR number")
+        listing = stack_api("--paginate", f"repos/{repository}/stacks?pull_request={anchor}&per_page=100",
+                            "--jq", ".[] | .number", run=run)
+        numbers = [int(line) for line in listing.splitlines()]
+        if len(numbers) != 1:
+            raise Refusal("Anchor PR does not identify exactly one native stack")
+        number = numbers[0]
+    if type(number) is not int or number < 1:
+        raise Refusal("Invalid native stack number")
+    native = json.loads(stack_api(f"repos/{repository}/stacks/{number}", run=run))
+    return normalize_native_stack(native, number, anchor)
+
+
+def stack_memberships(repository, number, run=command):
+    listing = stack_api("--paginate", f"repos/{repository}/stacks?pull_request={number}&per_page=100",
+                        "--jq", ".[] | .number", run=run)
+    return tuple(int(line) for line in listing.splitlines())
+
+
+def ungrouped_snapshot(repository, number, trunk, run=command):
+    """Verify an intentionally ungrouped final layer after an earlier stage."""
+    if stack_memberships(repository, number, run=run):
+        raise Refusal("Expected final layer to be ungrouped")
+    remote = remote_pr(repository, number, run=run)
+    validate_remote(remote, remote["headRefName"], trunk)
+    return {"number": None, "trunk": trunk, "branches": [
+        {"name": remote["headRefName"], "base": trunk,
+         "pr": {"number": number, "state": "open"},
+         "native_head": remote["headRefOid"], "native_base": remote["baseRefOid"]}]}
+
+
+def normalize_native_stack(native, number, anchor=None):
+    if native.get("number") != number or native.get("open") is not True:
+        raise Refusal("Native stack identity changed or is closed")
+    trunk = native["base"]["ref"]
+    branches = []
+    for pr in native["pull_requests"]:
+        if pr.get("state") != "open" or pr.get("merged_at") is not None:
+            raise Refusal("Native stack contains a closed or merged PR")
+        branches.append({
+            "name": pr["head"]["ref"], "base": pr["base"]["ref"],
+            "pr": {"number": pr["number"], "state": pr["state"]},
+            "native_head": pr["head"]["sha"], "native_base": pr["base"]["sha"],
+        })
+    if anchor is not None and anchor not in [b["pr"]["number"] for b in branches]:
+        raise Refusal("Anchor disappeared from native stack")
+    data = {"number": number, "trunk": trunk, "branches": branches}
+    plan(data, [])
+    return data
+
+
+def unstack_native(repository, captured, authorized=False, run=command, fence=None):
+    """Dissolve only the observed stack. A partial unstack is a hard stop."""
+    if not authorized:
+        raise Refusal("Explicit unstack authorization required")
+    require_publication_fence(fence, repository)
+    observed = discover_stack(repository, number=captured["number"], run=run)
+    if observed != captured:
+        raise Refusal("Native stack changed before dissolution")
+    for branch in observed["branches"]:
+        queue = queue_snapshot(repository, branch["pr"]["number"], run=run)
+        if (queue["headRefOid"] != branch["native_head"]
+                or queue["baseRefOid"] != branch["native_base"]
+                or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
+            raise Refusal("Stack member changed or is queued before dissolution")
+    require_publication_fence(fence, repository)
+    response = stack_api("--method", "POST",
+                         f"repos/{repository}/stacks/{captured['number']}/unstack", run=run)
+    if response:
+        raise Refusal("Native stack was not fully dissolved; inspect the transaction")
+    # An empty response is insufficient proof of the postcondition.
+    for branch in observed["branches"]:
+        number = branch["pr"]["number"]
+        if stack_memberships(repository, number, run=run):
+            raise Refusal("Stack member remains grouped after dissolution")
+    return {"dissolved": True, "stack_number": captured["number"]}
+
+
+def relink_native(repository, survivors, authorized=False, run=command, fence=None):
+    """Create native grouping from the exact surviving PRs and verified refs."""
+    if not authorized:
+        raise Refusal("Explicit relink authorization required")
+    require_publication_fence(fence, repository)
+    if not survivors:
+        return {"relinked": False, "reason": "No surviving PRs"}
+    numbers = [entry["number"] for entry in survivors]
+    if len(set(numbers)) != len(numbers) or any(type(n) is not int or n < 1 for n in numbers):
+        raise Refusal("Invalid surviving PR list")
+    prev = survivors[0]["base"]
+    previous_head = None
+    for entry in survivors:
+        if entry["base"] != prev or (previous_head is not None and entry["base_sha"] != previous_head):
+            raise Refusal("Surviving chain is non-linear")
+        remote = json.loads(run("gh", "pr", "view", str(entry["number"]),
+                                "--repo", repository, "--json",
+                                "number,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository"))
+        validate_remote(remote, entry["branch"], entry["base"])
+        if (remote["number"] != entry["number"] or remote["headRefOid"] != entry["head_sha"]
+                or remote["baseRefOid"] != entry["base_sha"]):
+            raise Refusal("Surviving PR changed before relink")
+        queue = queue_snapshot(repository, entry["number"], run=run)
+        if (queue["headRefOid"] != entry["head_sha"] or queue["baseRefOid"] != entry["base_sha"]
+                or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
+            raise Refusal("Surviving PR changed or is queued before relink")
+        if stack_memberships(repository, entry["number"], run=run):
+            raise Refusal("Survivor is already grouped; inspect membership before relink")
+        prev = entry["branch"]
+        previous_head = entry["head_sha"]
+    if len(survivors) == 1:
+        return {"relinked": False, "reason": "One verified ungrouped survivor"}
+    args = ["--method", "POST", f"repos/{repository}/stacks"]
+    for number in numbers:
+        args.extend(["-F", f"pull_requests[]={number}"])
+    require_publication_fence(fence, repository)
+    native = json.loads(stack_api(*args, run=run))
+    result = normalize_native_stack(native, native["number"])
+    actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"])
+              for b in result["branches"]]
+    expected = [(e["number"], e["branch"], e["base"], e["head_sha"], e["base_sha"]) for e in survivors]
+    if actual != expected:
+        raise Refusal("Relink response differs from verified surviving chain")
+    return {"relinked": True, "stack_number": result["number"], "pull_requests": numbers}
+
+
+def queue_snapshot(repository, number, run=command):
+    """Read queue and auto-merge state directly; missing fields fail closed."""
+    owner, name = repository.split("/")
+    query = """query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          number headRefOid baseRefOid
+          mergeQueueEntry { id }
+          autoMergeRequest(includeStack: true) { enabledAt }
+        }
+      }
+    }"""
+    result = json.loads(run("gh", "api", "graphql", "-f", f"query={query}",
+                            "-f", f"owner={owner}", "-f", f"name={name}",
+                            "-F", f"number={number}"))
+    if result.get("errors"):
+        raise Refusal("Unable to establish queue and auto-merge state")
+    pr = result["data"]["repository"]["pullRequest"]
+    if not pr or pr.get("number") != number or not {"mergeQueueEntry", "autoMergeRequest"} <= pr.keys():
+        raise Refusal("Incomplete queue state")
+    return pr
+
+
+def review_snapshot(repository, number, run=command):
+    rows = run("gh", "api", "--paginate",
+               f"repos/{repository}/pulls/{number}/reviews?per_page=100",
+               "--jq", ".[] | {id, user: {login: .user.login}, state, commit_id, author_association, submitted_at}")
+    return [json.loads(row) for row in rows.splitlines()]
+
+
+REMOTE_FIELDS = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
+                 "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,"
+                 "statusCheckRollup,author,labels,title")
+
+
+def remote_pr(repository, number, run=command):
+    remote = json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
+                            "--json", REMOTE_FIELDS))
+    if remote.get("number") != number:
+        raise Refusal("Unexpected PR identity")
+    queue = queue_snapshot(repository, number, run=run)
+    if (queue["headRefOid"] != remote["headRefOid"]
+            or queue["baseRefOid"] != remote["baseRefOid"]):
+        raise Refusal("PR SHA changed during queue inspection")
+    if queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None:
+        raise Refusal("PR is queued or auto-merge is enabled")
+    remote["queue"] = {"mergeQueueEntry": queue["mergeQueueEntry"],
+                       "autoMergeRequest": queue["autoMergeRequest"]}
+    remote["reviews"] = review_snapshot(repository, number, run=run)
+    return remote
+
+
+def branch_rules(repository, branch, run=command):
+    """Return effective rules, including organization rules for the branch."""
+    path = f"repos/{repository}/rules/branches/{quote(branch, safe='')}?per_page=100"
+    rows = stack_api("--paginate", path, "--jq", ".[]", run=run)
+    return [json.loads(row) for row in rows.splitlines()]
+
+
+def branch_protection(repository, branch, run=command):
+    """Read the branch's protection flag, including classic protection.
+
+    Even when detailed settings are unavailable, a protected branch is not
+    eligible for a history rewrite. GitHub enforces target merge protections.
+    """
+    path = f"repos/{repository}/branches/{quote(branch, safe='')}"
+    data = json.loads(run("gh", "api", path, "--jq", "{name, protected}"))
+    if data.get("name") != branch or type(data.get("protected")) is not bool:
+        raise Refusal("Unable to establish branch protection")
+    return data["protected"]
+
+
+def inherited_policy_refusal(trunk, target, rules, protected):
+    """Do not dissolve inherited stack protection without proving policy parity.
+
+    Native stacks apply trunk protection to all members. Direct interior merges
+    after unstacking are governed by the configured target. A protected flag or
+    rule listing does not prove classic rules, exemptions and required review
+    contexts are equivalent. Until a qualified parity provider exists, refuse
+    interior extraction whenever the trunk has any observed protection.
+    """
+    if target != trunk and (protected or rules):
+        return (f"{target}: native stack inherits protection from {trunk}; "
+                "cannot prove that unstacking preserves all inherited requirements")
+    return None
+
+
+def rewrite_restricted(rules, protected):
+    return protected or any(rule.get("type") in {"non_fast_forward", "update"} for rule in rules)
+
+
+def repository_merge_settings(repository, run=command):
+    fields = ("nameWithOwner,defaultBranchRef,deleteBranchOnMerge,"
+              "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed")
+    result = json.loads(run("gh", "repo", "view", repository, "--json", fields))
+    if result.get("nameWithOwner", "").casefold() != repository.casefold():
+        raise Refusal("Repository identity mismatch")
+    return result
+
+
+def validate_merge_method(settings, method):
+    field = {"merge": "mergeCommitAllowed", "squash": "squashMergeAllowed",
+             "rebase": "rebaseMergeAllowed"}.get(method)
+    if not field or settings.get(field) is not True:
+        raise Refusal("Selected merge method is unavailable")
+    if settings.get("deleteBranchOnMerge") is not False:
+        raise Refusal("Automatic branch deletion is enabled or unknown")
+
+
+def read_pr_identity(repository, number, run=command):
+    return json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
+                          "--json", "number,headRefName,headRefOid,baseRefName,baseRefOid,state,isCrossRepository"))
+
+
+def validate_pr_identity(remote, number, branch, head, base, base_sha):
+    validate_remote(remote, branch, base)
+    if remote.get("number") != number or remote["headRefOid"] != head or remote["baseRefOid"] != base_sha:
+        raise Refusal("PR head or configured base changed at publication boundary")
+
+
+def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None, trunk=None):
+    """Merge one approved head after fresh identity, queue, rules and review checks."""
+    if not authorized:
+        raise Refusal("Explicit merge authorization required")
+    require_publication_fence(fence, repository)
+    number = captured["number"]
+    if type(number) is not int or number < 1:
+        raise Refusal("Invalid PR number")
+    settings = repository_merge_settings(repository, run=run)
+    validate_merge_method(settings, method)
+    default_branch = (settings.get("defaultBranchRef") or {}).get("name")
+    if not default_branch or (trunk is not None and trunk != default_branch):
+        raise Refusal("Repository default branch is unknown or changed")
+    target = captured["baseRefName"]
+    rules = branch_rules(repository, target, run=run)
+    if any(rule.get("type") == "merge_queue" for rule in rules):
+        raise Refusal("Target requires merge queue; direct merge refused")
+    if target != default_branch:
+        trunk_rules = branch_rules(repository, default_branch, run=run)
+        trunk_protected = branch_protection(repository, default_branch, run=run)
+        refusal = inherited_policy_refusal(default_branch, target, trunk_rules, trunk_protected)
+        if refusal:
+            raise Refusal(refusal)
+    remote = remote_pr(repository, number, run=run)
+    validate_remote(remote, captured["headRefName"], captured["baseRefName"])
+    validate_merge_gate(remote, captured["headRefOid"], captured["baseRefOid"])
+    validate_pr_identity(read_pr_identity(repository, number, run=run), number,
+                         captured["headRefName"], captured["headRefOid"],
+                         captured["baseRefName"], captured["baseRefOid"])
+    require_publication_fence(fence, repository)
+    response = json.loads(run("gh", "api", "--method", "PUT",
+                              f"repos/{repository}/pulls/{number}/merge",
+                              "-f", f"sha={captured['headRefOid']}",
+                              "-f", f"merge_method={method}"))
+    if response.get("merged") is not True:
+        raise Refusal("GitHub did not confirm merge")
+    sha = response.get("sha")
+    if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        raise Refusal("Merge response lacks a valid resulting SHA; inspect receipt")
+    return {"merged": True, "sha": sha}
+
+
+def retarget_pr(repository, number, branch, head, old_base, old_base_sha,
+                new_base, new_base_sha, authorized=False, run=command, fence=None):
+    if not authorized:
+        raise Refusal("Explicit retarget authorization required")
+    require_publication_fence(fence, repository)
+    before = remote_pr(repository, number, run=run)
+    if has_hold(before):
+        raise Refusal("PR has an explicit hold marker; retarget refused")
+    validate_remote(before, branch, old_base)
+    if before["headRefOid"] != head or before["baseRefOid"] != old_base_sha:
+        raise Refusal("PR changed before retarget")
+    validate_pr_identity(read_pr_identity(repository, number, run=run), number,
+                         branch, head, old_base, old_base_sha)
+    require_publication_fence(fence, repository)
+    response = json.loads(run("gh", "api", "--method", "PATCH",
+                              f"repos/{repository}/pulls/{number}", "-f", f"base={new_base}"))
+    if response.get("number") != number or response.get("base", {}).get("ref") != new_base:
+        raise Refusal("GitHub did not confirm exact retarget")
+    after = remote_pr(repository, number, run=run)
+    validate_remote(after, branch, new_base)
+    if after["headRefOid"] != head or after["baseRefOid"] != new_base_sha:
+        raise Refusal("Retarget result differs from the verified head or base")
+    return after
+
+
+class SingleExtractionAdapter:
+    """Coordinate one selected layer through guarded merge and repair operations."""
+
+    def __init__(self, repository_path, repository, transaction_id, run=command, fence=None):
+        self.fence = fence
+        self.path = repository_path
+        self.repository = repository
+        self.run = run
+        if not transaction_id or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in transaction_id):
+            raise Refusal("Invalid transaction identifier")
+        self.transaction_id = transaction_id
+        self.record = lambda *args, **kwargs: None
+        self.merge_sha = None
+        self.survivors = []
+        self.native = None
+
+    def set_recorder(self, recorder):
+        self.record = recorder
+
+    def _backup_name(self, number):
+        return f"refs/howdy/backups/{self.transaction_id}/{number}"
+
+    def _same_stack(self, plan):
+        if plan["stack_number"] is None:
+            if len(plan["remote_snapshot"]) != 1:
+                raise Refusal("Ungrouped stage must contain one verified layer")
+            observed = ungrouped_snapshot(self.repository, plan["remote_snapshot"][0]["number"],
+                                          plan["default_branch"], run=self.run)
+        else:
+            observed = discover_stack(self.repository, number=plan["stack_number"], run=self.run)
+        expected = [(p["number"], p["headRefName"], p["baseRefName"], p["headRefOid"], p["baseRefOid"])
+                    for p in plan["remote_snapshot"]]
+        actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"])
+                  for b in observed["branches"]]
+        if actual != expected or observed["trunk"] != plan["default_branch"]:
+            raise Refusal("Native stack differs from the transaction plan")
+        return observed
+
+    def _same_refs(self, plan):
+        for remote in plan["remote_snapshot"]:
+            if (remote_branch_head(self.path, remote["headRefName"]) != remote["headRefOid"]
+                    or remote_branch_head(self.path, remote["baseRefName"]) != remote["baseRefOid"]):
+                raise Refusal("Remote branch changed since preflight")
+
+    def _check_worktrees(self, plan):
+        affected = {p["headRefName"] for p in plan["remote_snapshot"]}
+        affected.update(p["baseRefName"] for p in plan["remote_snapshot"])
+        refusals = worktree_refusals(worktree_inventory(self.path), affected, plan["default_branch"])
+        if refusals:
+            raise Refusal("; ".join(refusals))
+
+    def _check_inventory(self, entries):
+        validate_open_pr_inventory(self.repository, entries, open_pr_inventory(self.repository, run=self.run))
+
+    def _check_policy(self, plan):
+        refreshed = inspect_constraints(self.repository, {**plan, "refusals": []}, plan["merge_method"], run=self.run)
+        if refreshed["refusals"]:
+            raise Refusal("Current repository rules refuse the operation: " + "; ".join(refreshed["refusals"]))
+
+    def _check_survivor_holds(self, plan):
+        for entry in plan["before"]:
+            remote = remote_pr(self.repository, entry["number"], run=self.run)
+            if has_hold(remote):
+                raise Refusal(f"PR #{entry['number']} has an explicit hold marker; stack mutation refused")
+
+    def validate(self, plan):
+        require_publication_fence(self.fence, self.repository)
+        if len(plan["selected"]) != 1 or plan["merge_order"] != plan["selected"]:
+            raise Refusal("Execution currently requires exactly one selected layer")
+        if plan.get("repository") != self.repository:
+            raise Refusal("Plan repository differs from transaction repository")
+        check_origin(self.path, self.repository)
+        self._check_worktrees(plan)
+        self.native = self._same_stack(plan)
+        self._same_refs(plan)
+        self._check_inventory(plan["before"])
+        self._check_policy(plan)
+        self._check_survivor_holds(plan)
+        self.original = {p["number"]: p for p in plan["remote_snapshot"]}
+        self.selected = self.original[plan["selected"][0]]
+        remote = remote_pr(self.repository, self.selected["number"], run=self.run)
+        validate_remote(remote, self.selected["headRefName"], self.selected["baseRefName"])
+        validate_merge_gate(remote, self.selected["headRefOid"], self.selected["baseRefOid"])
+
+    def backup(self, plan):
+        refs = []
+        for remote in plan["remote_snapshot"]:
+            number = remote["number"]
+            fetch_exact(self.path, remote["headRefName"], remote["headRefOid"])
+            fetch_exact(self.path, remote["baseRefName"], remote["baseRefOid"])
+            git_at(self.path, "merge-base", "--is-ancestor", remote["baseRefOid"], remote["headRefOid"])
+            ref = self._backup_name(number)
+            self.record("backup_intent", number=number, ref=ref, sha=remote["headRefOid"])
+            ensure_backup_ref(self.path, ref, remote["headRefOid"])
+            refs.append(ref)
+            self.record("backup_created", number=number, ref=ref)
+        return refs
+
+    def dissolve(self, plan):
+        require_publication_fence(self.fence, self.repository)
+        self._check_worktrees(plan)
+        self._same_refs(plan)
+        if self._same_stack(plan) != self.native:
+            raise Refusal("Native stack changed before unstack")
+        self._check_inventory(plan["before"])
+        self._check_policy(plan)
+        self._check_survivor_holds(plan)
+        if self.native["number"] is not None:
+            require_publication_fence(self.fence, self.repository)
+            unstack_native(self.repository, self.native, authorized=True, run=self.run, fence=self.fence)
+
+    def revalidate(self, number, plan):
+        if number != self.selected["number"]:
+            raise Refusal("Attempted merge outside selection")
+        self._check_worktrees(plan)
+        self._same_refs(plan)
+        remote = remote_pr(self.repository, number, run=self.run)
+        validate_remote(remote, self.selected["headRefName"], self.selected["baseRefName"])
+        validate_merge_gate(remote, self.selected["headRefOid"], self.selected["baseRefOid"])
+
+    def merge(self, number, plan):
+        if number != self.selected["number"]:
+            raise Refusal("Attempted merge outside selection")
+        self._check_inventory(plan["before"])
+        self._check_survivor_holds(plan)
+        for remote in plan["remote_snapshot"]:
+            if stack_memberships(self.repository, remote["number"], run=self.run):
+                raise Refusal("Stack member regrouped before merge")
+        result = guarded_merge(self.repository, self.selected, plan["merge_method"],
+                               authorized=True, run=self.run, fence=self.fence, trunk=plan["default_branch"])
+        self.merge_sha = result["sha"]
+        return result
+
+    def repair_and_retarget(self, plan, authorized):
+        old = self.selected
+        if not self.merge_sha:
+            raise Refusal("Missing confirmed merge result")
+        if plan["repairs"] and not authorized:
+            raise Refusal("Explicit repair authorization required")
+        parent = old["baseRefName"]
+        fetch_exact(self.path, parent, self.merge_sha)
+        # Captured base was an ancestor of the selected head. The merge must have exactly that tree.
+        if git_at(self.path, "rev-parse", self.merge_sha + "^{tree}") != git_at(
+            self.path, "rev-parse", old["headRefOid"] + "^{tree}"
+        ):
+            raise Refusal("Merged result tree differs from the selected head")
+        if remote_branch_head(self.path, old["headRefName"]) != old["headRefOid"]:
+            raise Refusal("Selected branch changed or was removed")
+        heads = {plan["default_branch"]: plan["remote_snapshot"][0]["baseRefOid"]}
+        for p in plan["remote_snapshot"]:
+            heads[p["headRefName"]] = p["headRefOid"]
+        heads[parent] = self.merge_sha
+        results = []
+        self.survivors = []
+        current_entries = [dict(e) for e in plan["before"] if e["number"] != old["number"]]
+        self._check_inventory(current_entries)
+        for entry in plan["after"]:
+            number, branch, base = entry["number"], entry["branch"], entry["base"]
+            original = self.original[number]
+            old_head, old_base = original["headRefOid"], original["baseRefOid"]
+            expected_head, new_base = heads[branch], heads[base]
+            if remote_branch_head(self.path, branch) != expected_head or remote_branch_head(self.path, base) != new_base:
+                raise Refusal("Survivor or replacement base changed")
+            if branch == parent:
+                proof = {"verified": True, "kind": "parent receives selected patch", "head": expected_head}
+            elif old_base != new_base:
+                # Check whether an unchanged branch already represents the intended patch.
+                try:
+                    git_at(self.path, "merge-base", "--is-ancestor", new_base, old_head)
+                    proof = verify_surviving_patch(old_base, old_head, new_base, old_head, self.path)
+                    proof["head"] = old_head
+                except (Refusal, subprocess.CalledProcessError):
+                    rules = branch_rules(self.repository, branch, run=self.run)
+                    protected = branch_protection(self.repository, branch, run=self.run)
+                    if rewrite_restricted(rules, protected):
+                        raise Refusal("Branch rewrite is restricted")
+                    self.record("repair_branch_intent", number=number, branch=branch,
+                                old_head=old_head, new_base=new_base, backup_ref=self._backup_name(number))
+                    def push_intent(result_head):
+                        require_publication_fence(self.fence, self.repository)
+                        self._check_inventory(current_entries)
+                        if has_hold(remote_pr(self.repository, number, run=self.run)):
+                            raise Refusal("Survivor acquired an explicit hold; repair refused")
+                        check_origin(self.path, self.repository)
+                        self.record("repair_push_intent", number=number, head=result_head,
+                                    backup_ref=self._backup_name(number))
+                    def push_confirmed(result_head):
+                        self.record("repair_push_confirmed", number=number, head=result_head)
+                    proof = repair_branch(self.path, branch, old_base, old_head, base, new_base,
+                                          self._backup_name(number), authorized=authorized,
+                                          on_push_intent=push_intent, on_push_confirmed=push_confirmed,
+                                          fence=self.fence, publication_repository=self.repository)
+                    self.record("repair_branch_verified", number=number, head=proof["head"])
+                expected_head = proof["head"]
+                heads[branch] = expected_head
+            else:
+                proof = verify_surviving_patch(old_base, old_head, new_base, expected_head, self.path)
+                proof["head"] = expected_head
+            if original["baseRefName"] != base:
+                self._check_inventory(current_entries)
+                self.record("retarget_pr_intent", number=number, base=base, head=expected_head)
+                retarget_pr(self.repository, number, branch, expected_head,
+                            original["baseRefName"], old_base, base, new_base,
+                            authorized=authorized, run=self.run, fence=self.fence)
+                self.record("retarget_pr_verified", number=number, base=base)
+                next(e for e in current_entries if e["number"] == number)["base"] = base
+            self.survivors.append({**entry, "head_sha": expected_head, "base_sha": new_base})
+            results.append({"number": number, "branch": branch, "base": base,
+                            "base_sha": new_base, **proof})
+        return results
+
+    def relink(self, plan):
+        require_publication_fence(self.fence, self.repository)
+        self._check_inventory(plan["after"])
+        for entry in plan["after"]:
+            if has_hold(remote_pr(self.repository, entry["number"], run=self.run)):
+                raise Refusal(f"PR #{entry['number']} has an explicit hold marker; relink refused")
+        self.relinked = relink_native(self.repository, self.survivors, authorized=True, run=self.run, fence=self.fence)
+        return self.relinked
+
+    def verify(self, plan):
+        selected = json.loads(self.run("gh", "pr", "view", str(self.selected["number"]),
+                                       "--repo", self.repository, "--json", "number,state,headRefOid,mergeCommit"))
+        if (selected["number"] != self.selected["number"] or selected["state"] != "MERGED"
+                or selected["headRefOid"] != self.selected["headRefOid"]
+                or (selected.get("mergeCommit") or {}).get("oid") != self.merge_sha):
+            raise Refusal("Selected PR's published merge could not be verified")
+        verification = []
+        for entry in self.survivors:
+            remote = remote_pr(self.repository, entry["number"], run=self.run)
+            validate_remote(remote, entry["branch"], entry["base"])
+            if remote["headRefOid"] != entry["head_sha"] or remote["baseRefOid"] != entry["base_sha"]:
+                raise Refusal("Surviving PR changed after repair or relink")
+            verification.append({"number": entry["number"], "head": entry["head_sha"],
+                                 "base": entry["base_sha"], "review": remote["reviewDecision"],
+                                 "checks": remote["statusCheckRollup"]})
+        if self.relinked["relinked"]:
+            observed = discover_stack(self.repository, number=self.relinked["stack_number"], run=self.run)
+            actual = [(b["pr"]["number"], b["native_head"], b["native_base"]) for b in observed["branches"]]
+            expected = [(e["number"], e["head_sha"], e["base_sha"]) for e in self.survivors]
+            if actual != expected:
+                raise Refusal("Verified native stack differs from surviving PRs")
+        elif self.survivors:
+            entry = self.survivors[0]
+            ungrouped_snapshot(self.repository, entry["number"], plan["default_branch"], run=self.run)
+        return {"selected": [selected["number"]], "merge_sha": self.merge_sha,
+                "survivors": verification, "fresh_review_required_on_changed_heads": True}
+
+
+
+def verify_group_membership(repository, entries, run=command):
+    memberships = [stack_memberships(repository, entry["number"], run=run) for entry in entries]
+    if any(len(m) > 1 for m in memberships) or (any(memberships) and len(set(memberships)) != 1):
+        raise Refusal("Partial or ambiguous native stack membership")
+    return memberships[0][0] if memberships and memberships[0] else None
+
+
+def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, run=command, fence=None):
+    stack_number = verify_group_membership(repository, entries, run=run)
+    if stack_number is None:
+        validate_open_pr_inventory(repository, entries, open_pr_inventory(repository, run=run))
+        for entry in entries:
+            if has_hold(remote_pr(repository, entry["number"], run=run)):
+                raise Refusal("Survivor acquired an explicit hold; recovery relink refused")
+        receipt["events"].append({"event": "recovery_relink_intent", "at": datetime.now(timezone.utc).isoformat()})
+        save_receipt(receipt_path, receipt)
+        require_publication_fence(fence, repository)
+        relinked = relink_native(repository, entries, authorized=True, run=run, fence=fence)
+        stack_number = relinked.get("stack_number")
+    else:
+        relinked = {"relinked": True, "stack_number": stack_number}
+    if stack_number is not None:
+        native = discover_stack(repository, number=stack_number, run=run)
+        actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"]) for b in native["branches"]]
+        expected = [(e["number"], e["branch"], e["base"], e["head_sha"], e["base_sha"]) for e in entries]
+        if native["trunk"] != trunk or actual != expected or verify_group_membership(repository, entries, run=run) != stack_number:
+            raise Refusal("Recovered stack does not match verified topology")
+    elif len(entries) > 1:
+        raise Refusal("Expected multiple PRs to be grouped")
+    return relinked
+
+
+def restore_unmerged_group(receipt, receipt_path, repository_path, run=command, fence=None):
+    """Restore grouping only if a pre-merge interruption left every ref intact."""
+    plan = receipt["plan"]
+    events = receipt.get("events", [])
+    if (receipt.get("state") != "interrupted" or receipt.get("merged")
+            or any(e.get("event") == "merge_intent" for e in events)
+            or not any(e.get("event") == "dissolve_intent" for e in events)):
+        raise Refusal("Receipt does not prove an interruption before any merge attempt")
+    repository = plan["repository"]
+    check_origin(repository_path, repository)
+    snapshots = {row["number"]: row for row in plan["remote_snapshot"]}
+    if len(snapshots) != len(plan["before"]):
+        raise Refusal("Receipt lacks the original stack snapshot")
+    entries = []
+    for entry in plan["before"]:
+        captured = snapshots[entry["number"]]
+        remote = remote_pr(repository, entry["number"], run=run)
+        validate_remote(remote, entry["branch"], entry["base"])
+        if stage_context([remote]) != stage_context([captured]):
+            raise Refusal("Original PR changed since unstack")
+        fetch_exact(repository_path, entry["branch"], captured["headRefOid"])
+        fetch_exact(repository_path, entry["base"], captured["baseRefOid"])
+        git_at(repository_path, "merge-base", "--is-ancestor", captured["baseRefOid"], captured["headRefOid"])
+        entries.append({**entry, "head_sha": captured["headRefOid"], "base_sha": captured["baseRefOid"]})
+    receipt["relink_result"] = verify_or_restore_group(
+        repository, entries, plan["default_branch"], receipt, receipt_path, run=run, fence=fence)
+    receipt["state"] = "restored"
+    receipt["events"].append({"event": "original_group_restored", "at": datetime.now(timezone.utc).isoformat()})
+    receipt["warning"] = "No selected PR was merged. Re-plan from current state; do not resume the interrupted merge."
+    save_receipt(receipt_path, receipt)
+    return receipt
+
+
+def recover_relink(receipt, receipt_path, repository_path, authorized=False, run=command, fence=None):
+    """Resume only verification and relinking after a fully recorded repair."""
+    if not authorized:
+        raise Refusal("Explicit recovery authorization required")
+    plan = receipt["plan"]
+    if receipt.get("state") in {"complete", "restored"}:
+        return receipt
+    require_publication_fence(fence, plan["repository"])
+    if not receipt.get("merged"):
+        return restore_unmerged_group(receipt, receipt_path, repository_path, run=run, fence=fence)
+    if (receipt.get("state") != "interrupted" or receipt.get("merged") != plan["selected"]
+            or len(plan["selected"]) != 1):
+        raise Refusal("Receipt does not prove a completed single-layer merge")
+    result = receipt.get("repair_result")
+    if result is None or len(result) != len(plan["after"]) or any(not p.get("verified") for p in result):
+        raise Refusal("Receipt lacks completed patch verification for all survivors")
+    repository = plan["repository"]
+    check_origin(repository_path, repository)
+    original = {p["number"]: p for p in plan["remote_snapshot"]}
+    selected = original[plan["selected"][0]]
+    merge_events = [e for e in receipt.get("events", []) if e.get("event") == "merged"
+                    and e.get("number") == selected["number"]]
+    if len(merge_events) != 1:
+        raise Refusal("Receipt has no unique confirmed merge event")
+    merge_sha = merge_events[0]["sha"]
+    selected_remote = json.loads(run("gh", "pr", "view", str(selected["number"]), "--repo",
+                                     repository, "--json", "number,state,headRefOid,mergeCommit"))
+    if (selected_remote["state"] != "MERGED" or selected_remote["headRefOid"] != selected["headRefOid"]
+            or (selected_remote.get("mergeCommit") or {}).get("oid") != merge_sha):
+        raise Refusal("Published merge differs from receipt")
+    fetch_exact(repository_path, selected["baseRefName"], merge_sha)
+    if git_at(repository_path, "rev-parse", merge_sha + "^{tree}") != git_at(
+        repository_path, "rev-parse", selected["headRefOid"] + "^{tree}"
+    ):
+        raise Refusal("Merged result tree differs from receipt")
+    survivors = []
+    for entry, proof in zip(plan["after"], result):
+        if any(proof.get(key) != entry[key] for key in ("number", "branch", "base")):
+            raise Refusal("Recorded survivor topology differs from plan")
+        head, base_sha = proof["head"], proof["base_sha"]
+        remote = remote_pr(repository, entry["number"], run=run)
+        validate_remote(remote, entry["branch"], entry["base"])
+        if remote["headRefOid"] != head or remote["baseRefOid"] != base_sha:
+            raise Refusal("Survivor changed since completed repair")
+        fetch_exact(repository_path, entry["branch"], head)
+        fetch_exact(repository_path, entry["base"], base_sha)
+        old = original[entry["number"]]
+        if entry["branch"] != selected["baseRefName"]:
+            verify_surviving_patch(old["baseRefOid"], old["headRefOid"],
+                                   base_sha, head, repository_path)
+        elif head != merge_sha:
+            raise Refusal("Merged parent differs from captured merge")
+        survivors.append({**entry, "head_sha": head, "base_sha": base_sha})
+    relinked = verify_or_restore_group(repository, survivors, plan["default_branch"],
+                                      receipt, receipt_path, run=run, fence=fence)
+    adapter = SingleExtractionAdapter(repository_path, repository, "recovery", run=run)
+    adapter.selected, adapter.merge_sha, adapter.survivors, adapter.relinked = selected, merge_sha, survivors, relinked
+    receipt["verification"] = adapter.verify(plan)
+    receipt["relink_result"] = relinked
+    receipt["state"] = "complete"
+    receipt["completed_at"] = datetime.now(timezone.utc).isoformat()
+    receipt["events"].append({"event": "recovery_verified", "at": receipt["completed_at"]})
+    save_receipt(receipt_path, receipt)
+    return receipt
+
+
+def verify_snapshot_refs(repository, remotes, run=command):
+    """Read named Git refs directly; PR/native stack OIDs can lag branch tips.
+
+    GitHub records a PR's base OID when its branch is pushed, not when the base
+    advances. Return the observed tips and a message for each PR whose trunk
+    base has moved; callers must treat those messages as plan refusals.
+
+    These read-only observations detect disagreement, not an atomic snapshot or
+    a publication fence. Mutation still requires an independently enforced fence.
+    """
+    heads = {remote["headRefName"]: remote["headRefOid"] for remote in remotes}
+    observed = {}
+    for name in sorted(set(heads) | {remote["baseRefName"] for remote in remotes}):
+        path = f"repos/{repository}/git/ref/heads/{quote(name, safe='/')}"
+        try:
+            data = json.loads(run("gh", "api", path))
+        except MissingPrerequisite:
+            raise
+        except Refusal as exc:
+            raise Refusal(f"Unable to read branch {name}; it may be deleted, or GitHub access failed") from exc
+        obj = data.get("object") if isinstance(data, dict) else None
+        sha = obj.get("sha") if isinstance(obj, dict) else None
+        if (not isinstance(obj, dict) or data.get("ref") != "refs/heads/" + name
+                or obj.get("type") != "commit" or not isinstance(sha, str)
+                or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
+            raise Refusal(f"Unable to verify exact branch ref identity: {name}")
+        if name in heads and sha != heads[name]:
+            raise Refusal(f"Branch ref changed since PR snapshot: {name}")
+        observed[name] = sha
+    stale = []
+    for remote in remotes:
+        number, base, recorded = remote["number"], remote["baseRefName"], remote["baseRefOid"]
+        if recorded == observed[base]:
+            continue
+        if base in heads:
+            raise Refusal(f"PR #{number}: recorded base differs from the head of {base}; "
+                          "restack the branch on it and push")
+        stale.append(f"PR #{number}: {base} has moved since the PR's base was recorded; "
+                     "update the PR branch and push")
+    return observed, stale
+
+
+def snapshot(number=None, anchor=None, allow_ungrouped=False, run=command):
+    try:
+        run("gh", "auth", "status", "--hostname", "github.com")
+    except Refusal as exc:
+        raise MissingPrerequisite("Authenticated GitHub CLI access is required") from exc
+    repo = json.loads(run("gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef"))
+    if allow_ungrouped and number is None:
+        data = ungrouped_snapshot(repo["nameWithOwner"], anchor, repo["defaultBranchRef"]["name"], run=run)
+    else:
+        data = discover_stack(repo["nameWithOwner"], number, anchor, run=run)
+    for branch in data["branches"]:
+        pr = branch.get("pr") or {}
+        if not pr.get("number"):
+            raise Refusal("Stack branch has no PR")
+        remote = remote_pr(repo["nameWithOwner"], pr["number"], run=run)
+        validate_remote(remote, branch["name"], branch.get("base"))
+        if (remote["headRefOid"] != branch["native_head"]
+                or remote["baseRefOid"] != branch["native_base"]):
+            raise Refusal("Native stack and PR snapshot SHAs disagree")
+        branch["remote"] = remote
+    current = run("git", "rev-parse", "--show-toplevel")
+    repo["worktrees"] = worktree_inventory(current, git=lambda path, *args: run("git", "-C", str(path), *args))
+    repo["worktree_status"] = next(w["dirty"] for w in repo["worktrees"] if w["current"])
+    repo["open_prs"] = open_pr_inventory(repo["nameWithOwner"], run=run)
+    repo["branch_ref_snapshot"], repo["stale_bases"] = verify_snapshot_refs(
+        repo["nameWithOwner"], [branch["remote"] for branch in data["branches"]], run=run)
+    return data, repo
+
+
+def inspect_constraints(repository, result, method, run=command):
+    """Include effective rules and merge method in the read-only plan."""
+    settings = repository_merge_settings(repository, run=run)
+    result["merge_method"] = method
+    result["repository_merge_settings"] = settings
+    try:
+        validate_merge_method(settings, method)
+    except Refusal as exc:
+        result["refusals"].append(str(exc))
+    trunk = result.get("default_branch") or result["before"][0]["base"]
+    default_branch = (settings.get("defaultBranchRef") or {}).get("name")
+    if default_branch != trunk:
+        result["refusals"].append("Repository default branch is unknown or differs from the stack trunk")
+    selected = set(result["selected"])
+    # Use the actual configured base at each stage, not bases that an earlier
+    # selected merge will collapse before the later stage.
+    targets = ({stage["configured_base"] for stage in result["stages"]} if result.get("stages")
+               else {entry["base"] for entry in result["before"] if entry["number"] in selected})
+    # Include branches that may be rewritten before their own selected stage,
+    # not just branches surviving the entire transaction.
+    rewrites = {entry["branch"] for entry in result["repairs"]}
+    for stage in result.get("stages", []):
+        possible = set(stage["possible_repairs"])
+        rewrites.update(entry["branch"] for entry in stage["before"] if entry["number"] in possible)
+    inspected = targets | rewrites | {trunk}
+    result["branch_rules"] = {branch: branch_rules(repository, branch, run=run)
+                              for branch in sorted(inspected)}
+    result["branch_protection"] = {branch: branch_protection(repository, branch, run=run)
+                                   for branch in sorted(inspected)}
+    result["stack_trunk_protection"] = {"branch": trunk, "rules": result["branch_rules"][trunk],
+                                         "protected": result["branch_protection"][trunk]}
+    for branch in sorted(targets):
+        if any(rule.get("type") == "merge_queue" for rule in result["branch_rules"][branch]):
+            result["refusals"].append(f"{branch}: merge queue required")
+        refusal = inherited_policy_refusal(trunk, branch, result["branch_rules"][trunk],
+                                           result["branch_protection"][trunk])
+        if refusal:
+            result["refusals"].append(refusal)
+    for branch in rewrites:
+        if rewrite_restricted(result["branch_rules"][branch], result["branch_protection"][branch]):
+            result["refusals"].append(f"{branch}: branch rewrite restricted")
+    return result
+
+
+def print_plan(result, as_json=False, quiet=False):
+    if as_json:
+        print(json.dumps(result, indent=2))
+        return
+    if quiet and not result.get("refusals"):
+        return
+    print(f"Stack #{result.get('stack_number', '?')} in {result.get('repository', '?')}")
+    print("Merge order: " + ", ".join(f"#{n}" for n in result["merge_order"]))
+    print(f"Merge method: {result.get('merge_method', 'not selected')}")
+    print("Before:")
+    for entry in result["before"]:
+        print(f"  #{entry['number']} {entry['branch']} -> {entry['base']}")
+    for stage in result.get("stages", []):
+        print(f"Stage #{stage['number']} into {stage['configured_base']} (fresh snapshot required)")
+    if result.get("remote_snapshot"):
+        print("Captured PR heads and bases:")
+        for remote in result["remote_snapshot"]:
+            print(f"  #{remote['number']} head={remote['headRefOid']} base={remote['baseRefOid']}"
+                  f" review={remote.get('reviewDecision')} mergeable={remote.get('mergeable')}"
+                  f" draft={remote.get('isDraft')} queue=clear")
+            for check in remote.get("statusCheckRollup") or []:
+                name = check.get("name") or check.get("context") or "check"
+                print(f"    {name}: {check.get('conclusion') or check.get('state') or 'UNKNOWN'}")
+    if isinstance(result.get("worktrees"), list):
+        print("Local worktrees:")
+        for worktree in result["worktrees"]:
+            status = ("dirty" if worktree["dirty"] else "clean") if worktree["dirty"] is not None else "unknown"
+            print(f"  {worktree['path']} ({worktree.get('branch') or 'detached'}): {status}")
+    for branch, rules in result.get("branch_rules", {}).items():
+        print(f"  Rules for {branch}: protected={result.get('branch_protection', {}).get(branch)}, "
+              + ", ".join(rule.get("type", "unknown") for rule in rules))
+    if result.get("worktree_status"):
+        print("Current worktree has changes; see JSON plan.")
+    print("Survivors:")
+    for entry in result["after"]:
+        print(f"  #{entry['number']} {entry['branch']} -> {entry['base']}")
+    for entry in result["retarget"]:
+        print(f"Retarget #{entry['number']} to {entry['base']}")
+    for entry in result["repairs"]:
+        print(f"Inspect ancestry for #{entry['number']} ({entry['branch']})")
+    for warning in result.get("warnings", []):
+        print(f"Warning: {warning}")
+    for refusal in result.get("refusals", []):
+        print(f"Refusal: {refusal}")
+    print("Read-only plan; no changes made.")
+
+
+def build_preflight(stack, repo, selected, method=None, run=command):
+    result = validate_snapshot(stack, repo, selected, repo["open_prs"])
+    result["default_branch"] = repo["defaultBranchRef"]["name"]
+    if method is not None:
+        result = inspect_constraints(repo["nameWithOwner"], result, method, run=run)
+    result["remote_snapshot"] = [b["remote"] for b in stack["branches"]]
+    result["branch_ref_snapshot"] = repo["branch_ref_snapshot"]
+    result["refusals"].extend(repo["stale_bases"])
+    result["worktrees"] = repo["worktrees"]
+    result["worktree_status"] = repo["worktree_status"]
+    if isinstance(repo["worktrees"], list):
+        affected = {p["headRefName"] for p in result["remote_snapshot"]}
+        affected.update(p["baseRefName"] for p in result["remote_snapshot"])
+        result["refusals"].extend(worktree_refusals(repo["worktrees"], affected,
+                                                     repo["defaultBranchRef"]["name"],
+                                                     rewrites=method is not None))
+    result["repository"] = repo["nameWithOwner"]
+    result["stack_number"] = stack["number"]
+    result["default_branch"] = repo["defaultBranchRef"]["name"]
+    if method is not None:
+        result["publication_fence"] = "required; no live provider configured"
+        result["warnings"].append("Live mutation requires an independently enforced publication fence")
+    else:
+        result["warnings"].append("Verify covers topology, commit continuity and worktrees only; "
+                                  "approvals, checks, holds and patches were not evaluated")
+    return result
+
+
+def make_receipt_path(repository_path):
+    common = Path(git_at(repository_path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    transaction_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S").lower() + "-" + uuid4().hex
+    return common / "howdy" / "stack-transactions" / (transaction_id + ".json"), transaction_id
+
+
+def execute_plan(result, receipt_path, transaction_id, repository_path, repair_authorized,
+                 run=command, resume=False, fence=None):
+    """Execute the captured plan with per-stage snapshots and isolated adapters."""
+    require_publication_fence(fence, result["repository"])
+    def capture(number, stack_number):
+        stack, repo = snapshot(stack_number, number, allow_ungrouped=stack_number is None, run=run)
+        return build_preflight(stack, repo, [number], result["merge_method"], run=run)
+
+    def adapter(index, stage):
+        return SingleExtractionAdapter(repository_path, result["repository"],
+                                       f"{transaction_id}-{index:03d}", run=run, fence=fence)
+    return run_staged_transaction(result, capture, adapter, receipt_path,
+                                  authorized=True, repair_authorized=repair_authorized, resume=resume)
+
+
+def preflight_exit_code(result):
+    refusals = result.get("refusals", [])
+    if not refusals:
+        return 0
+    return 1 if set(refusals) <= set(result.get("check_failures", [])) else 4
+
+
+def actions_error(message):
+    if os.environ.get("GITHUB_ACTIONS", "").casefold() == "true":
+        escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error::{escaped}", file=sys.stderr)
+
+
+def report_error(operation, code, message, as_json=False, result=None):
+    print(f"stack: {message}", file=sys.stderr)
+    actions_error(message)
+    if as_json:
+        payload = dict(result or {"schema_version": 1, "operation": "stack." + operation,
+                                  "refusals": [], "warnings": [], "receipt": None})
+        payload["exit_code"] = code
+        payload["error"] = message
+        print(json.dumps(payload, indent=2))
+    return code
+
+
+def authorize_execution(result, yes, repair_branches, quiet=False):
+    if result["refusals"]:
+        if preflight_exit_code(result) == 1:
+            raise CheckFailure("Preflight checks did not pass")
+        raise Refusal("Preflight contains unresolved refusals")
+    if any(stage["possible_repairs"] for stage in result.get("stages", [])) and not repair_branches:
+        raise Refusal("Run a dry-run and explicitly authorize repairs with --repair-branches")
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        raise Refusal("Noninteractive execution requires --yes after reviewing the plan")
+    answer = input("Execute only the planned PR merges and repairs? Type yes to continue: ")
+    if answer.strip().casefold() != "yes":
+        raise Refusal("Transaction was not authorized")
+
+
+def json_requested(argv):
+    return ("--format=json" in argv or "--plan=json" in argv or
+            any(a in {"--format", "--plan"} and b == "json" for a, b in zip(argv, argv[1:])) or
+            bool(argv and argv[0] == "recover"))
+
+
+class StackArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        if json_requested(sys.argv[1:]):
+            raise InvalidConfiguration("Invalid command arguments; see --help")
+        super().error(message)
+
+
+def main(fence=None):
+    parser = StackArgumentParser()
+    sub = parser.add_subparsers(dest="operation", required=True)
+    merge = sub.add_parser("merge")
+    group = merge.add_mutually_exclusive_group(required=True)
+    group.add_argument("--only", type=int, nargs="+")
+    group.add_argument("--through", type=int)
+    group.add_argument("--from", dest="start", type=int)
+    merge.add_argument("--to", dest="end", type=int)
+    merge.add_argument("--dry-run", action="store_true")
+    merge.add_argument("--plan", choices=["json"])
+    merge.add_argument("--format", choices=["human", "json"], default="human")
+    merge.add_argument("--quiet", action="store_true")
+    merge.add_argument("--stack-number", type=int)
+    merge.add_argument("--merge-method", choices=["merge", "squash", "rebase"], default="squash")
+    merge.add_argument("--yes", action="store_true")
+    merge.add_argument("--repair-branches", action="store_true")
+    verify = sub.add_parser("verify")
+    verify.add_argument("--stack-number", type=int)
+    verify.add_argument("--format", choices=["human", "json"], default="human")
+    verify.add_argument("--quiet", action="store_true")
+    recover = sub.add_parser("recover")
+    recover.add_argument("receipt")
+    recovery_action = recover.add_mutually_exclusive_group()
+    recovery_action.add_argument("--resume", action="store_true")
+    recovery_action.add_argument("--relink", action="store_true")
+    recover.add_argument("--yes", action="store_true")
+    recover.add_argument("--repair-branches", action="store_true")
+    try:
+        args = parser.parse_args()
+    except InvalidConfiguration as exc:
+        operation = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in {"merge", "verify", "recover"} else "unknown"
+        return report_error(operation, 2, str(exc), as_json=True)
+    as_json = getattr(args, "format", None) == "json" or getattr(args, "plan", None) == "json" or args.operation == "recover"
+    result = None
+    try:
+        if args.operation == "recover":
+            with open(args.receipt, encoding="utf-8") as f:
+                receipt = json.load(f)
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("plan"), dict):
+                raise InvalidConfiguration("Receipt is not a stack transaction receipt")
+            if not (args.resume or args.relink):
+                print(json.dumps(recovery_plan(receipt, args.receipt), indent=2))
+                return 0
+            if args.resume and receipt.get("operation") != "stack.staged_merge":
+                raise Refusal("Resume requires a staged parent receipt")
+            result = receipt["plan"]
+            repository_path = Path(command("git", "rev-parse", "--show-toplevel"))
+            common = Path(git_at(repository_path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            receipt_path = Path(args.receipt).resolve()
+            if receipt_path.parent != (common / "howdy" / "stack-transactions").resolve():
+                raise Refusal("Receipt is outside this repository's transaction directory")
+            check_origin(repository_path, result["repository"])
+            if args.relink:
+                if not args.yes:
+                    raise Refusal("Relink recovery requires --yes after reviewing the receipt")
+                recovered = recover_relink(receipt, receipt_path, repository_path, authorized=True, fence=fence)
+                print(json.dumps(recovered, indent=2))
+                return 0
+            with redirect_stdout(sys.stderr):
+                print_plan(result)
+                authorize_execution(result, args.yes, args.repair_branches)
+            resumed = execute_plan(result, receipt_path, receipt_path.stem, repository_path,
+                                   args.repair_branches, resume=True, fence=fence)
+            print(json.dumps(resumed, indent=2))
+            return 0
+        anchor = None
+        if args.operation == "merge":
+            if (args.start is None) != (args.end is None):
+                raise InvalidConfiguration("--from and --to must be supplied together")
+            anchor = args.only[0] if args.only else args.through or args.start
+        stack, repo = snapshot(args.stack_number, anchor)
+        numbers = [(b.get("pr") or {}).get("number") for b in stack["branches"]]
+        method = None
+        if args.operation == "verify":
+            selected = []
+        else:
+            selected = select(numbers, args.only, args.through, args.start, args.end)
+            method = args.merge_method
+        result = build_preflight(stack, repo, selected, method)
+        if args.operation == "verify" or args.dry_run or args.plan:
+            code = preflight_exit_code(result)
+            result["exit_code"] = code
+            print_plan(result, as_json=as_json, quiet=args.quiet)
+            if code:
+                actions_error("Stack preflight refused; inspect the plan")
+            return code
+        # Plan first, then obtain explicit authorization before creating a receipt or touching Git.
+        with redirect_stdout(sys.stderr):
+            print_plan(result, quiet=args.quiet and args.yes)
+            authorize_execution(result, args.yes, args.repair_branches)
+        require_publication_fence(fence, result["repository"])
+        repository_path = Path(command("git", "rev-parse", "--show-toplevel"))
+        receipt_path, transaction_id = make_receipt_path(repository_path)
+        result["receipt"] = str(receipt_path)
+        try:
+            receipt = execute_plan(result, receipt_path, transaction_id, repository_path,
+                                   args.repair_branches, fence=fence)
+        except Refusal as exc:
+            diagnostic = str(exc) if isinstance(exc, Interrupted) else "Transaction stopped"
+            return report_error(args.operation, 1, f"{diagnostic}. Inspect receipt: {receipt_path}",
+                                as_json, result)
+        if as_json:
+            print(json.dumps(receipt, indent=2))
+        elif not args.quiet:
+            print("Merged: " + ", ".join(f"#{n}" for n in receipt["merged"]))
+            print(f"Verified receipt: {receipt_path}")
+        return 0
+    except Refusal as exc:
+        return report_error(args.operation, exc.exit_code, str(exc), as_json, result)
+    except (ValueError, KeyError, OSError, TypeError, AttributeError):
+        # Raw subprocess/remote payload errors may include sensitive data.
+        return report_error(args.operation, 2, "Invalid or unreadable configuration or snapshot", as_json, result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
