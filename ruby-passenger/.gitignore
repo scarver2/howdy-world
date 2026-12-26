@@ -1,0 +1,6 @@
+# ruby-passenger/.gitignore
+
+.bundle/
+vendor/bundle/
+passenger.*.log
+passenger.*.pid*

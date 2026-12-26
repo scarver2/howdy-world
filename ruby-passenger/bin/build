@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# ruby-passenger/bin/build
+
+source "$(dirname "$0")/_lib.sh"
+banner
+require_command docker
+exec docker compose build "$@"

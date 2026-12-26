@@ -52,3 +52,17 @@ ruby-webrick              656.6636     0.0304       in           0
 rust-leptos               3652.2848    0.0055       in           0
 zig                       4884.5022    0.0041       in           0
 ```
+
+### Ruby Passenger (2026-12-26)
+
+A separate `bin/benchmark` run at `feature/ruby-passenger-149@927a069`, with only these three Ruby
+endpoints and the proxy running in local Docker on an Apple M5 Max (concurrency 20, 5s each). Compare
+these rows with each other, not with the table above, which was measured on a different setup.
+
+```text
+Endpoint                  Req/sec      Avg(ms)      P95(ms)      Errors
+--------                  --------     -------      -------      ------
+ruby-falcon               16085.5612   1.2          2.1          0
+ruby-passenger            22782.7503   0.9          1.3          0
+ruby-webrick              4548.4592    4.4          5.7          0
+```
