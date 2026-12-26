@@ -54,11 +54,12 @@ zig                       4884.5022    0.0041       in           0
 A separate `bin/benchmark` run at `feature/ruby-passenger-149@bbaf5ac`, with only these three Ruby
 endpoints and the proxy running in local Docker on an Apple M5 Max (concurrency 20, 5s each). Compare
 these rows with each other, not with the table above, which was measured on a different setup.
+The script does not currently report P95 or HTTP errors correctly, so both are marked unavailable.
 
 ```text
-Endpoint                  Req/sec      Avg(ms)      P95(ms)      Errors
+Endpoint                  Req/sec      Avg(s)       P95          Errors
 --------                  --------     -------      -------      ------
-ruby-falcon               17144.3821   0.0012       in           0
-ruby-passenger            23057.8071   0.0009       in           0
-ruby-webrick              4595.3445    0.0043       in           0
+ruby-falcon               17144.3821   0.0012       n/a          n/a
+ruby-passenger            23057.8071   0.0009       n/a          n/a
+ruby-webrick              4595.3445    0.0043       n/a          n/a
 ```
