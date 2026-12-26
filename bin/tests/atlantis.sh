@@ -33,8 +33,12 @@ case "$*" in
     [[ "${MOCK_BUILDX:-ok}" != fail ]] || exit 1
     printf 'Name:          %s\nDriver:        %s\nLast Activity: 2026-12-20\n\nNodes:\nName:             %s\nEndpoint:         %s\n' \
       "${MOCK_BUILDX_NAME:-atlantis}" "${MOCK_BUILDX_DRIVER:-docker}" "${MOCK_BUILDX_NAME:-atlantis}" "${MOCK_BUILDX_ENDPOINT:-atlantis}" ;;
-  *' build '*) exit "${MOCK_BUILD_STATUS:-0}" ;;
-  *' config --services') printf '%s\n' infrastructure_proxy_nginx dashboard python-fastapi ruby-webrick ;;
+  *' build '*)
+    [[ -z "${MOCK_BUILD_FAILS:-}" || " $* " != *" $MOCK_BUILD_FAILS "* ]] || exit 1
+    exit "${MOCK_BUILD_STATUS:-0}" ;;
+  *' config --services')
+    [[ "${MOCK_SERVICES-}" != fail ]] || exit 1
+    printf '%s\n' ${MOCK_SERVICES-infrastructure_proxy_nginx dashboard python-fastapi ruby-webrick} ;;
   *' ps --status running --services')
     for svc in ${MOCK_RUNNING-infrastructure_proxy_nginx dashboard}; do echo "$svc"; done ;;
   *' port infrastructure_proxy_nginx 80')
@@ -111,6 +115,27 @@ if env MOCK_BUILD_STATUS=1 "$ROOT_DIR/bin/atlantis" up ruby-webrick > "$TMP/out"
 grep -Fq -- "$FIXED build ruby-webrick" "$CALLS" || fail 'up did not try the build'
 
 if grep -Fq ' up -d ' "$CALLS"; then fail 'up started containers after a failed build'; fi
+
+# Builds run a few services at a time: one Compose call for the whole stack opens
+# more SSH connections than the server accepts. up still starts everything once.
+MANY='s1 s2 s3 s4 s5'
+MOCK_SERVICES="$MANY" run up
+[[ "$(grep -F -- "$FIXED build" "$CALLS")" == "|||$FIXED build s1 s2
+|||$FIXED build s3 s4
+|||$FIXED build s5" ]] || { cat "$CALLS" >&2; fail 'up: expected the full stack built in batches of two'; }
+[[ "$(grep -Fc -- "$FIXED up" "$CALLS")" == 1 ]] || fail 'up: expected one start'
+called "$FIXED up -d --no-build"
+MOCK_SERVICES="$MANY" run build s1 s2 s3
+called "$FIXED build s1 s2"
+called "$FIXED build s3"
+# A failed batch stops the later ones, and starts nothing.
+if MOCK_SERVICES="$MANY" MOCK_BUILD_FAILS=s3 run up; then fail 'up passed after a failed batch'; fi
+if grep -Fq -- "$FIXED build s5" "$CALLS" || grep -Fq ' up -d ' "$CALLS"; then fail 'a failed batch did not stop up'; fi
+# A failed or empty service lookup builds and starts nothing.
+for services in fail ''; do
+  if MOCK_SERVICES="$services" run up; then fail "up passed with service lookup '$services'"; fi
+  if grep -Eq -- "howdy-world .* (build|up)( |\$)" "$CALLS"; then fail "up went on with service lookup '$services'"; fi
+done
 
 # buildx's current builder for the context must be the context's own docker
 # builder; anything else, or no answer, refuses before building.

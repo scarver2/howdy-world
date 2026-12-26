@@ -136,13 +136,34 @@ check_services() {
   done
 }
 
+# Compose builds every service it is given at once. One build call opens about five
+# SSH connections to Atlantis plus one per service, and the SSH server drops
+# connections past its limit on unauthenticated sessions (OpenSSH's MaxStartups
+# starts dropping at 10 by default). Building the whole stack in one call fails, and
+# four at a time still failed now and then. A failed batch stops the rest.
+BUILD_BATCH=2
+build_services() {
+  local services=("$@") i
+  if (( ${#services[@]} == 0 )); then
+    # Not a pipeline or process substitution: a failed lookup must stop here.
+    local known
+    known="$(compose config --services)" || return 1
+    [[ -n "$known" ]] || { echo 'No services to build.' >&2; return 1; }
+    # shellcheck disable=SC2206 # service names hold no spaces or glob characters
+    services=($known)
+  fi
+  for (( i = 0; i < ${#services[@]}; i += BUILD_BATCH )); do
+    compose build "${services[@]:i:BUILD_BATCH}" || return 1
+  done
+}
+
 case "$op" in
   info) printf '%s\n' "$daemon" ;;
   config) compose config --quiet ;;
-  build) check_services "$@"; check_builder; compose build "$@" ;;
+  build) check_services "$@"; check_builder; build_services "$@" ;;
   # Build (after the builder check), then start without building; a failed
   # build stops here.
-  up) check_services "$@"; check_builder; compose build "$@" && compose up -d --no-build "$@" ;;
+  up) check_services "$@"; check_builder; build_services "$@" && compose up -d --no-build "$@" ;;
   ps) compose ps ;;
   logs) check_services "$@"; compose logs --tail=200 "$@" ;;
   # compose.yml fixes container names, so this stack is one per daemon and down
