@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# ruby-passenger/bin/run
+
+source "$(dirname "$0")/_lib.sh"
+if declare -F banner >/dev/null; then banner; fi
+exec bundle exec passenger start --address "${HOST:-127.0.0.1}" --port "${PORT:-3000}" "$ENDPOINT_DIR"
