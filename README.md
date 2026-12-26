@@ -1,4 +1,4 @@
-![Howdy World](https://raw.githubusercontent.com/scarver2/howdy-world/master/_dashboard/www/assets/howdy-world.png)
+![Howdy World](./_dashboard/www/assets/howdy-world.png)
 
 # Howdy World
 
@@ -57,7 +57,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
 
 ### Supported Servers, Languages and Frameworks.
 
-* [.NET](./dotnet)
+* .NET
     * [ASP.NET](./dotnet-aspnet)
 * [Astro](./astro)
 * [Caddy](./caddy)
@@ -68,6 +68,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [Bandit](./elixir-bandit)
     * [Phoenix](./elixir-phoenix)
 * [Go](./go)
+    * [Fiber](./go-fiber)
 * Java
     * [Spring Boot](./java-spring-boot)
 * [JavaScript](./javascript)
@@ -76,11 +77,11 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [React](./javascript-react)
     * [Stimulus](./javascript-stimulus)
     * [Vue](./javascript-vue)
-* [NGINX](./nginx) (static HTML file)
+* [NGINX](./_infrastructure/proxy/nginx) (static HTML file)
 * [Odin](./odin)
     * [Odin HTTP](./odin-http) (not working)
 * [PHP](./php)
-* [Python](./python)
+* Python
     * [FastAPI](./python-fastapi)
 * Ruby
     * [Falcon](./ruby-falcon)
@@ -88,12 +89,11 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [Kino](./ruby-kino)
     * [Rage](./ruby-rage)
     * [Ruby on Rails](./ruby-on-rails)
-    * [Sinatra](./ruby-sinatra)
     * [WEBrick](./ruby-webrick)
-* [Rust](./rust)
+* Rust
     * [Leptos](./rust-leptos)
 * [Zig](./zig)
 
 &copy;2026 [Stan Carver II](http://stancarver.com)
 
-![Made in Texas](https://raw.githubusercontent.com/scarver2/howdy-world/master/_dashboard/www/assets/made-in-texas.png)
+![Made in Texas](./_dashboard/www/assets/made-in-texas.png)
