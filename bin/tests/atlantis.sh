@@ -75,7 +75,7 @@ export PATH="$TMP/bin:$PATH" CALLS="$TMP/calls" \
 mkdir -p "$DOCKER_CONFIG"
 unset HOWDY_ATLANTIS_HTTP_PORT
 
-FIXED="--context atlantis compose -p howdy-world -f $ROOT_DIR/compose.yml -f $ROOT_DIR/compose.atlantis.yml"
+FIXED="--context atlantis compose --parallel 4 -p howdy-world -f $ROOT_DIR/compose.yml -f $ROOT_DIR/compose.atlantis.yml"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 run() { : > "$CALLS"; "$ROOT_DIR/bin/atlantis" "$@" > "$TMP/out" 2> "$TMP/error"; }
 called() { grep -Fqx -- "|||$1" "$CALLS" || { cat "$CALLS" >&2; fail "expected call: $1"; }; }

@@ -106,8 +106,13 @@ if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && (BASH_REMATCH[2] < 24 || (
   exit 1
 fi
 
+# Compose opens one SSH connection to Atlantis per container or image it works on,
+# about 20 at once for the full stack. The SSH server drops connections past its
+# limit on unauthenticated sessions (OpenSSH's MaxStartups starts dropping at 10 by
+# default), and the operation then fails partway. Cap every Compose call.
+MAX_PARALLEL=4
 compose() {
-  docker --context atlantis compose -p "$PROJECT" \
+  docker --context atlantis compose --parallel "$MAX_PARALLEL" -p "$PROJECT" \
     -f "$ROOT_DIR/compose.yml" -f "$ROOT_DIR/compose.atlantis.yml" "$@"
 }
 
@@ -136,11 +141,8 @@ check_services() {
   done
 }
 
-# Compose builds every service it is given at once. One build call opens about five
-# SSH connections to Atlantis plus one per service, and the SSH server drops
-# connections past its limit on unauthenticated sessions (OpenSSH's MaxStartups
-# starts dropping at 10 by default). Building the whole stack in one call fails, and
-# four at a time still failed now and then. A failed batch stops the rest.
+# --parallel does not cap builds: a build call opens about five connections plus
+# one per service. Build two services at a time; a failed batch stops the rest.
 BUILD_BATCH=2
 build_services() {
   local services=("$@") i
