@@ -115,6 +115,7 @@
 - [ ] Rust
   - [ ] Axum
   - [x] Leptos
+  - [x] Topcoat
 - [ ] Shell
   - [ ] Bash
 - [ ] Swift
@@ -496,6 +497,7 @@ TODO: conform and merge this list below into the above
 - [x] Ruby Passenger
 - [x] WEBrick
 - [x] Rust Leptos
+- [x] Rust Topcoat
 - [x] Zig
 
 ## Pending / Planned
