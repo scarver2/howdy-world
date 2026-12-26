@@ -87,6 +87,23 @@ class AssetTests(unittest.TestCase):
                 self.check("<script src='app.js'></script>", response)
 
 
+    def test_only_http_200_is_accepted(self):
+        def opener(status):
+            response = mock.MagicMock(status=status)
+            response.__enter__.return_value = response
+            response.headers.get_content_type.return_value = "text/javascript"
+            response.read.return_value = b"x"
+            return mock.Mock(open=mock.Mock(return_value=response))
+
+        page = smoke.parse("<script src='app.js'></script>")
+        with mock.patch.object(smoke, "build_opener", return_value=opener(200)):
+            smoke.check_assets(page, URL)
+        for status in (201, 203, 204, 206):
+            with mock.patch.object(smoke, "build_opener", return_value=opener(status)):
+                with self.assertRaisesRegex(SystemExit, f"did not load: .*HTTP {status}"):
+                    smoke.check_assets(page, URL)
+
+
 class RenderTests(unittest.TestCase):
     """Runs a stand-in browser, so the evidence is checked without Chrome."""
 

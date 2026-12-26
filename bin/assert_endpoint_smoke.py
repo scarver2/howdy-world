@@ -72,6 +72,9 @@ class NoRedirect(HTTPRedirectHandler):
 def fetch(url):
     """Return (content type, body) for a 200; a redirect or any other status raises."""
     with build_opener(NoRedirect).open(url, timeout=10) as response:
+        # urllib raises for 3xx (not followed), 4xx and 5xx, but accepts any 2xx.
+        if response.status != 200:
+            raise URLError(f"HTTP {response.status}, expected 200")
         return response.headers.get_content_type(), response.read()
 
 
