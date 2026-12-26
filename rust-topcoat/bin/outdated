@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# rust-topcoat/bin/outdated
+
+source "$(dirname "$0")/_lib.sh"
+cargo update --dry-run

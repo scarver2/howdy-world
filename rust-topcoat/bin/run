@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# rust-topcoat/bin/run
+
+source "$(dirname "$0")/_lib.sh"
+export HOST="${HOST:-127.0.0.1}"
+exec cargo run --locked "$@"

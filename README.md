@@ -92,6 +92,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
     * [WEBrick](./ruby-webrick)
 * Rust
     * [Leptos](./rust-leptos)
+    * [Topcoat](./rust-topcoat)
 * [Zig](./zig)
 
 &copy;2026 [Stan Carver II](http://stancarver.com)

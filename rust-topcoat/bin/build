@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# rust-topcoat/bin/build
+
+source "$(dirname "$0")/_lib.sh"
+exec cargo build --release --locked "$@"

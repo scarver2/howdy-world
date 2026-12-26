@@ -495,6 +495,8 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
     if not publication_repository:
         raise Refusal("Repository identity is required for the publication fence")
     require_publication_fence(fence, publication_repository)
+    # A fence for one repository must never authorize an origin for another.
+    check_origin(repository, publication_repository)
     if branch in {"main", "master"} or branch == new_base_branch:
         raise Refusal("Refusing to rewrite trunk or replacement base")
     remote_head = remote_branch_head(repository, branch)
@@ -518,13 +520,16 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
             result_head = git_at(worktree, "rev-parse", "HEAD")
             verification = verify_surviving_patch(old_base, old_head, new_base,
                                                   result_head, worktree)
+            # Worktree-specific Git configuration may differ from the caller's.
+            check_origin(worktree, publication_repository)
             if (remote_branch_head(worktree, branch) != old_head
                     or remote_branch_head(worktree, new_base_branch) != new_base):
                 raise Refusal("Remote head or replacement base changed during repair")
             if on_push_intent is not None:
                 on_push_intent(result_head)
             # An intent may take time to persist. Recheck the independently
-            # enforced fence immediately before any branch publication.
+            # enforced fence and effective push destinations before publication.
+            check_origin(worktree, publication_repository)
             require_publication_fence(fence, publication_repository)
             git_at(worktree, *proposal["push_command"][1:])
             if on_push_confirmed is not None:

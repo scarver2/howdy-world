@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("stack", pathlib.Path(__file__).parents[1] / "stack.py")
 stack = importlib.util.module_from_spec(spec)
@@ -25,6 +26,20 @@ class FixtureFence:
 
     def assert_held(self, repository):
         return self.held and repository == "example/repo"
+
+
+def allow_fixture_origin(test, origin):
+    """Allow only the fixture's own bare repository, never another destination."""
+    def check(path, repository):
+        if repository != "example/repo":
+            raise stack.Refusal("Fixture repository identity differs")
+        for arguments in (("remote", "get-url", "--all", "origin"),
+                          ("remote", "get-url", "--push", "--all", "origin")):
+            if stack.git_at(path, *arguments).splitlines() != [str(origin)]:
+                raise stack.Refusal("Fixture origin has a destination outside the inspected repository")
+    guard = patch.object(stack, "check_origin", side_effect=check)
+    guard.start()
+    test.addCleanup(guard.stop)
 
 
 class PlannerTests(unittest.TestCase):
@@ -462,6 +477,7 @@ class GuardedRepairIntegrationTests(unittest.TestCase):
             git("commit", "-m", "new base")
             new_base = git("rev-parse", "HEAD")
             git("push", "origin", "main", "descendant")
+            allow_fixture_origin(self, origin)
             backup = "refs/howdy/backups/test/descendant"
             with self.assertRaises(stack.Refusal):
                 stack.repair_branch(repo, "descendant", old_base, old_head, "main",
@@ -482,7 +498,7 @@ class GuardedRepairIntegrationTests(unittest.TestCase):
             self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
 
 class WorktreeAndConflictTests(unittest.TestCase):
-    def fixture(self, directory, conflict=False):
+    def fixture(self, directory, conflict=False, allow_local_origin=True):
         root = pathlib.Path(directory)
         repo = root / "repo"
         origin = root / "origin.git"
@@ -511,6 +527,8 @@ class WorktreeAndConflictTests(unittest.TestCase):
             git("commit", "--allow-empty", "-m", "replacement")
         new_base = git("rev-parse", "HEAD")
         git("push", "origin", "main", "feature")
+        if allow_local_origin:
+            allow_fixture_origin(self, origin)
         return repo, old_base, old_head, new_base
 
     def test_inventory_and_dirty_linked_worktree_preflight(self):
@@ -572,6 +590,41 @@ class WorktreeAndConflictTests(unittest.TestCase):
             self.assertEqual(len(intents), 1)
             self.assertEqual(confirmations, [])
             self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
+            self.assertEqual(len(stack.worktree_inventory(repo)), 1)
+
+    def test_direct_repair_refuses_origin_outside_fenced_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory, allow_local_origin=False)
+            with self.assertRaisesRegex(stack.Refusal, "destination outside"):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    "refs/howdy/backups/test/wrong-origin", authorized=True,
+                                    fence=FixtureFence(), publication_repository="example/repo")
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "for-each-ref", "refs/howdy/backups"), "")
+
+    def test_repair_refuses_added_push_destination_after_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            origin = pathlib.Path(directory) / "origin.git"
+            other = pathlib.Path(directory) / "other.git"
+            subprocess.run(["git", "clone", "--bare", str(origin), str(other)],
+                           check=True, capture_output=True)
+            ref = "refs/howdy/backups/test/changed-origin"
+            intents, confirmations = [], []
+            def add_destination(new_head):
+                intents.append(new_head)
+                stack.git_at(repo, "remote", "set-url", "--add", "--push", "origin", str(origin))
+                stack.git_at(repo, "remote", "set-url", "--add", "--push", "origin", str(other))
+            with self.assertRaisesRegex(stack.Refusal, "destination outside"):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True, on_push_intent=add_destination,
+                                    on_push_confirmed=confirmations.append,
+                                    fence=FixtureFence(), publication_repository="example/repo")
+            self.assertEqual(len(intents), 1)
+            self.assertEqual(confirmations, [])
+            self.assertEqual(stack.git_at(origin, "rev-parse", "refs/heads/feature"), old_head)
+            self.assertEqual(stack.git_at(other, "rev-parse", "refs/heads/feature"), old_head)
             self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
             self.assertEqual(len(stack.worktree_inventory(repo)), 1)
 
