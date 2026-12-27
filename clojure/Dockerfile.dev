@@ -9,4 +9,5 @@ RUN lein deps
 
 EXPOSE 3000
 
-CMD ["lein", "ring", "server"]
+# "server" also opens a browser, which fails in a container and stops it.
+CMD ["lein", "ring", "server-headless"]
