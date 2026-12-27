@@ -49,6 +49,7 @@ case "$*" in
       esac
     fi
     [[ -n "${BUILDX_CONFIG:-}" && "$BUILDX_CONFIG" != "$INHERITED_BUILDER_CONFIG" && -d "$BUILDX_CONFIG" ]] || exit 11
+    if [[ "${MOCK_REQUIRE_DEFAULT_TMPDIR:-0}" == 1 && -n "${TMPDIR+x}" ]]; then exit 16; fi
     [[ -z "$(ls -A "$BUILDX_CONFIG")" ]] || exit 12
     [[ "${COMPOSE_BAKE:-}" == false && "${COMPOSE_DISABLE_ENV_FILE:-}" == 1 && -z "${COMPOSE_ENV_FILES:-}${BUILDX_BAKE_FILE:-}${BUILDX_BAKE_FILE_SEPARATOR:-}" ]] || exit 13
     printf '%s\n' "$BUILDX_CONFIG" >> "$BUILDER_CONFIGS"
@@ -162,6 +163,9 @@ if grep -Eq -- '(^--host|^run |^image )' "$CALLS"; then
   echo "Remote context reached a daemon operation" >&2
   exit 1
 fi
+# Pin root fixtures against caller overrides; the mock uses these exact
+# Compose and log arguments. Do not change the caller shell environment.
+export COMPOSE_FILE=compose.yml TAIL_LINES=200
 # Actual root entrypoints must not take the ordinary compose path when a
 # remote context is selected. Aliases and restart inherit the same guard.
 for context in atlantis tcp missing; do
@@ -194,4 +198,34 @@ for expected in 'up -d' 'down --remove-orphans' 'logs --tail=200' 'config --serv
   grep -Fxq -- "--host unix:///tmp/docker.sock compose -f compose.yml $expected" "$CALLS"
 done
 if grep -Eq '^compose |^--host (ssh|tcp):' "$CALLS"; then exit 1; fi
+# Teardown and logs must still reach local Docker if TMPDIR is invalid;
+# the fallback must retain isolated builder state and clean it on exit.
+: > "$CALLS"
+before="$(wc -l < "$BUILDER_CONFIGS")"
+for entry in down logs; do
+  HOWDY_CI_DOCKER_CONTEXT=local TMPDIR="$TMP/no-such-directory" \
+    MOCK_REQUIRE_DEFAULT_TMPDIR=1 "$ROOT/bin/$entry" >/dev/null
+done
+[[ "$(wc -l < "$BUILDER_CONFIGS")" == "$((before + 2))" ]]
+while IFS= read -r path; do [[ ! -e "$path" ]]; done < "$BUILDER_CONFIGS"
+[[ -f "$INHERITED_BUILDER_CONFIG/selected-remote" ]]
+grep -Fxq -- '--host unix:///tmp/docker.sock compose -f compose.yml down --remove-orphans' "$CALLS"
+grep -Fxq -- '--host unix:///tmp/docker.sock compose -f compose.yml logs --tail=200' "$CALLS"
+# If neither temp allocation is possible, never fall back to an inherited
+# builder or call a daemon. Mock mktemp only; no real failure injection.
+mkdir -p "$TMP/failed-temp"
+cat > "$TMP/failed-temp/mktemp" <<'MOCK'
+#!/bin/bash
+printf 'mktemp failure\n' >> "$CALLS"
+exit 1
+MOCK
+chmod +x "$TMP/failed-temp/mktemp"
+: > "$CALLS"
+if out="$(PATH="$TMP/failed-temp:$PATH" TMPDIR="$TMP/no-such-directory" \
+  ci_local_docker "$endpoint" compose -f compose.yml down 2>&1)"; then
+  echo 'Accepted failed temporary state allocation' >&2; exit 1
+fi
+[[ "$out" == *'Unable to create disposable Buildx state.'* ]]
+[[ "$(wc -l < "$CALLS")" == 2 ]]
+[[ "$(sort -u "$CALLS")" == 'mktemp failure' ]]
 echo "PASS  local Docker and root lifecycle targeting (mock CLI)"

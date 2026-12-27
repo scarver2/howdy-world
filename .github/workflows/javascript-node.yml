@@ -4,12 +4,18 @@ on:
   pull_request:
     paths:
       - 'javascript-node/**'
-      - '_infrastructure/proxy/nginx/conf.d/javascript-node.conf'
+      - '_infrastructure/proxy/nginx/**'
+      - '_dashboard/**'
+      - 'compose.yml'
       - 'bin/benchmark'
       - 'bin/build'
       - 'bin/up'
       - 'bin/down'
       - 'bin/logs'
+      - 'bin/doctor'
+      - 'bin/start'
+      - 'bin/stop'
+      - 'bin/restart'
       - 'bin/atlantis'
       - 'bin/tests/atlantis.sh'
       - 'bin/tests/local_docker.sh'
@@ -158,6 +164,16 @@ jobs:
             docker compose -p howdy-node-root logs infrastructure_proxy_nginx dashboard
             exit 1
           fi
+      - name: Verify root logs and teardown with unavailable TMPDIR
+        run: |
+          set -euo pipefail
+          export HOWDY_CI_DOCKER_CONTEXT=default COMPOSE_PROJECT_NAME=howdy-node-root
+          export TMPDIR="$RUNNER_TEMP/howdy-missing-temp"
+          test ! -e "$TMPDIR"
+          TAIL_LINES=1 bin/logs
+          bin/down
+          unset TMPDIR
+          test -z "$(docker --context default ps -aq --filter label=com.docker.compose.project=howdy-node-root)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

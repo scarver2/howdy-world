@@ -62,7 +62,13 @@ ci_local_docker() (
   done
   require_command mktemp
   require_command rm
-  builder_config="$(mktemp -d)" || abort "Unable to create disposable Buildx state."
+  # If the caller's temp directory disappeared or is unwritable, preserve
+  # local builder isolation using the system default. Unset TMPDIR only in
+  # this subshell so Docker itself also has a usable temporary directory.
+  if ! builder_config="$(mktemp -d 2>/dev/null)"; then
+    unset TMPDIR
+    builder_config="$(mktemp -d)" || abort "Unable to create disposable Buildx state."
+  fi
   trap 'rm -rf -- "$builder_config"' EXIT
   # Empty values also prevent a Compose .env from reintroducing builder
   # routing. Disable default/alternate dotenv loading and Compose Bake here;
