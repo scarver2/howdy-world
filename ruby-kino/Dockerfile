@@ -3,7 +3,7 @@ FROM ruby:4.1.0-alpine
 
 WORKDIR /app
 
-RUN apk add --no-cache build-base
+RUN apk add --no-cache build-base cargo
 
 COPY Gemfile Gemfile.lock ./
 RUN bundle install
