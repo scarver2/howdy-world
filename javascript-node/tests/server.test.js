@@ -2,6 +2,9 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const net = require('node:net');
+const path = require('node:path');
 const { once } = require('node:events');
 const { after, before, test } = require('node:test');
 const { createHowdyServer } = require('../server.js');
@@ -66,4 +69,45 @@ test('unsupported methods return 405 and advertise allowed methods', async () =>
   assert.equal(response.status, 405);
   assert.equal(response.headers.get('allow'), 'GET, HEAD');
   assert.equal(await response.text(), 'Method Not Allowed\n');
+});
+
+test('CLI refuses an invalid port', () => {
+  const result = spawnSync(process.execPath, [path.join(__dirname, '../server.js')], {
+    env: { ...process.env, HOST: '127.0.0.1', PORT: '0' },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.equal(result.error, undefined);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /PORT must be an integer/);
+});
+
+test('CLI receives SIGTERM and exits cleanly', { timeout: 10000 }, async t => {
+  const reservation = net.createServer();
+  reservation.listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const port = reservation.address().port;
+  await new Promise((resolve, reject) => {
+    reservation.close(error => error ? reject(error) : resolve());
+  });
+  const child = spawn(process.execPath, [path.join(__dirname, '../server.js')], {
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+  const exited = once(child, 'exit');
+  const [ready] = await Promise.race([
+    once(child.stdout, 'data'),
+    exited.then(() => assert.fail('server exited before readiness')),
+  ]);
+  assert.match(ready.toString(), /Howdy from Node.js listening/);
+  const response = await fetch(`http://127.0.0.1:${port}/`);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /Howdy, World!/);
+  child.kill('SIGTERM');
+  const [code, signal] = await exited;
+  assert.equal(code, 0);
+  assert.equal(signal, null);
 });

@@ -49,9 +49,28 @@ if (require.main === module) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('PORT must be an integer between 1 and 65535');
   }
-  createHowdyServer().listen(port, host, () => {
+  const server = createHowdyServer();
+  server.listen(port, host, () => {
     console.log(`Howdy from Node.js listening on ${host}:${port}`);
   });
+
+  // An explicit signal handler allows the Node process to shut down cleanly
+  // even as PID 1 in a container. Bound the wait for active HTTP connections.
+  let stopping = false;
+  function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    const timer = setTimeout(() => server.closeAllConnections(), 5000).unref();
+    server.close(error => {
+      clearTimeout(timer);
+      if (error) {
+        console.error(error.message);
+        process.exitCode = 1;
+      }
+    });
+  }
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 module.exports = { createHowdyServer };

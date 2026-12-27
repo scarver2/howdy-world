@@ -36,7 +36,20 @@ jobs:
             local project="$1" file="$2" uid
             local -a compose=(docker compose -p "$project" -f "$file")
             "${compose[@]}" up -d --build
-            curl -fsS --retry 20 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:3035/ > "$RUNNER_TEMP/$project.html"
+            local ready=false code
+            for attempt in {1..30}; do
+              code="$(curl -sS --max-time 5 -o "$RUNNER_TEMP/$project.html" -w '%{http_code}' http://127.0.0.1:3035/)" || code=000
+              if [[ "$code" == 200 ]]; then
+                ready=true
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$ready" != true ]]; then
+              "${compose[@]}" logs javascript-node
+              echo "$project failed to become ready" >&2
+              exit 1
+            fi
             grep -Fxq '  <h1>Howdy, World!</h1>' "$RUNNER_TEMP/$project.html"
             grep -Fxq '  <title>Howdy from Node.js</title>' "$RUNNER_TEMP/$project.html"
             test "$("${compose[@]}" port javascript-node 3000)" = '127.0.0.1:3035'
@@ -53,7 +66,19 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -p howdy-node-root up -d --build javascript-node infrastructure_proxy_nginx dashboard
-          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1/javascript-node/ > "$RUNNER_TEMP/node-proxied.html"
+          ready=false
+          for attempt in {1..30}; do
+            code="$(curl -sS --max-time 5 -o "$RUNNER_TEMP/node-proxied.html" -w '%{http_code}' http://127.0.0.1/javascript-node/)" || code=000
+            if [[ "$code" == 200 ]]; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            docker compose -p howdy-node-root logs javascript-node infrastructure_proxy_nginx
+            exit 1
+          fi
           cmp "$RUNNER_TEMP/howdy-node-prod.html" "$RUNNER_TEMP/node-proxied.html"
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1/javascript-node)" = 301
 
@@ -69,6 +94,7 @@ jobs:
             printf 'Runner architecture: %s\n' "$(uname -m)"
             printf 'Image ID: %s\n' "$(docker compose -p howdy-node-root images -q javascript-node)"
             printf 'Node.js: %s\n' "$(docker compose -p howdy-node-root exec -T javascript-node node --version)"
+            printf 'hey: v0.1.5 (%s)\n' "$(go version)"
             PATH="$RUNNER_TEMP/howdy-tools:$PATH" BASE_URL=http://127.0.0.1 CONCURRENCY=20 DURATION=5s REQUESTS=0 \
               "$RUNNER_TEMP/howdy-node-bench/bin/benchmark"
           } | tee "$RUNNER_TEMP/benchmark.txt"
