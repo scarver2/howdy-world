@@ -15,10 +15,15 @@ on:
 permissions:
   contents: read
 
+# Do not let a superseded PR head consume a second full standalone matrix.
+concurrency:
+  group: standalone-acceptance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   inventory:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       files: ${{ steps.inventory.outputs.files }}
     steps:
@@ -35,7 +40,7 @@ jobs:
           echo "files=$files" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: standalone-inventory-amd64
+          name: standalone-inventory-amd64-${{ github.run_attempt }}
           path: ${{ runner.temp }}/standalone-inventory.json
           if-no-files-found: error
           retention-days: 7
@@ -62,7 +67,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: standalone-amd64-${{ strategy.job-index }}
+          name: standalone-amd64-${{ github.run_attempt }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/standalone/receipt.json
           if-no-files-found: error
           retention-days: 7
@@ -85,7 +90,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: standalone-summary-amd64
+          name: standalone-summary-amd64-${{ github.run_attempt }}
           path: ${{ runner.temp }}/standalone-evidence/summary.json
           if-no-files-found: warn
           retention-days: 7

@@ -16,11 +16,23 @@ runner's own interfaces when publishing a port, and verifies project-owned
 containers, networks and volumes are removed. Internal-only services are accessed
 through their isolated project bridge without publishing a host port.
 
-The inventory artifact records included files and every named exclusion. Per-file
-receipts contain exact PR and tested commit SHAs, service and port mappings, access
-and cleanup results, not full inspect output, host interface addresses, or environment
-values. A missing or failed receipt is not a pass. Download artifacts before the
-seven-day retention expires.
+The inventory artifact records included files, every named exclusion and an independent
+resolved case plan (project, service, target port and declared bindings) before any
+case starts. Per-file receipts contain run and attempt IDs, path-derived project,
+exact PR and tested commit SHAs, service and port mappings, access and cleanup
+results, not full inspect output, host interface addresses, or environment values.
+Reconciliation compares each receipt with its own case plan, so relabeled or stale
+receipts cannot count as successful cases. A missing or failed receipt is not a
+pass. Rerun the entire workflow rather than individual failed jobs: different
+attempts do not share evidence. Download artifacts before the seven-day retention
+expires.
+
+The [initial failed run evidence](STANDALONE_ACCEPTANCE_INITIAL.json) preserves the
+original sanitized inventory, summary and 46 per-file receipts with their verified
+archive digests and artifact IDs. It records 44/46 access successes, all 38 published
+port mappings loopback-only, eight internal-only services, and verified cleanup
+for every case. WEBrick and Topcoat failed at access; the historical evidence is
+not a final pass or an authorization to merge.
 
 The workflow uses an explicit local Unix socket and strips inherited Docker/Compose
 environment overrides. It is not a production or Atlantis acceptance workflow,

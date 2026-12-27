@@ -1,12 +1,15 @@
+#!/usr/bin/env python3
 # bin/tests/test_standalone_acceptance.py
 import copy
 import errno
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import sys
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +22,8 @@ SERVICE = "example"
 NETWORK = PROJECT + "_default"
 EXPECTED = {"3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "3030"}]}
 ENV = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
-       "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "GITHUB_RUN_ID": "1"}
+       "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "GITHUB_RUN_ID": "1",
+       "GITHUB_RUN_ATTEMPT": "1"}
 
 
 def config():
@@ -52,7 +56,8 @@ class InventoryTests(unittest.TestCase):
                "DOCKER_CONFIG": "/tmp/remote", "COMPOSE_FILE": "compose.atlantis.yml", "PATH": "/bin"}
         self.assertEqual(acceptance.hosted_env(env), {**ENV, "PATH": "/bin"})
         for key, value in [("RUNNER_ENVIRONMENT", "self-hosted"), ("RUNNER_ARCH", "ARM64"),
-                           ("GITHUB_ACTIONS", "false"), ("GITHUB_RUN_ID", "")]:
+                           ("GITHUB_ACTIONS", "false"), ("GITHUB_RUN_ID", ""),
+                           ("GITHUB_RUN_ATTEMPT", "0")]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 acceptance.hosted_env({**ENV, key: value})
 
@@ -133,17 +138,55 @@ class BindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(acceptance.heading(body, SERVICE, "http://127.0.0.1/", Path(tmp)),
                              "server-rendered")
+            # Existing root smoke contract allows the Topcoat cowboy suffix.
+            self.assertEqual(acceptance.heading("<title>Topcoat</title><h1>Howdy, World! 🤠</h1>",
+                                                "rust-topcoat", "http://127.0.0.1/", Path(tmp)),
+                             "server-rendered")
+            with patch.object(acceptance, "render", return_value="<h1>Other</h1>"):
+                with self.assertRaises(ValueError):
+                    acceptance.heading("<title>Other</title><h1>Other</h1>", SERVICE,
+                                       "http://127.0.0.1/", Path(tmp))
             with patch.object(acceptance, "render", return_value="<h1>Howdy, World!</h1>"):
                 self.assertEqual(acceptance.heading("<title>Example</title>", SERVICE,
                                                     "http://127.0.0.1/", Path(tmp)), "browser-rendered")
 
 
+    def test_actual_http_probe_requires_html_media_type_and_title(self):
+        class Handler(BaseHTTPRequestHandler):
+            content_type = "text/html; charset=utf-8"
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", self.content_type)
+                self.end_headers()
+                self.wfile.write(b"<title>Test</title><h1>Howdy, World!</h1>")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            url, route, body = acceptance.page_url("127.0.0.1", port, SERVICE, timeout=2)
+            self.assertEqual(route, "/")
+            self.assertIn("<h1>Howdy, World!</h1>", body)
+            Handler.content_type = "text/plain"
+            with patch.object(acceptance.time, "sleep", return_value=None):
+                with self.assertRaisesRegex(ValueError, "No successful HTML"):
+                    acceptance.page_url("127.0.0.1", port, SERVICE, timeout=0.1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
 class TransactionTests(unittest.TestCase):
-    def scenario(self, *, build_fails=False, cleanup_leaks=False):
+    def scenario(self, *, build_fails=False, cleanup_leaks=False, path="example/compose.yml"):
         calls = []
-        path = "example/compose.yml"
         source = "a" * 40
-        project = "howdy61-1-" + acceptance.hashlib.sha256(path.encode()).hexdigest()[:12]
+        project = acceptance.project_for(path, acceptance.run_identity(ENV))
         network = project + "_default"
         spec = config()
         spec["networks"]["default"]["name"] = network
@@ -216,16 +259,74 @@ class TransactionTests(unittest.TestCase):
         scope = {"included": ["example/compose.yml"], "excluded": {}}
         head = receipt["pr_head"]
         tested = receipt["tested_commit"]
-        manifest = dict(scope, pr_head=head, tested_commit=tested)
-        result = acceptance.reconcile(manifest, [receipt], scope, head, tested)
+        identity = acceptance.run_identity(ENV)
+        manifest = dict(scope, pr_head=head, tested_commit=tested, **identity,
+                        cases={receipt["path"]: {k: receipt[k] for k in
+                               ("project", "service", "internal_port", "configured_bindings")}})
+        result = acceptance.reconcile(manifest, [receipt], scope, head, tested, identity)
         self.assertEqual(result["passed"], 1)
-        self.assertEqual(acceptance.reconcile(manifest, [], scope, head, tested)["missing"],
+        self.assertEqual(acceptance.reconcile(manifest, [], scope, head, tested, identity)["missing"],
                          ["example/compose.yml"])
         stale = dict(receipt, tested_commit="b" * 40)
-        self.assertEqual(acceptance.reconcile(manifest, [stale], scope, head, tested)["failed"],
+        self.assertEqual(acceptance.reconcile(manifest, [stale], scope, head, tested, identity)["failed"],
                          ["example/compose.yml"])
         with self.assertRaises(ValueError):
-            acceptance.reconcile(manifest, [receipt, receipt], scope, head, tested)
+            acceptance.reconcile(manifest, [receipt, receipt], scope, head, tested, identity)
+        unsafe = {"3000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "3030"}]}
+        forged = dict(receipt, configured_bindings=unsafe, observed_bindings=unsafe)
+        self.assertEqual(acceptance.reconcile(manifest, [forged], scope, head, tested, identity)["failed"],
+                         ["example/compose.yml"])
+        for change in ({"service": "other"}, {"internal_port": 8080}, {"run_attempt": "2"},
+                       {"project": "howdy61-other"}):
+            invalid = dict(receipt, **change)
+            self.assertEqual(acceptance.reconcile(manifest, [invalid], scope, head, tested, identity)["failed"],
+                             ["example/compose.yml"])
+
+    def test_relabelled_receipt_fails_even_with_same_service_and_port(self):
+        first = self.scenario(path="example/compose.yml")
+        second = self.scenario(path="other/compose.yml")
+        scope = {"included": [first["path"], second["path"]], "excluded": {}}
+        identity = acceptance.run_identity(ENV)
+        head, tested = first["pr_head"], first["tested_commit"]
+        plan_keys = ("project", "service", "internal_port", "configured_bindings")
+        manifest = dict(scope, pr_head=head, tested_commit=tested, **identity,
+                        cases={r["path"]: {k: r[k] for k in plan_keys} for r in (first, second)})
+        self.assertEqual(acceptance.reconcile(manifest, [first, second], scope, head, tested, identity)["passed"], 2)
+        relabelled = dict(first, path=second["path"])
+        result = acceptance.reconcile(manifest, [first, relabelled], scope, head, tested, identity)
+        self.assertEqual(result["failed"], [second["path"]])
+        # Even a corrected path/project is not sufficient when plan service or port differs.
+        manifest["cases"][second["path"]]["service"] = "other-service"
+        relabelled["project"] = second["project"]
+        self.assertEqual(acceptance.reconcile(manifest, [first, relabelled], scope, head, tested, identity)["failed"],
+                         [second["path"]])
+        with self.assertRaises(ValueError):
+            acceptance.reconcile(manifest, [first, second], scope, head, tested,
+                                 dict(identity, run_attempt="2"))
+
+    def test_inventory_resolves_cases_without_build_or_start(self):
+        scopes = {"included": ["example/compose.yml", "other/compose.yml"], "excluded": {}}
+        identity = acceptance.run_identity(ENV)
+        calls = []
+        def fake_command(command, env, **kwargs):
+            calls.append(tuple(command))
+            self.assertEqual(tuple(command[:3]), acceptance.DOCKER)
+            if "info" in command:
+                return "x86_64"
+            self.assertIn("config", command)
+            spec = config()
+            project = command[command.index("-p") + 1]
+            spec["networks"]["default"]["name"] = project + "_default"
+            return json.dumps(spec)
+        with (patch.object(acceptance.Path, "is_socket", return_value=True),
+              patch.object(acceptance, "cmd", side_effect=fake_command)):
+            manifest = acceptance.planned_inventory(ENV, scopes)
+        self.assertEqual(manifest["run_attempt"], "1")
+        self.assertEqual(set(manifest["cases"]), set(scopes["included"]))
+        self.assertEqual(manifest["cases"]["other/compose.yml"]["project"],
+                         acceptance.project_for("other/compose.yml", identity))
+        self.assertEqual(manifest["cases"]["other/compose.yml"]["configured_bindings"], EXPECTED)
+        self.assertEqual(len(calls), 3)
 
 
 if __name__ == "__main__":

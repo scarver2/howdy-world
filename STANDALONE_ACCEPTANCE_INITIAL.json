@@ -1,0 +1,1954 @@
+{
+  "schema": 1,
+  "repository": "scarver2/howdy-world",
+  "run_id": 52057931554,
+  "disposition": "initial failed run; historical evidence only, not final acceptance",
+  "verification": "All 48 downloaded ZIP archive SHA-256 digests matched GitHub artifact metadata; 46 unique tracked case receipts match the inventory and exact source revision; each case has its original path-derived project and reported verified cleanup. All observed publications are loopback-only. Two access failures remain failed.",
+  "inventory": {
+    "id": 17955157875,
+    "name": "standalone-inventory-amd64",
+    "digest": "sha256:9a88b98b67a5dbc0d7828a0cc978e8f6dcc3c7acd1baeb4903fe2253f022377c",
+    "expires_at": "2027-01-03T04:39:30Z",
+    "entry": "standalone-inventory.json",
+    "record": {
+      "included": [
+        "_dashboard/compose.dev.yml",
+        "_dashboard/compose.yml",
+        "astro/compose.dev.yml",
+        "astro/compose.yml",
+        "caddy/compose.yml",
+        "clojure/compose.dev.yml",
+        "clojure/compose.yml",
+        "crystal-kemal/compose.dev.yml",
+        "crystal-kemal/compose.yml",
+        "dotnet-aspnet/compose.dev.yml",
+        "dotnet-aspnet/compose.yml",
+        "elixir-bandit/compose.yml",
+        "elixir-hologram/compose.yml",
+        "elixir-phoenix/compose.yml",
+        "go-fiber/compose.dev.yml",
+        "go-fiber/compose.yml",
+        "go/compose.yml",
+        "java-spring-boot/compose.yml",
+        "javascript-inertia/compose.yml",
+        "javascript-jquery/compose.dev.yml",
+        "javascript-jquery/compose.yml",
+        "javascript-react/compose.dev.yml",
+        "javascript-react/compose.yml",
+        "javascript-stimulus/compose.dev.yml",
+        "javascript-stimulus/compose.yml",
+        "javascript-vue/compose.dev.yml",
+        "javascript-vue/compose.yml",
+        "javascript/compose.dev.yml",
+        "javascript/compose.yml",
+        "odin/compose.yml",
+        "php/compose.dev.yml",
+        "php/compose.yml",
+        "python-fastapi/compose.yml",
+        "ruby-falcon/compose.yml",
+        "ruby-hanami/compose.yml",
+        "ruby-kino/compose.yml",
+        "ruby-on-rails/compose.yml",
+        "ruby-passenger/compose.yml",
+        "ruby-rage/compose.dev.yml",
+        "ruby-rage/compose.yml",
+        "ruby-roda/compose.yml",
+        "ruby-webrick/compose.yml",
+        "rust-leptos/compose.dev.yml",
+        "rust-leptos/compose.yml",
+        "rust-topcoat/compose.yml",
+        "zig/compose.yml"
+      ],
+      "excluded": {
+        "bin/templates/compose_service.yml": "service template",
+        "bin/templates/generic/compose.dev.yml": "scaffold template",
+        "bin/templates/generic/compose.yml": "scaffold template",
+        "compose.atlantis.yml": "live LAN overlay; never executed",
+        "compose.yml": "root stack; covered by endpoint container smoke",
+        "odin-http/compose.yml": "documented unsupported build; not executed"
+      },
+      "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+      "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7"
+    }
+  },
+  "summary": {
+    "id": 17955049946,
+    "name": "standalone-summary-amd64",
+    "digest": "sha256:1ffe7db74d291d1ae24bfce0bd7950389c90167a5f9917edd8067eada590f554",
+    "expires_at": "2027-01-03T04:54:31Z",
+    "entry": "summary.json",
+    "record": {
+      "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+      "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+      "expected": 46,
+      "passed": 44,
+      "missing": [],
+      "failed": [
+        "ruby-webrick/compose.yml",
+        "rust-topcoat/compose.yml"
+      ],
+      "excluded": {
+        "bin/templates/compose_service.yml": "service template",
+        "bin/templates/generic/compose.dev.yml": "scaffold template",
+        "bin/templates/generic/compose.yml": "scaffold template",
+        "compose.atlantis.yml": "live LAN overlay; never executed",
+        "compose.yml": "root stack; covered by endpoint container smoke",
+        "odin-http/compose.yml": "documented unsupported build; not executed"
+      }
+    }
+  },
+  "receipts": [
+    {
+      "id": 17954598113,
+      "name": "standalone-amd64-0",
+      "digest": "sha256:9bbb781a99ed21945fbf841d3ced5c5fbf95241672db1de3815a8449362d8f03",
+      "expires_at": "2027-01-03T04:39:56Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "_dashboard/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-cba38ece0b45",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955172130,
+      "name": "standalone-amd64-1",
+      "digest": "sha256:cf4064e9fcf309cca656d01c295ba1305abc556e826a529c6dbc4fdff807c830",
+      "expires_at": "2027-01-03T04:40:02Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "_dashboard/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-86d95b9ed156",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955276843,
+      "name": "standalone-amd64-2",
+      "digest": "sha256:a1dcebe1af7e89664a9ab740335ffab2a77a148550a4b9fb8365c0d96c66f919",
+      "expires_at": "2027-01-03T04:40:17Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "astro/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-8a54a16f9262",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "astro",
+        "configured_bindings": {
+          "4321/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4321"
+            }
+          ]
+        },
+        "internal_port": 4321,
+        "observed_bindings": {
+          "4321/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4321"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/astro/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954604343,
+      "name": "standalone-amd64-3",
+      "digest": "sha256:8892dacb8f280a82c95faa6e54f4742be0da184080205a347b94822356043b5f",
+      "expires_at": "2027-01-03T04:39:59Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "astro/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-317bacbc8311",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "astro",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4321"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4321"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/astro/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955053546,
+      "name": "standalone-amd64-4",
+      "digest": "sha256:6b3d32599a7b35edaa82f450bcf5bc838a323ecb7e91953210e496eea641c96b",
+      "expires_at": "2027-01-03T04:40:16Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "caddy/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-6dfb85203d6e",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "caddy",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954593218,
+      "name": "standalone-amd64-5",
+      "digest": "sha256:6b5d6eb4ac71dfcc4ca580267c0f2151c99d4cd22d0e15fc80d839a30334aa57",
+      "expires_at": "2027-01-03T04:40:47Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "clojure/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-872c3831e751",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "clojure",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954988937,
+      "name": "standalone-amd64-6",
+      "digest": "sha256:ef36256c89352d8560c93bf346481ed6075575ef239094d65567005b33eec30c",
+      "expires_at": "2027-01-03T04:40:46Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "clojure/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-93f4344547d9",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "clojure",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955057760,
+      "name": "standalone-amd64-7",
+      "digest": "sha256:db850334c57a34ec0c35c4c252186473c30573e1a23cdf219b0820598c612f2c",
+      "expires_at": "2027-01-03T04:41:06Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "crystal-kemal/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-130d0c7dfca9",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "crystal-kemal",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954989117,
+      "name": "standalone-amd64-8",
+      "digest": "sha256:cd4323144fcd611df88f59cd7249eaa3d91e3816426b009491fa6704b5badd1c",
+      "expires_at": "2027-01-03T04:41:38Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "crystal-kemal/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-b178ac9d7a0e",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "crystal-kemal",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955815105,
+      "name": "standalone-amd64-9",
+      "digest": "sha256:4923b94048ba7697dab06d29cc604f817da581e420ad094ab39074936138e79f",
+      "expires_at": "2027-01-03T04:41:30Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "dotnet-aspnet/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-2950f7081813",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dotnet-aspnet",
+        "configured_bindings": {
+          "5104/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "5104"
+            }
+          ]
+        },
+        "internal_port": 5104,
+        "observed_bindings": {
+          "5104/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "5104"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954702993,
+      "name": "standalone-amd64-10",
+      "digest": "sha256:d887e049e1400f16969a945b35acab5247fb622b3fc220fda405f8fa8c79c727",
+      "expires_at": "2027-01-03T04:41:20Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "dotnet-aspnet/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-4f811c20d7aa",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dotnet-aspnet",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "5010"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "5010"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955645735,
+      "name": "standalone-amd64-11",
+      "digest": "sha256:8d5a5acf189d2a2c1c1b3d67916f3df282189ce3cb2380c93229aa9d638eef5f",
+      "expires_at": "2027-01-03T04:41:59Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "elixir-bandit/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-8a311e126d79",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "elixir-bandit",
+        "configured_bindings": {
+          "4000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4000"
+            }
+          ]
+        },
+        "internal_port": 4000,
+        "observed_bindings": {
+          "4000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954549861,
+      "name": "standalone-amd64-12",
+      "digest": "sha256:24e3fc1d49b72252a759050cc47bc3855e752238b8a5fa1397b729b8d08e8c66",
+      "expires_at": "2027-01-03T04:42:38Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "elixir-hologram/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-07665779f1c5",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "elixir-hologram",
+        "configured_bindings": {
+          "4000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4000"
+            }
+          ]
+        },
+        "internal_port": 4000,
+        "observed_bindings": {
+          "4000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954468893,
+      "name": "standalone-amd64-13",
+      "digest": "sha256:69606369a4be10f7b6545e542719bfb35b0bd7dfc117e43722b20ff3a97b78bd",
+      "expires_at": "2027-01-03T04:42:45Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "elixir-phoenix/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-85783378a437",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "elixir-phoenix",
+        "configured_bindings": {
+          "4000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4000"
+            }
+          ]
+        },
+        "internal_port": 4000,
+        "observed_bindings": {
+          "4000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "4000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955640458,
+      "name": "standalone-amd64-14",
+      "digest": "sha256:8b24b5c36488d6fa3a75a59e8a518fc8bf1a6bfce17b8ee0b8d4942436aac454",
+      "expires_at": "2027-01-03T04:42:27Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "go-fiber/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-6ceddd17ca62",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "go-fiber",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954728226,
+      "name": "standalone-amd64-15",
+      "digest": "sha256:d526939dfebef3d72947096b8eba018f2f5f2e5def4f214859368fd3886cb2c5",
+      "expires_at": "2027-01-03T04:42:36Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "go-fiber/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-cda4e04d6172",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "go-fiber",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955421725,
+      "name": "standalone-amd64-16",
+      "digest": "sha256:fa754babcb7c63ec52bd43d991c681ebee1b2961ab8159b419d642a7edd3f7b2",
+      "expires_at": "2027-01-03T04:43:03Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "go/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-e3a2c93533d0",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "go",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955366413,
+      "name": "standalone-amd64-17",
+      "digest": "sha256:37335fbd7f91d671ed42a93ebac1d8eb58a9325af0768e807960a63680aedc1a",
+      "expires_at": "2027-01-03T04:43:19Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "java-spring-boot/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-b02a5cb0fdc0",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "java-spring-boot",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17954763273,
+      "name": "standalone-amd64-18",
+      "digest": "sha256:e838862692ef464e5c45a3614660e9f55583fb5a4fde302aa14d9103c85146a4",
+      "expires_at": "2027-01-03T04:43:28Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-inertia/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-69356b89dddd",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "app",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/javascript-inertia/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955605599,
+      "name": "standalone-amd64-19",
+      "digest": "sha256:15cd36bf09f812c0b26cf82b7cc9e5c12f86a752a7af533e2167d35e59bd81e6",
+      "expires_at": "2027-01-03T04:43:16Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-jquery/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-4719e9dc72f9",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955720623,
+      "name": "standalone-amd64-20",
+      "digest": "sha256:9d87465ab681aaf45537954e0efb6896e6686871a8bd869a28451ffe2c39931c",
+      "expires_at": "2027-01-03T04:43:28Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-jquery/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-be553fde362c",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955711292,
+      "name": "standalone-amd64-21",
+      "digest": "sha256:c9ebd163a5424d6e7f49265784d01dbd30cea2c5f9ef68d76b26ce75e47957aa",
+      "expires_at": "2027-01-03T04:44:02Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-react/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-59fa1037e8a6",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "javascript-react",
+        "configured_bindings": {
+          "5173/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "5173"
+            }
+          ]
+        },
+        "internal_port": 5173,
+        "observed_bindings": {
+          "5173/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "5173"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17954989539,
+      "name": "standalone-amd64-22",
+      "digest": "sha256:c7a503b8e8c088bace224c58c51a70e8cf4571833e566aba89cc5a4128445f98",
+      "expires_at": "2027-01-03T04:43:52Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-react/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-d133914f23fe",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "javascript-react",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/javascript-react/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955685789,
+      "name": "standalone-amd64-23",
+      "digest": "sha256:7c2c8297a913c1a2db61ea018f9328271179d7808cb425641256fcb99085f457",
+      "expires_at": "2027-01-03T04:43:58Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-stimulus/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-7f0ff6be5e11",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955680491,
+      "name": "standalone-amd64-24",
+      "digest": "sha256:c9d3e8e4af8b7deb5d808976f20dda728c8ee58e529c4c18b633d9de03ee6892",
+      "expires_at": "2027-01-03T04:44:12Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-stimulus/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-d2c3d93ba0ca",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955471191,
+      "name": "standalone-amd64-25",
+      "digest": "sha256:ac1c5792ea1ff166060223a69d7dc2f6a2777e6197692273fe4294418607745a",
+      "expires_at": "2027-01-03T04:44:32Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-vue/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-e1d1f662af05",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955152085,
+      "name": "standalone-amd64-26",
+      "digest": "sha256:317c7a499ecb6847f33020c39dde94e7dbe645461972b71337240e6ee9c63a00",
+      "expires_at": "2027-01-03T04:44:32Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript-vue/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-6f0c3ffd651a",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17954853019,
+      "name": "standalone-amd64-27",
+      "digest": "sha256:523e7259363a6c1777d7ef2e3da8145720221680c6616c7f551c44c60e629bcf",
+      "expires_at": "2027-01-03T04:44:31Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-5935e70d8568",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955168848,
+      "name": "standalone-amd64-28",
+      "digest": "sha256:e09d0bcce34834883c5b4bd6fb62132f039da202d319d4cc49a8ae987071e75a",
+      "expires_at": "2027-01-03T04:44:40Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "javascript/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-20dd19a57526",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "dashboard",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17954733389,
+      "name": "standalone-amd64-29",
+      "digest": "sha256:a78ba2dec08d3493234e6a6dad72cac38523df9f312c85a5f5f3a3cc6bcad213",
+      "expires_at": "2027-01-03T04:45:06Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "odin/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-f07e93210d8c",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "odin",
+        "configured_bindings": {
+          "6969/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "6969"
+            }
+          ]
+        },
+        "internal_port": 6969,
+        "observed_bindings": {
+          "6969/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "6969"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955037642,
+      "name": "standalone-amd64-30",
+      "digest": "sha256:3c3154749a71c0207af3858423fffbe3875f7dfa107cb52882722d9cb01e8c40",
+      "expires_at": "2027-01-03T04:45:03Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "php/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-c2fc6e04c3e9",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "php",
+        "configured_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "internal_port": 8080,
+        "observed_bindings": {
+          "8080/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8080"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/php/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955820920,
+      "name": "standalone-amd64-31",
+      "digest": "sha256:01f5bf92428bff251b3f316fa5b6c1aadb789c993d20a54bfaca22ba586e190b",
+      "expires_at": "2027-01-03T04:45:01Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "php/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-d0f7c22e74ba",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "php",
+        "configured_bindings": {},
+        "internal_port": 8080,
+        "observed_bindings": {},
+        "network_mode": "verified-project-default-bridge",
+        "access": "project-bridge-only",
+        "http_status": 200,
+        "route": "/php/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955865149,
+      "name": "standalone-amd64-32",
+      "digest": "sha256:44fbd6e1f718f505f09213a1af66728fe6868a22ba57c0b4956cd75c7a7c9e6d",
+      "expires_at": "2027-01-03T04:45:14Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "python-fastapi/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-d0d95bedf452",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "python-fastapi",
+        "configured_bindings": {
+          "8000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8000"
+            }
+          ]
+        },
+        "internal_port": 8000,
+        "observed_bindings": {
+          "8000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "8000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955786375,
+      "name": "standalone-amd64-33",
+      "digest": "sha256:496bdf45364eee497888c8732536dbb5d6dd55e8d503869c9979172f11c93133",
+      "expires_at": "2027-01-03T04:46:27Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-falcon/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-636459733990",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-falcon",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955786244,
+      "name": "standalone-amd64-34",
+      "digest": "sha256:85c85313228d94faa262af977db2b8745e11d10fc6aecd20edeebf3cb061860c",
+      "expires_at": "2027-01-03T04:45:45Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-hanami/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-72386f6f38b6",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-hanami",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955661748,
+      "name": "standalone-amd64-35",
+      "digest": "sha256:c51dd6b30d7394686d51c3fe637801dcae26a7f9625a98f6eafd3cce2e53a399",
+      "expires_at": "2027-01-03T04:45:47Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-kino/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-69ab66ca8632",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-kino",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955382360,
+      "name": "standalone-amd64-36",
+      "digest": "sha256:33f42a739f5cdf4751ea7476e57ce1be44a80f87d43fe6ab95e9a59da755101a",
+      "expires_at": "2027-01-03T04:46:27Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-on-rails/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-4e9d6f37ccf1",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-on-rails",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955462202,
+      "name": "standalone-amd64-37",
+      "digest": "sha256:b889239ba176bcc9dcc10997bbc00c6993390630595a936afd0ef2dd9f9a9c45",
+      "expires_at": "2027-01-03T04:46:46Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-passenger/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-b43043961c9d",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-passenger",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955751620,
+      "name": "standalone-amd64-38",
+      "digest": "sha256:d5b29538469c927226cf0304ebfa3f12fa8f5ae0db3d5ed014264ac5db5b1fe4",
+      "expires_at": "2027-01-03T04:47:23Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-rage/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-ae6824fdbe53",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-rage",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955322019,
+      "name": "standalone-amd64-39",
+      "digest": "sha256:86723602d6f8d7caf5b3c2c87763fe8102270f19434ac861123a6f2d89497cd9",
+      "expires_at": "2027-01-03T04:47:51Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-rage/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-6f00f9ebc8de",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-rage",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955103419,
+      "name": "standalone-amd64-40",
+      "digest": "sha256:fd10a6873bb6dc91db11d63463f7f34f713b5ed5ed28b399d6b24a283155cbc4",
+      "expires_at": "2027-01-03T04:47:13Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-roda/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-b26a6214f15b",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "ruby-roda",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    },
+    {
+      "id": 17955452712,
+      "name": "standalone-amd64-41",
+      "digest": "sha256:f7e0c8cf7d7c3c94b77ca6b7e3d2d7dab40f885758f71d1e9a7530fcea728d50",
+      "expires_at": "2027-01-03T04:49:42Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "ruby-webrick/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-1a82dd6db6a6",
+        "status": "failed",
+        "phase": "access",
+        "cleanup": "verified",
+        "service": "ruby-webrick",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1
+      }
+    },
+    {
+      "id": 17955562784,
+      "name": "standalone-amd64-42",
+      "digest": "sha256:74daf641229289a6115f178074932f9f92b3f0f9f1886c7529ed6b22e84a0bf9",
+      "expires_at": "2027-01-03T04:54:16Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "rust-leptos/compose.dev.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-1ba010096900",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "rust-leptos-dev",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17955771367,
+      "name": "standalone-amd64-43",
+      "digest": "sha256:323eabda0aeaa2aee824d6779cbea488c621f5917d4f666db3f6a3d7571ceee7",
+      "expires_at": "2027-01-03T04:53:43Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "rust-leptos/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-5d5da4d8e4ab",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "rust-leptos",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "browser-rendered"
+      }
+    },
+    {
+      "id": 17954733874,
+      "name": "standalone-amd64-44",
+      "digest": "sha256:f8713bdb69d76d02268e82b4be73f6c539d024f76627a22af6a9d79ba4163f75",
+      "expires_at": "2027-01-03T04:49:31Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "rust-topcoat/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-707547d0993d",
+        "status": "failed",
+        "phase": "access",
+        "cleanup": "verified",
+        "service": "rust-topcoat",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1
+      }
+    },
+    {
+      "id": 17955087886,
+      "name": "standalone-amd64-45",
+      "digest": "sha256:cd27a121b49ec1dca00e4e6da4c738a672099eed04ddb484715dd6ec725d469d",
+      "expires_at": "2027-01-03T04:50:06Z",
+      "entry": "receipt.json",
+      "record": {
+        "schema": 1,
+        "path": "zig/compose.yml",
+        "pr_head": "c99d08083f1df55abf02229a4687804c76bbd8e7",
+        "tested_commit": "b2d4da9da4282574b0c2a181fa9e2781e5eaef21",
+        "runner": "github-hosted-linux-amd64",
+        "docker_target": "local Unix socket",
+        "project": "howdy61-52057931554-56d5dc25651e",
+        "status": "passed",
+        "phase": "verified",
+        "cleanup": "verified",
+        "service": "zig",
+        "configured_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "internal_port": 3000,
+        "observed_bindings": {
+          "3000/tcp": [
+            {
+              "HostIp": "127.0.0.1",
+              "HostPort": "3000"
+            }
+          ]
+        },
+        "network_mode": "verified-project-default-bridge",
+        "access": "loopback",
+        "nonloopback_refused_interfaces": 1,
+        "http_status": 200,
+        "route": "/",
+        "heading": "server-rendered"
+      }
+    }
+  ]
+}
