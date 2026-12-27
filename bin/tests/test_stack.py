@@ -23,6 +23,55 @@ def fixture_user(login):
     return {"login": login, "id": "user-" + login.casefold()}
 
 
+def fixture_check_evidence(remote):
+    checks = remote.get("statusCheckRollup")
+    if not isinstance(checks, list):
+        return remote
+    # Only synthetic test fixtures mint synthetic check IDs. The real path
+    # receives stable IDs and totalCount directly from GitHub.
+    remote["statusCheckRollup"] = [dict(check, id=f"fixture-check-{i}")
+                                  if isinstance(check, dict) else check for i, check in enumerate(checks)]
+    remote["checkSnapshot"] = {
+        "complete": True, "repository": remote.get("repository", "example/repo"),
+        "identity": {key: remote[key] for key in stack.CONTRIBUTOR_IDENTITY_FIELDS},
+        "contextCount": len(checks), "rollupId": "fixture-rollup", "aggregateState": "SUCCESS",
+        "contextsSha256": stack.check_inventory_digest(remote["statusCheckRollup"])}
+    return remote
+
+
+def check_context(i, **fields):
+    return dict({"__typename": "CheckRun", "id": f"check-{i}", "name": f"ci-{i}",
+                 "status": "COMPLETED", "conclusion": "SUCCESS",
+                 "startedAt": "2026-12-26T12:15:00Z", "completedAt": "2026-12-26T12:30:00Z",
+                 "detailsUrl": None, "checkSuite": None}, **fields)
+
+
+def check_page(remote, nodes=None, total=None, has_next=False, cursor=None,
+               aggregate="SUCCESS", repository="example/repo"):
+    if nodes is None:
+        nodes = []
+        for i, check in enumerate(remote.get("statusCheckRollup", [])):
+            if check["__typename"] == "StatusContext":
+                node = {"id": f"check-{i}", "__typename": "StatusContext", "context": "external",
+                        "state": "SUCCESS", "createdAt": check.get("startedAt"), "targetUrl": None}
+                node.update(check)
+            else:
+                # Keep omitted fixture timestamps null rather than infer fresh timing.
+                node = check_context(i, startedAt=None, completedAt=None)
+                node.update(check)
+            nodes.append(node)
+    pr = {key: remote[key] for key in stack.CONTRIBUTOR_IDENTITY_FIELDS}
+    rollup = {"id": "rollup", "state": aggregate, "commit": {"oid": remote["headRefOid"]},
+              "contexts": {"totalCount": len(nodes) if total is None else total,
+                           "pageInfo": {"hasNextPage": has_next, "endCursor": cursor}, "nodes": nodes}}
+    pr["commits"] = {"nodes": [{"commit": {"oid": remote["headRefOid"], "statusCheckRollup": rollup}}]}
+    return {"data": {"repository": {"nameWithOwner": repository, "pullRequest": pr}}}
+
+
+def is_check_query(args):
+    return any("contexts(first: 100" in arg for arg in args if arg.startswith("query="))
+
+
 def fixture_contributors(remote, logins=("author",)):
     remote["repository"] = "example/repo"
     remote["contributorSnapshot"] = {
@@ -30,7 +79,7 @@ def fixture_contributors(remote, logins=("author",)):
         "identity": {field: remote[field] for field in
                      ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")},
         "commitCount": 1, "commits": {remote["headRefOid"]: [fixture_user(login) for login in logins]}}
-    return remote
+    return fixture_check_evidence(remote)
 
 
 def actor(login):
@@ -159,6 +208,7 @@ class PlannerTests(unittest.TestCase):
                      "conclusion": "SUCCESS"}
         legacy = {"__typename": "StatusContext", "context": "external", "state": "SUCCESS"}
         remote["statusCheckRollup"] = [completed, legacy]
+        fixture_check_evidence(remote)
         stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
         invalid = [
             dict(completed, status="IN_PROGRESS"),
@@ -180,6 +230,7 @@ class PlannerTests(unittest.TestCase):
         for check in invalid:
             with self.subTest(check=check):
                 remote["statusCheckRollup"] = [completed, check]
+                fixture_check_evidence(remote)
                 with self.assertRaises(stack.CheckFailure):
                     stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
         for rollup in ("not-a-list", {"check": completed}):
@@ -187,6 +238,139 @@ class PlannerTests(unittest.TestCase):
                 remote["statusCheckRollup"] = rollup
                 with self.assertRaises(stack.CheckFailure):
                     stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
+
+class CheckInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.head, self.base = "a" * 40, "b" * 40
+        self.remote = fixture_contributors(dict(number=104, headRefName="feature/104",
+            headRefOid=self.head, baseRefName="main", baseRefOid=self.base, state="OPEN",
+            reviewDecision="APPROVED", mergeStateStatus="CLEAN", mergeable="MERGEABLE",
+            author=fixture_user("author"), reviews=[{"id": 1, "user": fixture_user("reviewer"),
+            "state": "APPROVED", "commit_id": self.head, "author_association": "MEMBER",
+            "submitted_at": "2026-12-26T12:30:00Z"}], statusCheckRollup=[check_context(0)]))
+
+    def capture(self, pages):
+        calls = []
+        def run(*args):
+            self.assertEqual(args[:3], ("gh", "api", "graphql"))
+            self.assertTrue(is_check_query(args))
+            query = next(arg for arg in args if arg.startswith("query="))
+            self.assertIn("headRefName headRefOid baseRefName baseRefOid", query)
+            self.assertIn("statusCheckRollup", query)
+            self.assertIn("id state commit { oid }", query)
+            self.assertIn("totalCount pageInfo { hasNextPage endCursor }", query)
+            calls.append(args)
+            return json.dumps(pages[len(calls) - 1])
+        checks, proof = stack.check_snapshot("example/repo", self.remote, run=run)
+        self.assertEqual(len(calls), len(pages))
+        return dict(self.remote, statusCheckRollup=checks, checkSnapshot=proof), calls
+
+    def test_unbound_green_list_refuses_without_snapshot(self):
+        remote = dict(self.remote)
+        remote.pop("checkSnapshot")
+        with self.assertRaisesRegex(stack.CheckFailure, "exact-context check inventory"):
+            stack.validate_merge_gate(remote, self.head, self.base)
+
+    def test_all_pages_expose_late_failed_check_and_prove_exact_count(self):
+        first = [check_context(i) for i in range(100)]
+        last = check_context(100, conclusion="FAILURE")
+        pages = [check_page(self.remote, first, total=101, has_next=True, cursor="opaque"),
+                 check_page(self.remote, [last], total=101)]
+        remote, calls = self.capture(pages)
+        self.assertNotIn("cursor=opaque", calls[0])
+        self.assertIn("cursor=opaque", calls[1])
+        self.assertEqual(len(remote["statusCheckRollup"]), 101)
+        self.assertEqual(remote["checkSnapshot"]["contextCount"], 101)
+        with self.assertRaisesRegex(stack.CheckFailure, "ci-100"):
+            stack.validate_merge_gate(remote, self.head, self.base)
+        # A complete, green, typed inventory can satisfy both gates.
+        pages[1] = check_page(self.remote, [check_context(100)], total=101)
+        remote, _ = self.capture(pages)
+        stack.validate_merge_gate(remote, self.head, self.base)
+        stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
+
+    def test_paginated_check_commit_identity_and_completeness_fail_closed(self):
+        first = check_page(self.remote, [check_context(0)], total=2, has_next=True, cursor="next")
+        second = check_page(self.remote, [check_context(1)], total=2)
+        def pr(page): return page["data"]["repository"]["pullRequest"]
+        def commit(page): return pr(page)["commits"]["nodes"][0]["commit"]
+        def rollup(page): return commit(page)["statusCheckRollup"]
+        def conn(page): return rollup(page)["contexts"]
+        changes = (
+            lambda p: p.update(errors=[{"message": "partial result"}]),
+            lambda p: p["data"]["repository"].update(nameWithOwner="other/repo"),
+            lambda p: pr(p).update(number=105),
+            lambda p: pr(p).update(headRefOid="c" * 40),
+            lambda p: pr(p).update(baseRefOid="c" * 40),
+            lambda p: pr(p).update(headRefName="other"),
+            lambda p: pr(p).update(baseRefName="other"),
+            lambda p: commit(p).update(oid="c" * 40),
+            lambda p: rollup(p)["commit"].update(oid="c" * 40),
+            lambda p: rollup(p).update(id="different-rollup"),
+            lambda p: rollup(p).update(state="PENDING"),
+            lambda p: conn(p).update(totalCount=3),
+            lambda p: conn(p).update(nodes=[]),
+            lambda p: conn(p)["nodes"][0].update(id="check-0"),
+            lambda p: conn(p)["nodes"][0].pop("id"),
+            lambda p: conn(p)["nodes"][0].update(__typename="Other"),
+            lambda p: conn(p)["nodes"][0].update(state="SUCCESS"),
+            lambda p: conn(p)["pageInfo"].update(hasNextPage=True, endCursor="next"),
+            lambda p: pr(p)["commits"].update(nodes=[]),
+            lambda p: commit(p).update(statusCheckRollup=None),
+        )
+        for change in changes:
+            bad = json.loads(json.dumps(second))
+            change(bad)
+            with self.subTest(bad=bad), self.assertRaises(stack.CheckFailure):
+                self.capture([first, bad])
+        with self.assertRaisesRegex(stack.CheckFailure, "omitted"):
+            self.capture([check_page(self.remote, [check_context(0)], total=2)])
+        # A shrinking count can otherwise conceal a removed failed context.
+        shrinking = check_page(self.remote, [check_context(0)], total=3, has_next=True, cursor="next")
+        with self.assertRaisesRegex(stack.CheckFailure, "pagination"):
+            self.capture([shrinking, second])
+        # A repeated cursor before reaching count must also stop.
+        a = check_page(self.remote, [check_context(0)], total=3, has_next=True, cursor="same")
+        b = check_page(self.remote, [check_context(1)], total=3, has_next=True, cursor="same")
+        with self.assertRaisesRegex(stack.CheckFailure, "cursor"):
+            self.capture([a, b])
+
+    def test_green_list_without_bound_complete_inventory_is_not_merge_evidence(self):
+        valid, _ = self.capture([check_page(self.remote, [check_context(0), check_context(1)])])
+        stack.validate_merge_gate(valid, self.head, self.base)
+        modifications = (
+            lambda r: r.pop("checkSnapshot"),
+            lambda r: r["checkSnapshot"].update(complete=False),
+            lambda r: r["checkSnapshot"].update(repository="other/repo"),
+            lambda r: r["checkSnapshot"]["identity"].update(headRefOid="c" * 40),
+            lambda r: r["checkSnapshot"]["identity"].update(baseRefOid="c" * 40),
+            lambda r: r["checkSnapshot"]["identity"].update(number=105),
+            lambda r: r["checkSnapshot"]["identity"].update(headRefName="other"),
+            lambda r: r["checkSnapshot"]["identity"].update(baseRefName="other"),
+            lambda r: r["checkSnapshot"].update(contextCount=3),
+            lambda r: r["checkSnapshot"].update(rollupId=""),
+            lambda r: r["checkSnapshot"].update(aggregateState="PENDING"),
+            lambda r: r["statusCheckRollup"].pop(),
+            lambda r: r["statusCheckRollup"][1].update(id="check-0"),
+            lambda r: r["statusCheckRollup"][1].pop("id"),
+            lambda r: r["statusCheckRollup"][1].update(id="different-check"),
+            lambda r: r["statusCheckRollup"][1].update(startedAt="2026-12-26T12:20:00Z"),
+            lambda r: r["checkSnapshot"].pop("contextsSha256"),
+        )
+        for modify in modifications:
+            remote = json.loads(json.dumps(valid))
+            modify(remote)
+            with self.subTest(remote=remote), self.assertRaises(stack.CheckFailure):
+                stack.validate_merge_gate(remote, self.head, self.base)
+
+    def test_legacy_status_context_is_bound_but_not_fresh_job_evidence(self):
+        legacy = {"__typename": "StatusContext", "id": "external", "context": "external",
+                  "state": "SUCCESS", "createdAt": "2026-12-26T12:30:00Z", "targetUrl": None}
+        remote, _ = self.capture([check_page(self.remote, [check_context(0), legacy])])
+        stack.validate_merge_gate(remote, self.head, self.base)
+        with self.assertRaisesRegex(stack.Refusal, "Fresh checks must start and complete"):
+            stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
+
 
 class PatchTests(unittest.TestCase):
     def test_rebased_patch_and_changed_patch(self):
@@ -921,6 +1105,7 @@ class ContributorGateTests(unittest.TestCase):
                            reviews=[{"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
                                      "commit_id": self.head, "author_association": "COLLABORATOR",
                                      "submitted_at": "2026-12-26T12:30:00Z"}])
+        fixture_check_evidence(self.remote)
 
     def capture(self, pages):
         calls = []
@@ -1053,6 +1238,7 @@ class ContributorGateTests(unittest.TestCase):
                 # An ordinary exact-head approval may have passed, while the
                 # changed-context gate must refuse even one unproven check.
                 remote["statusCheckRollup"] = [good, stale]
+                fixture_check_evidence(remote)
                 stack.validate_merge_gate(remote, self.head, self.base)
                 with self.assertRaisesRegex(stack.Refusal, "Fresh checks must start and complete"):
                     stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
@@ -1271,6 +1457,7 @@ class GuardedMergeTests(unittest.TestCase):
         self.fence = FixtureFence()
         self.pr_reads = 0
         self.drift_final_base = False
+        self.independent_check_page = None
         self.tips = {"feature/104": "a" * 40, "feature/103": "b" * 40, "main": "0" * 40}
 
     def fake(self, *args):
@@ -1287,6 +1474,8 @@ class GuardedMergeTests(unittest.TestCase):
                 return json.dumps(dict(self.remote, baseRefOid="e" * 40))
             return json.dumps(self.remote)
         if "graphql" in args:
+            if is_check_query(args):
+                return json.dumps(self.independent_check_page or check_page(self.remote))
             if is_contributor_query(args):
                 node = contributor_node(self.remote["headRefOid"], self.commit_actors, self.commit_committer)
                 return json.dumps(contributor_page(self.remote, [node]))
@@ -1310,6 +1499,12 @@ class GuardedMergeTests(unittest.TestCase):
         return stack.guarded_merge("example/repo", self.captured, "squash",
                                    authorized=authorized, run=self.fake, fence=self.fence,
                                    fresh_since=fresh_since)
+
+    def test_final_merge_does_not_trust_green_pr_view_when_bound_inventory_fails(self):
+        self.independent_check_page = check_page(self.remote, [check_context(1, conclusion="FAILURE")])
+        with self.assertRaisesRegex(stack.CheckFailure, "ci-1"):
+            self.merge()
+        self.assertEqual(self.writes, [])
 
     def test_final_merge_refuses_incomplete_check_even_with_success_conclusion(self):
         # The captured plan was green; the fresh remote at the merge gate is not.
@@ -1696,6 +1891,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     if "graphql" in args:
                         number = int(next(a.split("=")[1] for a in args if a.startswith("number=")))
                         p = self.pr(number)
+                        if is_check_query(args):
+                            return json.dumps(check_page(p))
                         if is_contributor_query(args):
                             return json.dumps(contributor_page(p))
                         return json.dumps({"data": {"repository": {"pullRequest": {

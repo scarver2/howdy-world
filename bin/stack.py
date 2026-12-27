@@ -1050,6 +1050,7 @@ def validate_merge_gate(remote, expected_head, expected_base):
             blocking.append(f"{check.get('name') or check.get('context') or 'unnamed check'}: {detail}")
     if blocking:
         raise CheckFailure("Checks are not successful: " + "; ".join(blocking))
+    validate_check_evidence(remote)
     if remote.get("mergeStateStatus") != "CLEAN" or remote.get("mergeable") != "MERGEABLE":
         raise Refusal("PR is not cleanly mergeable")
 
@@ -1493,6 +1494,159 @@ def contributor_snapshot(repository, remote, run=command):
     return snapshot
 
 
+def check_inventory_digest(checks):
+    """Hash the exact normalized list to detect mismatched saved evidence."""
+    data = json.dumps(checks, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def validate_check_evidence(remote):
+    """Refuse a green list that has no complete, exact-context inventory proof."""
+    snapshot = remote.get("checkSnapshot")
+    identity = snapshot.get("identity") if isinstance(snapshot, dict) else None
+    repo = remote.get("repository")
+    captured_repo = snapshot.get("repository") if isinstance(snapshot, dict) else None
+    if (not isinstance(snapshot, dict) or snapshot.get("complete") is not True
+            or not isinstance(identity, dict)
+            or not isinstance(repo, str) or not repo or not isinstance(captured_repo, str)
+            or captured_repo.casefold() != repo.casefold()
+            or any(field not in identity or field not in remote or identity[field] != remote[field]
+                   for field in CONTRIBUTOR_IDENTITY_FIELDS)
+            or type(identity["number"]) is not int or identity["number"] < 1
+            or not all(valid_commit_oid(identity[field]) for field in ("headRefOid", "baseRefOid"))
+            or not all(isinstance(identity[field], str) and identity[field]
+                       for field in ("headRefName", "baseRefName"))):
+        raise CheckFailure("Complete exact-context check inventory required")
+    checks = remote.get("statusCheckRollup")
+    count = snapshot.get("contextCount")
+    rollup_id = snapshot.get("rollupId")
+    if (not isinstance(checks, list) or type(count) is not int or count < 1 or len(checks) != count
+            or not isinstance(rollup_id, str) or not rollup_id):
+        raise CheckFailure("Incomplete check inventory")
+    ids = [check.get("id") if isinstance(check, dict) else None for check in checks]
+    if not all(isinstance(node_id, str) and node_id for node_id in ids) or len(set(ids)) != count:
+        raise CheckFailure("Duplicate or missing check identity")
+    if snapshot.get("aggregateState") != "SUCCESS":
+        raise CheckFailure("Exact-head check aggregate is not successful")
+    try:
+        if snapshot.get("contextsSha256") != check_inventory_digest(checks):
+            raise CheckFailure("Check inventory differs from captured evidence")
+    except (TypeError, ValueError) as exc:
+        raise CheckFailure("Malformed saved check inventory") from exc
+
+
+def check_snapshot(repository, remote, run=command):
+    """Read every check on the exact PR head, verifying identity and completeness on each page."""
+    owner, name = repository.split("/")
+    if any(field not in remote for field in CONTRIBUTOR_IDENTITY_FIELDS):
+        raise CheckFailure("Incomplete PR check inspection context")
+    identity = {field: remote[field] for field in CONTRIBUTOR_IDENTITY_FIELDS}
+    query = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+      repository(owner: $owner, name: $name) {
+        nameWithOwner
+        pullRequest(number: $number) {
+          number headRefName headRefOid baseRefName baseRefOid
+          commits(last: 1) {
+            nodes { commit {
+              oid
+              statusCheckRollup {
+                id state commit { oid }
+                contexts(first: 100, after: $cursor) {
+                  totalCount pageInfo { hasNextPage endCursor }
+                  nodes {
+                    __typename
+                    ... on CheckRun { id name status conclusion startedAt completedAt detailsUrl
+                      checkSuite { workflowRun { workflow { name } } } }
+                    ... on StatusContext { id context state createdAt targetUrl }
+                  }
+                }
+              }
+            } }
+          }
+        }
+      }
+    }"""
+    checks = []
+    ids = set()
+    seen_cursors = set()
+    count = rollup_id = aggregate = cursor = None
+    while True:
+        args = ["gh", "api", "graphql", "-f", f"query={query}",
+                "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={identity['number']}"]
+        if cursor is not None:
+            args.extend(["-f", f"cursor={cursor}"])
+        try:
+            result = json.loads(run(*args))
+            if result.get("errors"):
+                raise CheckFailure("Unable to establish PR check inventory")
+            repo = result["data"]["repository"]
+            pr = repo["pullRequest"]
+            if (repo["nameWithOwner"].casefold() != repository.casefold()
+                    or any(pr.get(field) != identity[field] for field in CONTRIBUTOR_IDENTITY_FIELDS)):
+                raise CheckFailure("PR repository or refs changed during check inspection")
+            head_nodes = pr["commits"]["nodes"]
+            if not isinstance(head_nodes, list) or len(head_nodes) != 1:
+                raise CheckFailure("Unable to establish exact head check commit")
+            commit = head_nodes[0]["commit"]
+            if commit["oid"] != identity["headRefOid"]:
+                raise CheckFailure("Check rollup belongs to a different commit")
+            rollup = commit["statusCheckRollup"]
+            if rollup is None:
+                raise CheckFailure("Checks are missing")
+            if rollup["commit"]["oid"] != identity["headRefOid"]:
+                raise CheckFailure("Check rollup belongs to a different commit")
+            node_id, state = rollup["id"], rollup["state"]
+            connection = rollup["contexts"]
+            total, page, nodes = connection["totalCount"], connection["pageInfo"], connection["nodes"]
+            if (not isinstance(node_id, str) or not node_id
+                    or state not in ("EXPECTED", "ERROR", "FAILURE", "PENDING", "SUCCESS")
+                    or type(total) is not int or total < 1
+                    or (count is not None and (total, node_id, state) != (count, rollup_id, aggregate))
+                    or not isinstance(nodes, list) or not nodes or len(nodes) > 100
+                    or type(page["hasNextPage"]) is not bool):
+                raise CheckFailure("Incomplete or changed check inventory pagination")
+            count, rollup_id, aggregate = total, node_id, state
+            for node in nodes:
+                check_id = node["id"]
+                if not isinstance(check_id, str) or not check_id or check_id in ids:
+                    raise CheckFailure("Duplicate or missing check identity")
+                ids.add(check_id)
+                kind = node["__typename"]
+                if kind == "CheckRun":
+                    if "state" in node or not isinstance(node["name"], str) or not node["name"]:
+                        raise CheckFailure("Malformed CheckRun")
+                    check = {field: node[field] for field in ("id", "__typename", "name", "status",
+                             "conclusion", "startedAt", "completedAt", "detailsUrl")}
+                    workflow = ((node.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}
+                    check["workflowName"] = workflow.get("name") or ""
+                elif kind == "StatusContext":
+                    if ("status" in node or "conclusion" in node
+                            or not isinstance(node["context"], str) or not node["context"]):
+                        raise CheckFailure("Malformed StatusContext")
+                    check = {field: node[field] for field in ("id", "__typename", "context", "state", "targetUrl")}
+                    # Preserve informational publication time, but never count it as a job start.
+                    check["startedAt"] = node["createdAt"]
+                else:
+                    raise CheckFailure("Unknown check inventory type")
+                checks.append(check)
+            if len(checks) > count:
+                raise CheckFailure("Check inventory count changed during pagination")
+            if not page["hasNextPage"]:
+                break
+            cursor = page["endCursor"]
+            if (len(checks) >= count or not isinstance(cursor, str) or not cursor or cursor in seen_cursors):
+                raise CheckFailure("Incomplete or repeated check page cursor")
+            seen_cursors.add(cursor)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise CheckFailure("Malformed check inventory response") from exc
+    if len(checks) != count:
+        raise CheckFailure("Check inventory pagination omitted contexts")
+    proof = {"complete": True, "repository": repository, "identity": identity,
+             "contextCount": count, "rollupId": rollup_id, "aggregateState": aggregate,
+             "contextsSha256": check_inventory_digest(checks)}
+    return checks, proof
+
+
 REMOTE_FIELDS = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
                  "state,reviewDecision,mergeStateStatus,mergeable,isCrossRepository,"
                  "statusCheckRollup,author,labels,title,body")
@@ -1518,6 +1672,9 @@ def remote_pr(repository, number, run=command):
     # for hold-only/noneligible snapshots. Any approved snapshot must prove them.
     if remote.get("reviewDecision") == "APPROVED" and remote.get("state") == "OPEN":
         remote["contributorSnapshot"] = contributor_snapshot(repository, remote, run=run)
+        # gh pr view's exported list strips the per-page commit identity,
+        # total count and node IDs. Never use that list as the merge gate.
+        remote["statusCheckRollup"], remote["checkSnapshot"] = check_snapshot(repository, remote, run=run)
     return remote
 
 
