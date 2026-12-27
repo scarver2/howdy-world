@@ -14,6 +14,16 @@ open http://howdy.localhost
 ```
 The page will open with a list of endpoints of the currently supported languages, each clickable to demonstrate NGINX' reverse proxy functionality.
 
+The root lifecycle commands (`bin/build`, `bin/up`, `bin/down`, and `bin/logs`,
+including start/stop/restart aliases) use only a local Unix Docker socket.
+They resolve the saved Docker context (or the explicit
+`HOWDY_CI_DOCKER_CONTEXT` override) and refuse non-Unix targets before daemon
+operations. Ambient Docker host/context and Buildx overrides are not used;
+builds use disposable local builder state and do not load Compose dotenv files
+that could change build routing. This is protection against accidental
+remote use, not an access boundary. For example, select a known local context
+with `HOWDY_CI_DOCKER_CONTEXT=default bin/up`.
+
 ### Use Atlantis instead of local Docker
 
 The Docker daemon runs on Atlantis; the Docker CLI and Compose plugin run on your workstation. Configure an SSH alias named `atlantis-docker` with key-only access and a pinned host key, then create the local context once:

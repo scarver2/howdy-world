@@ -6,6 +6,10 @@ on:
       - 'javascript-node/**'
       - '_infrastructure/proxy/nginx/conf.d/javascript-node.conf'
       - 'bin/benchmark'
+      - 'bin/build'
+      - 'bin/up'
+      - 'bin/down'
+      - 'bin/logs'
       - 'bin/atlantis'
       - 'bin/tests/atlantis.sh'
       - 'bin/tests/local_docker.sh'
@@ -64,6 +68,7 @@ jobs:
           }
           local_wrapper javascript-node/bin/build
           local_wrapper javascript-node/bin/up
+          local_wrapper env COMPOSE_PROJECT_NAME=howdy-node-root bin/build javascript-node
       - name: Standalone production and development
         run: |
           set -euo pipefail
@@ -100,7 +105,8 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          docker compose -p howdy-node-root up -d --build javascript-node infrastructure_proxy_nginx dashboard
+          HOWDY_CI_DOCKER_CONTEXT=default COMPOSE_PROJECT_NAME=howdy-node-root \
+            bin/up -d --build javascript-node infrastructure_proxy_nginx dashboard
           ready=false
           for attempt in {1..30}; do
             code="$(curl -sS --max-time 5 -o "$RUNNER_TEMP/node-proxied.html" -w '%{http_code}' http://127.0.0.1/javascript-node/)" || code=000

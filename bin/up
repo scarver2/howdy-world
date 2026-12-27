@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # bin/up
 source "$(dirname "$0")/_lib.sh"
+cd "$ROOT_DIR"
 
+use_local_root_compose
 banner
 
 # Default behavior: up -d

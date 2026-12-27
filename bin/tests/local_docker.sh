@@ -10,6 +10,8 @@ require_command rm
 require_command touch
 require_command ls
 require_command sort
+require_command wc
+require_command tr
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
@@ -32,11 +34,28 @@ case "$*" in
       *) exit 1 ;;
     esac ;;
   '--host unix:///tmp/docker.sock '*)
+    if [[ -z "${BUILDX_CONFIG:-}" ]]; then
+      case "$*" in
+        '--host unix:///tmp/docker.sock image inspect '*)
+          exit "${MOCK_IMAGE_EXIT:-0}" ;;
+        '--host unix:///tmp/docker.sock run --pull never '*)
+          [[ "$*" == *' nginx -t' ]] || exit 15
+          if [[ "${MOCK_NGINX_EXIT:-0}" != 0 ]]; then
+            echo '[emerg] 1#1: invalid fixture config' >&2
+            exit "$MOCK_NGINX_EXIT"
+          fi
+          exit 0 ;;
+        *) exit 14 ;;
+      esac
+    fi
     [[ -n "${BUILDX_CONFIG:-}" && "$BUILDX_CONFIG" != "$INHERITED_BUILDER_CONFIG" && -d "$BUILDX_CONFIG" ]] || exit 11
     [[ -z "$(ls -A "$BUILDX_CONFIG")" ]] || exit 12
     [[ "${COMPOSE_BAKE:-}" == false && "${COMPOSE_DISABLE_ENV_FILE:-}" == 1 && -z "${COMPOSE_ENV_FILES:-}${BUILDX_BAKE_FILE:-}${BUILDX_BAKE_FILE_SEPARATOR:-}" ]] || exit 13
     printf '%s\n' "$BUILDX_CONFIG" >> "$BUILDER_CONFIGS"
     touch "$BUILDX_CONFIG/simulated-state"
+    if [[ "$*" == *' compose -f compose.yml config --services' ]]; then
+      printf '%s\n' javascript-node infrastructure_proxy_nginx dashboard
+    fi
     exit "${MOCK_DOCKER_EXIT:-0}" ;;
   *) exit 10 ;;
 esac
@@ -115,12 +134,27 @@ printf 'http {}\n' > "$ROOT_DIR/_infrastructure/proxy/nginx/nginx.conf"
 source "$ROOT/bin/contracts/proxy.sh"
 proxy_connect_timeout_problems() { :; }
 contract_error() { echo "Unexpected contract error: $*" >&2; exit 1; }
-contract_info() { :; }
+contract_info() { printf '%s\n' "$*" >> "$TMP/info"; }
 unset HOWDY_CI_DOCKER_CONTEXT
 : > "$CALLS"
-contract_run
+# An unwritable/missing temp directory must not skip a cached-image check.
+# Require a real probe (and no new Buildx allocation), not just exit zero.
+before="$(wc -l < "$BUILDER_CONFIGS")"
+TMPDIR="$TMP/no-such-directory" contract_run
+[[ "$(wc -l < "$BUILDER_CONFIGS")" == "$before" ]]
+grep -Fq 'configuration is valid' "$TMP/info"
 grep -Fq -- '--host unix:///tmp/docker.sock image inspect nginx:test' "$CALLS"
-grep -Fq -- '--host unix:///tmp/docker.sock run --rm --network none' "$CALLS"
+grep -Fq -- '--host unix:///tmp/docker.sock run --pull never --rm --network none' "$CALLS"
+# A genuinely absent image remains a skip, and nginx failure is reported.
+: > "$CALLS"
+: > "$TMP/info"
+MOCK_IMAGE_EXIT=1 contract_run
+grep -Fq 'skipped' "$TMP/info"
+if grep -Fq 'run --pull' "$CALLS"; then exit 1; fi
+if out="$(MOCK_NGINX_EXIT=1 contract_run 2>&1)"; then
+  echo 'Invalid nginx config passed' >&2; exit 1
+fi
+[[ "$out" == *'invalid fixture config'* ]]
 export HOWDY_CI_DOCKER_CONTEXT=atlantis
 : > "$CALLS"
 contract_run
@@ -128,4 +162,36 @@ if grep -Eq -- '(^--host|^run |^image )' "$CALLS"; then
   echo "Remote context reached a daemon operation" >&2
   exit 1
 fi
-echo "PASS  CI Docker targeting (mock CLI)"
+# Actual root entrypoints must not take the ordinary compose path when a
+# remote context is selected. Aliases and restart inherit the same guard.
+for context in atlantis tcp missing; do
+  : > "$CALLS"
+  for entry in up build down logs start stop restart; do
+    if out="$(HOWDY_CI_DOCKER_CONTEXT="$context" "$ROOT/bin/$entry" 2>&1)"; then
+      echo "Root $entry accepted nonlocal context: $context" >&2; exit 1
+    fi
+    [[ "$out" == *'remote daemons are refused'* ]]
+  done
+  if grep -Eq '^(--host|compose |run |image )' "$CALLS"; then
+    echo 'Root entrypoint attempted a daemon operation on nonlocal context' >&2; exit 1
+  fi
+done
+: > "$CALLS"
+unset HOWDY_CI_DOCKER_CONTEXT
+if out="$(MOCK_CONTEXT=atlantis "$ROOT/bin/up" 2>&1)"; then
+  echo 'Root up accepted saved remote context' >&2; exit 1
+fi
+[[ "$out" == *'remote daemons are refused'* ]]
+if grep -Eq '^(--host|compose )' "$CALLS"; then exit 1; fi
+# Explicit local selection with inherited remote overrides must pin a Unix
+# socket for each command, including service validation and actual build.
+: > "$CALLS"
+for entry in up down logs restart; do
+  HOWDY_CI_DOCKER_CONTEXT=local "$ROOT/bin/$entry" >/dev/null
+done
+HOWDY_CI_DOCKER_CONTEXT=local "$ROOT/bin/build" javascript-node >/dev/null
+for expected in 'up -d' 'down --remove-orphans' 'logs --tail=200' 'config --services' 'build javascript-node'; do
+  grep -Fxq -- "--host unix:///tmp/docker.sock compose -f compose.yml $expected" "$CALLS"
+done
+if grep -Eq '^compose |^--host (ssh|tcp):' "$CALLS"; then exit 1; fi
+echo "PASS  local Docker and root lifecycle targeting (mock CLI)"

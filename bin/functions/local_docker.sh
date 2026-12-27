@@ -7,6 +7,7 @@
 source "${BASH_SOURCE[0]%/*}/commands.sh"
 
 ci_docker_cli() {
+  require_command docker
   env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
     -u BUILDX_BUILDER -u BUILDX_CONFIG -u BUILDKIT_HOST docker "$@"
 }
@@ -22,6 +23,27 @@ ci_local_docker_endpoint() {
   # A named context can point at SSH or TCP. Never use those for CI.
   [[ "$endpoint" == unix:///* && "$endpoint" != *$'\n'* ]] || return 1
   printf '%s\n' "$endpoint"
+}
+
+# Inspection and container-only syntax checks cannot build an image. Do not
+# allocate or depend on Buildx state for these operations; still pin the socket
+# and clear inherited daemon/builder configuration. The run never pulls.
+ci_local_docker_probe() {
+  local endpoint="$1"
+  shift
+  [[ "$endpoint" == unix:///* && "$endpoint" != *$'\n'* ]] || return 1
+  require_command docker
+  case "${1:-}" in
+    image)
+      [[ "${2:-}" == inspect ]] || return 1
+      ci_docker_cli --host "$endpoint" "$@"
+      ;;
+    run)
+      shift
+      ci_docker_cli --host "$endpoint" run --pull never "$@"
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 ci_local_docker() (
