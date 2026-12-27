@@ -755,6 +755,10 @@ class NativeStackTests(unittest.TestCase):
                      "1. HOLD: wait", "2) **Merge hold:** wait",
                      "- [ ] HOLD: wait", "- [x] Please do not merge yet.",
                      "⛔ HOLD: wait", "⚠️ **Do not merge**", "🚫 Do not merge",
+                     "This PR is **on hold**", "**This PR** is _on hold_ for now",
+                     "Do **not** merge", "**⛔ HOLD:** wait", "**⚠️ Do not merge**",
+                     "**HOLD** wait for the owner", "Status: **HOLD** until review",
+                     "Hold.", "HELD!",
                      "> [!WARNING]\n> Do not merge", "> [!CAUTION]\n> **Merge hold:** wait"):
             with self.subTest(body=body):
                 remote = stack.capture_body_hold({"body": body})
@@ -766,6 +770,8 @@ class NativeStackTests(unittest.TestCase):
                      "This PR adds on-hold detection.", "Status: completed",
                      "1. Hold the scroll position", "- [ ] Review merge hold tests",
                      "> Please do not merge yet.", "> [!NOTE]\n> The hold policy is documented.",
+                     "**Hold the scroll position**", "> As the review said:\n> HOLD: wait",
+                     "> [!NOTE]\n> Tested.\n\n> As the review said:\n> HOLD: wait",
                      "```text\nPlease do not merge yet.\n```",
                      "> [!WARNING]\n> ```text\n> HOLD: example\n> ```",
                      "```text\n> [!WARNING]\n> HOLD: example\n```"):
@@ -775,7 +781,8 @@ class NativeStackTests(unittest.TestCase):
     def test_alert_code_cannot_hide_a_later_hold(self):
         for body in ("> [!WARNING]\n> ```text\n> HOLD: example\n> ```\n> HOLD: wait",
                      "> [!WARNING]\n> ```text\n> example\n\n**Merge hold:** wait",
-                     "> [!WARNING]\n> A note about testing.\n\nPlease do not merge yet."):
+                     "> [!WARNING]\n> A note about testing.\n\nPlease do not merge yet.",
+                     "```text\n> [!WARNING]\n> example\n```\nHOLD: wait"):
             with self.subTest(body=body):
                 self.assertTrue(stack.body_has_hold(body))
 

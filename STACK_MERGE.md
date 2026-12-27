@@ -30,7 +30,7 @@ Use an explicit hold label (`hold`, `held`, `on-hold`, `do-not-merge`, `blocked`
 
 - `HOLD:`, `HELD`, `On hold:`, `Merge hold:`, or `Status: HOLD` (the status prefix also supports the other hold markers).
 - `Do not merge`, `Please do not merge yet`, or `This PR is on hold` (also `PR` or `pull request` with an optional `This` or `The`).
-- Markdown headings, emphasis, ordered/unordered list items, task-list items, and an optional leading ⛔, 🚫, or ⚠️ icon, for example `- [ ] HOLD: wait`.
+- Markdown headings, emphasis around any of the words (for example, `This PR is **on hold**`), ordered/unordered list items, task-list items, and an optional leading ⛔, 🚫, or ⚠️ icon, for example `- [ ] HOLD: wait`.
 - Explicit lines inside GitHub alert blocks, for example `> [!WARNING]` followed by `> Do not merge`.
 
 The body-line parser is deliberately limited to these forms. Ordinary prose, ordinary blockquotes, fenced code and indented code are ignored; do not rely on a hold mentioned only in a paragraph, a comment, or other unrecognized formatting. Use a hold label or title marker when in doubt. The planner can conservatively refuse visible text that resembles a marker. An independent publication fence remains mandatory; body text does not supply authorization or replace branch protection.

@@ -827,12 +827,15 @@ def body_has_hold(body):
         marker = re.sub(r"^ {0,3}(?:#{1,6}[ \t]+)?"
                         r"(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?",
                         "", line)
-        marker = re.sub(r"^(?:(?:⛔|🚫|⚠)\ufe0f?[ \t]*)?[*_\[]*", "", marker).casefold()
+        marker = re.sub(r"^[*_]*(?:(?:⛔|🚫|⚠)\ufe0f?[ \t]*)?[*_\[]*", "", marker).casefold()
         hold = r"(?:merge[- ]hold|hold|held|on[- ]hold)"
-        if re.match(r"(?:please,?[ \t]+[*_]*)?do[- ]not[- ]merge\b"
-                    r"|(?:this |the )?(?:pr|pull request) is on[- ]hold\b"
-                    r"|(?:status[*_]*[ \t]*:[ \t]*[*_]*[ \t]*)?" + hold
-                    + r"(?=[ \t]*(?:[:\]*_.!–—-]|$))", marker):
+        directive = (r"(?:please,?[ \t]+[*_]*)?do[- ]not[- ]merge\b"
+                     r"|(?:this |the )?(?:pr|pull request) is on[- ]hold\b"
+                     r"|(?:status[*_]*[ \t]*:[ \t]*[*_]*[ \t]*)?" + hold
+                     + r"(?=[ \t]*(?:[:\]*_.!–—-]|$))")
+        # Emphasis may surround any words. Also test the original text because
+        # closing emphasis can be what ends a marker, as in "**HOLD** wait".
+        if any(re.match(directive, text) for text in (marker, re.sub(r"[*_]+", "", marker))):
             return True
     return False
 
