@@ -26,7 +26,8 @@ EXCLUSIONS = {
     "bin/templates/generic/compose.dev.yml": "scaffold template",
     "odin-http/compose.yml": "documented unsupported build; not executed",
 }
-COMPOSE_NAME = re.compile(r"compose(?:[._-].+)?\.ya?ml$")
+COMPOSE_NAME = re.compile(r"(?:docker-)?compose.*\.ya?ml$", re.IGNORECASE)
+STANDALONE_NAME = re.compile(r"(?:docker-)?compose(?:\.dev)?\.ya?ml$", re.IGNORECASE)
 ENDPOINT = re.compile(r"(?:_dashboard|[a-z0-9]+(?:-[a-z0-9]+)*)$")
 SHA = re.compile(r"[0-9a-f]{40}$")
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
@@ -46,7 +47,8 @@ def inventory(paths):
         if name in EXCLUSIONS:
             excluded[name] = EXCLUSIONS[name]
         elif (len(path.parts) == 2 and ENDPOINT.fullmatch(path.parts[0])
-              and path.name in ("compose.yml", "compose.dev.yml")):
+              and path.parts[0] != "odin-http"
+              and STANDALONE_NAME.fullmatch(path.name)):
             included.append(name)
         else:
             raise ValueError(f"Unclassified tracked Compose file: {name}")
@@ -111,7 +113,10 @@ def plan(config, project):
     require(re.fullmatch(r"[a-zA-Z0-9_-]+", name) is not None, "Invalid service name")
     require(not spec.get("network_mode") and not spec.get("privileged")
             and not spec.get("devices") and not spec.get("pid")
-            and not spec.get("ipc") and not spec.get("volumes_from"),
+            and not spec.get("ipc") and not spec.get("volumes_from")
+            and not spec.get("cap_add") and not spec.get("security_opt")
+            and not spec.get("userns_mode") and not spec.get("cgroup")
+            and not spec.get("uts"),
             "Unsafe container mode or host access")
     networks = config.get("networks") or {}
     require(set(networks) == {"default"} and not networks["default"].get("external")
@@ -306,7 +311,7 @@ def verify(path, evidence):
                     require(not cmd([*DOCKER, *resource, "--filter", selector], env).strip(),
                             "Project-owned runtime resources remain")
                 receipt["cleanup"] = "verified"
-        except (ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             receipt["cleanup"] = "failed"
             receipt["status"] = "failed"
             raise
@@ -343,17 +348,23 @@ def reconcile(manifest, receipts, expected_inventory, head, tested, identity):
     for path, receipt in sorted(actual.items()):
         published = receipt.get("configured_bindings")
         case = cases[path]
-        valid = (receipt.get("schema") == 2 and receipt.get("pr_head") == head
+        endpoint = path.split("/")[0]
+        routes = ("/",) if endpoint == "_dashboard" else ("/", f"/{endpoint}/")
+        valid = (type(receipt.get("schema")) is int and receipt["schema"] == 2
+                 and receipt.get("pr_head") == head
                  and all(receipt.get(k) == v for k, v in identity.items())
                  and all(receipt.get(k) == case.get(k) for k in
                          ("project", "service", "internal_port", "configured_bindings"))
                  and receipt.get("tested_commit") == tested
                  and receipt.get("runner") == "github-hosted-linux-amd64"
                  and receipt.get("docker_target") == "local Unix socket"
-                 and receipt.get("status") == "passed" and receipt.get("cleanup") == "verified"
+                 and receipt.get("status") == "passed" and receipt.get("phase") == "verified"
+                 and receipt.get("cleanup") == "verified"
                  and receipt.get("network_mode") == "verified-project-default-bridge"
-                 and receipt.get("http_status") == 200 and receipt.get("content_type") == "text/html"
-                 and receipt.get("route") in ("/", "/" + path.split("/")[0] + "/")
+                 and type(receipt.get("http_status")) is int and receipt["http_status"] == 200
+                 and receipt.get("content_type") == "text/html"
+                 and receipt.get("route") in routes
+                 and type(receipt.get("internal_port")) is int
                  and receipt.get("heading") in ("server-rendered", "browser-rendered")
                  and isinstance(published, dict) and published == receipt.get("observed_bindings"))
         if published:
@@ -371,7 +382,8 @@ def reconcile(manifest, receipts, expected_inventory, head, tested, identity):
             except (AttributeError, KeyError, TypeError, ValueError):
                 valid = False
         else:
-            valid = valid and receipt.get("access") == "project-bridge-only"
+            valid = (valid and receipt.get("access") == "project-bridge-only"
+                     and "nonloopback_refused_interfaces" not in receipt)
         if not valid:
             failed.append(path)
     return {"pr_head": head, "tested_commit": tested, **identity, "expected": len(expected),
