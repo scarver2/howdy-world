@@ -5,6 +5,9 @@ WORKDIR /app
 
 RUN apk add --no-cache build-base cargo clang21-libclang
 
+ENV BUNDLE_VERSION=4.1.4 \
+    BUNDLE_FROZEN=true
+
 COPY Gemfile Gemfile.lock ./
 RUN LIBCLANG_PATH=/usr/lib/llvm21/lib bundle install
 

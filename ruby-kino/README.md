@@ -12,6 +12,8 @@ Ruby 4.1.0, the version pinned in the `Gemfile`. `brew install ruby` installs wh
 mise use ruby@4.1.0
 ```
 
+Kino 0.8.2 is built from its source gem for Ruby 4.1.0; install a Rust toolchain, C build tools, and libclang on your development machine. The Dockerfile supplies these build prerequisites.
+
 ## Run locally
 
 ```bash
