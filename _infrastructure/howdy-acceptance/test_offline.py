@@ -1,9 +1,10 @@
 # _infrastructure/howdy-acceptance/test_offline.py
-"""Offline regression tests: no Docker daemon, SSH or network is used.
+"""Offline regression tests: no Docker daemon, SSH connection or network is used.
 
 - Source: immutable Git object reads, inert replace refs, hash binding.
 - Broker client: the v1 lifecycle against an in-memory broker, every stop
   condition, the reservation, and read-only recovery after an interrupted build.
+- Connection (test_connection.py): the pinned route and the owner approval.
 - Isolation: the Clojure, dashboard and NGINX slot projects.
 """
 import base64
@@ -16,11 +17,14 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
 import broker_client as bc
+import connection
 import isolation
 import source
 
@@ -64,11 +68,12 @@ def validate_v1(raw):
     req = json.loads(raw)
     verb = req["verb"]
     assert req["v"] == 1 and verb in VERB_FIELDS, req
-    allowed = {"v", "request_id", "issued_at", "verb"} | VERB_FIELDS[verb]
+    allowed = {"v", "request_id", "issued_at", "verb", "grant"} | VERB_FIELDS[verb]
     required = allowed - ({"peer_slot"} if verb == "probe" else set())
     assert required <= set(req) <= allowed, req
     assert UUID4_RE.fullmatch(req["request_id"]) and ISO_RE.fullmatch(req["issued_at"]), req
     assert req.get("slot", "w1") in bc.SLOTS
+    assert set(req["grant"]) == {"approval_sha256", "route_sha256", "run_id"}, req
     if verb == "stage":
         assert set(req["files"]) == {"app.py", "marker"} and re.fullmatch(r"[0-9a-f]{40}", req["revision"])
         for value in req["files"].values():
@@ -76,6 +81,25 @@ def validate_v1(raw):
     if verb == "probe":
         assert (req["target"] == "peer") == ("peer_slot" in req)
     return req
+
+
+def approval_record(sources, **changes):
+    """A valid approval for these sources, as the owner would write it."""
+    at = time.time()
+    record = {"v": 1, "approval_id": str(uuid.uuid4()), "decision": "https://example.invalid/decision",
+              "bundle_sha256": "b" * 64, "route_sha256": "c" * 64, "not_before": bc.iso(at - 60),
+              "expires_at": bc.iso(at + 3600),
+              "workload": {s: {"revision": sources[s]["commit"], "app_sha256": bc.sha256(sources[s]["files"]["app.py"]),
+                               "marker_sha256": bc.sha256(sources[s]["files"]["marker"])} for s in bc.SLOTS}}
+    record.update(changes)
+    return record
+
+
+def approve(transport, sources):
+    """Give an in-memory transport an owner approval; the operator's files are tested in test_connection.py."""
+    transport.approval = connection.Approval(json.dumps(approval_record(sources)).encode())
+    transport.check = lambda now: transport.approval.check(now)
+    return transport
 
 
 RUN_ID = "11111111-1111-4111-8111-111111111111"
@@ -204,13 +228,17 @@ class Harness(unittest.TestCase):
         self.sources = bc.load_sources(self.repo, self.commits)
         self.state = Path(self.tmp) / "state"
         self.scope = Path(self.tmp) / "scope"
-        self.broker = FakeBroker()
+        self.broker = approve(FakeBroker(), self.sources)
         self.out = io.StringIO()
+        # No test may find a real operator file on the machine it runs on.
+        absent = mock.patch.object(connection, "OPERATOR_DIR", Path(self.tmp) / "no-operator-files")
+        absent.start()
+        self.addCleanup(absent.stop)
 
     def tearDown_state(self):
         for path in (self.state, self.scope):
             shutil.rmtree(path, ignore_errors=True)
-        self.broker = FakeBroker()
+        self.broker = approve(FakeBroker(), self.sources)
 
     def ledger(self, state=None):
         return bc.Ledger(state or self.state, self.scope)
@@ -430,7 +458,7 @@ class StopTests(Harness):
                 raise BrokenPipeError
             return real(payload)
 
-        self.assertEqual(self.run_client(flaky), 1)
+        self.assertEqual(self.run_client(approve(flaky, self.sources)), 1)
         self.assertEqual(calls, ["inventory", "stage"], "the run stops at the failed send")
 
     def test_a_refusal_that_is_not_an_object_is_a_mismatch(self):
@@ -546,7 +574,7 @@ class ReservationTests(Harness):
             ledger = self.ledger()
             barrier.wait()
             try:
-                ledger.reserve(f"run-{i}", {})
+                ledger.reserve(f"run-{i}", {}, str(uuid.uuid4()))
                 results.append("won")
                 ledger.close()
             except bc.Stop:
@@ -569,7 +597,7 @@ class ReservationTests(Harness):
         self.assertFalse(any((Path(self.tmp) / "other-state").glob("*.jsonl")), "the refused run journals nothing")
 
     def test_another_state_directory_is_refused_while_a_run_is_active(self):
-        other, refused = FakeBroker(), []
+        other, refused = approve(FakeBroker(), self.sources), []
 
         def mid_run(b, r):
             try:
@@ -704,10 +732,11 @@ class RecoveryTests(Harness):
 
         def inventory_then_try_a_run(payload):
             try:
-                bc.run(FakeBroker(), self.ledger(Path(self.tmp) / "other"), self.sources, out=io.StringIO())
+                bc.run(approve(FakeBroker(), self.sources), self.ledger(Path(self.tmp) / "other"), self.sources, out=io.StringIO())
             except bc.Stop as stop:
                 started.append(stop.code)
             return real(payload)
+        inventory_then_try_a_run.approval, inventory_then_try_a_run.check = self.broker.approval, self.broker.check
         bc.recover(self.ledger(), inventory_then_try_a_run)
         self.assertEqual(started, ["busy"])
 
@@ -912,7 +941,7 @@ class RecoveryTests(Harness):
 
     def test_a_failing_journal_close_still_releases_the_scope_lock(self):
         ledger = self.ledger()
-        ledger.reserve(RUN_ID, {})
+        ledger.reserve(RUN_ID, {}, str(uuid.uuid4()))
         real = ledger.journal
         broken = mock.Mock(closed=False)
         broken.close.side_effect = OSError("flush failed")

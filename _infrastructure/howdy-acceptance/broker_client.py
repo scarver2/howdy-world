@@ -1,16 +1,20 @@
 # _infrastructure/howdy-acceptance/broker_client.py
-"""Offline client for the Atlantis restricted development broker, request contract v1.
+"""Client for the Atlantis restricted development broker, request contract v1.
 
 This replaces the raw Docker lifecycle of the first harness. It never talks to a
 Docker daemon, an SSH config or a Docker context. Every operation is one broker v1
 request for one of the broker's two fixed worker slots, w1 and w2, and the broker
 decides names, images, networks and cleanup.
 
-This file has no live transport. `run` refuses unless a transport is passed in
-from code, and the CLI passes none: a reviewed, pinned transport and an
-owner-opened G3 window are prerequisites for any live use.
+The only connection is connection.py: a pinned route and a one-time owner
+approval, both read from operator-owned files. Without them `run` refuses, and
+an owner-opened G3 window is still needed for any live use.
 
 Fail closed:
+- Each slot's commit, app and marker must be the ones the owner approved for that
+  slot. That, the route and the approval's dates are checked before anything is
+  reserved or sent, and the dates and files again before every request. An
+  approval is used up by the first run that reserves with it, whatever happens.
 - One run at a time against the broker's fixed slots. The reservation lives in
   one fixed scope per user (SCOPE_DIR), not in the caller's state directory, so
   a run with another state directory is refused too. A run holds the scope lock
@@ -45,7 +49,9 @@ import time
 import uuid
 from pathlib import Path
 
+import connection
 import source
+from connection import Stop
 
 PROTOCOL = 1
 SLOTS = ("w1", "w2")
@@ -65,14 +71,6 @@ NOT_READY = frozenset({"URLError", "ConnectionRefusedError", "ConnectionResetErr
 SCOPE_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "howdy-acceptance" / "atlantis-broker-v1"
 # Which verbs can create a resource of each kind, for attributing unknown outcomes.
 CREATES = {"image": {"stage"}, "network": {"up"}, "volume": {"up"}, "container": {"up", "probe"}}
-
-
-class Stop(Exception):
-    """The run stopped. Nothing more is sent."""
-
-    def __init__(self, code, detail):
-        super().__init__(f"{code}: {detail}")
-        self.code, self.detail = code, detail
 
 
 def iso(ts):
@@ -162,7 +160,22 @@ class Ledger:
             raise Stop("busy", "another run or recovery is active in the broker scope") from None
         self.lock = fd
 
-    def reserve(self, run_id, meta):
+    def _use_approval(self, approval_id):
+        """Mark the approval used, for good. Durable before the first request."""
+        used = self.scope / "used-approvals"
+        try:
+            os.mkdir(used, 0o700)
+            self._sync_dir(self.scope)
+        except FileExistsError:
+            pass
+        self._check_dir(used)
+        try:
+            os.mkdir(used / approval_id, 0o700)
+        except FileExistsError:
+            raise Stop("approval_used", "this approval was already used by an earlier run") from None
+        self._sync_dir(used)
+
+    def reserve(self, run_id, meta, approval_id):
         self.acquire()
         try:
             try:
@@ -184,6 +197,12 @@ class Ledger:
                 fh.flush()
                 os.fsync(fh.fileno())
             self._sync_dir(self.scope)
+            try:
+                self._use_approval(approval_id)
+            except Stop:
+                os.unlink(self.scope / "reservation")  # ours, just made; nothing was sent under it
+                self._sync_dir(self.scope)
+                raise
             jfd = os.open(self.dir / f"{run_id}.jsonl", flags | os.O_APPEND, 0o600)
             self.journal = os.fdopen(jfd, "a")
             self._sync_dir(self.dir)
@@ -335,7 +354,9 @@ class Client:
 
     def call(self, verb, files=None, **fields):
         rid = str(uuid.uuid4())
-        req = {"v": PROTOCOL, "request_id": rid, "issued_at": iso(self.clock()), "verb": verb, **fields}
+        self.transport.check(self.clock())  # before the request is journaled: a refusal here means nothing was sent
+        req = {"v": PROTOCOL, "request_id": rid, "issued_at": iso(self.clock()), "verb": verb,
+               "grant": self.transport.approval.grant(self.run_id), **fields}
         if files is not None:
             req["files"] = {k: base64.b64encode(v).decode() for k, v in files.items()}
         payload = json.dumps(req, sort_keys=True, separators=(",", ":")).encode()
@@ -467,10 +488,13 @@ class Run:
 def run(transport, ledger, sources, clock=time.time, sleep=time.sleep, out=sys.stdout):
     """Reserve, run the lifecycle, and release only on a clean finish. Returns 0 or 1."""
     if transport is None:
-        raise Stop("no_transport", "this adapter has no live transport; a reviewed pinned transport "
+        raise Stop("no_transport", "no live transport; a reviewed pinned route, an owner approval "
                                    "and an owner-opened G3 window are required")
+    transport.check(clock())
+    transport.approval.check_sources(sources)
     run_id = str(uuid.uuid4())
-    ledger.reserve(run_id, {"created_at": iso(clock()), "commits": {s: sources[s]["commit"] for s in SLOTS}})
+    ledger.reserve(run_id, {"created_at": iso(clock()), "commits": {s: sources[s]["commit"] for s in SLOTS},
+                            "approval_sha256": transport.approval.sha256}, transport.approval.id)
     try:
         ledger.record({"run_id": run_id, "event": "start", "sources": {s: sources[s]["receipt"] for s in SLOTS}})
         client = Client(transport, ledger, run_id, clock)
@@ -779,6 +803,14 @@ def _recover(ledger, transport, clock):
         report["verdict"] = "journal only; no inventory was requested"
         report.update(journal_only)
         return report
+    try:
+        if transport.approval.sha256 != held.get("approval_sha256"):
+            raise Stop("approval_mismatch", "the reserved run used another approval")
+        transport.check(clock())
+    except Stop as stop:
+        report["verdict"] = f"{stop.code}: {stop.detail}; no inventory was requested; the owner inspects on Atlantis"
+        report.update(journal_only)
+        return report
     ledger.open_journal(run_id)
     ledger.record({"run_id": run_id, "event": "recover", "at": iso(clock())})
     try:
@@ -804,7 +836,7 @@ def _recover(ledger, transport, clock):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Howdy World acceptance through the restricted broker (offline).")
+    ap = argparse.ArgumentParser(description="Howdy World acceptance through the restricted broker.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("verify-source", "run"):
         p = sub.add_parser(name)
@@ -824,7 +856,7 @@ def main(argv=None):
         if args.cmd == "verify-source":
             print(json.dumps({s: sources[s]["receipt"] for s in SLOTS}, indent=2, sort_keys=True))
             return 0
-        return run(None, Ledger(args.state_dir), sources)
+        return run(connection.Connection(), Ledger(args.state_dir), sources)
     except Stop as stop:
         print(f"STOP {stop.code}: {stop.detail}", file=sys.stderr)
         return 2

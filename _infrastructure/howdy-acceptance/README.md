@@ -4,8 +4,10 @@
 WO-HW-065-R1 rebuild of [#65](https://github.com/scarver2/howdy-world/pull/65)'s
 offline restricted-broker adaptation. The first harness (#65 at `ab5edfee`)
 drove Docker directly over an SSH context; that lifecycle is superseded and not
-restored here. Everything below runs offline: no Docker daemon, SSH, Atlantis or
-network is used, and this directory has no live transport.
+restored here. The tests run offline: no Docker daemon, SSH connection, Atlantis or
+network is used. The one connection (`connection.py`) refuses until an operator
+installs a pinned route and a one-time owner approval, and nothing in this
+repository says where the broker is.
 
 ## Run it
 
@@ -13,7 +15,7 @@ From the repository root, with Git and Python 3.9+:
 
 ```sh
 python3 -B _infrastructure/howdy-acceptance/worktrees.py
-python3 -B -m unittest discover -s _infrastructure/howdy-acceptance -p test_offline.py -v
+python3 -B -m unittest discover -s _infrastructure/howdy-acceptance -p 'test_*.py' -v
 ```
 
 `worktrees.py` is unchanged from `ab5edfee`: two workers overlap on separate
@@ -28,15 +30,33 @@ pointed at a socket that does not exist.
 | --- | --- |
 | `source.py` | Reads fixture files from an approved commit. Each commit, tree and blob read is hashed and compared with its ID; replacement objects and lazy fetching are disabled, so a partial clone's missing object is an error, never fetched; inherited `GIT_*`, config and hooks are dropped; only regular files are exported. |
 | `broker_client.py` | The lifecycle as broker v1 requests for the fixed slots `w1` and `w2`: empty starting inventory, stage each slot from its own worker commit, up, self and cross-slot probes, stop/start, down/re-up, down, purge, empty final inventory. |
+| `connection.py` | The pinned SSH route and the one-time owner approval, both read from operator-owned files. |
 | `isolation.py` | Per-worker Compose projects for the initial scope: Clojure, the dashboard and the NGINX proxy. |
 | `fixture/` | The fixture app the broker stages, and one marker per slot. |
-| `test_offline.py` | Regression tests for all of the above, against an in-memory broker. |
+| `test_offline.py` | Regression tests for the client, source and isolation, against an in-memory broker. |
+| `test_connection.py` | Regression tests for the route and approval. The real connection code runs; only SSH itself is replaced. |
 
 ## Broker client rules
 
 - **Source.** Each slot's `app.py` and marker come from that slot's approved
   commit through `source.py`, and the broker's `files_sha256` and `revision` must
   match what was sent. The two slots need different commits.
+- **Approval.** `run` needs `/etc/howdy-acceptance/route.json` and
+  `/etc/howdy-acceptance/approval.json`. Both, and every folder above them, must
+  belong to root and be writable by no one else. No option or environment
+  variable changes either path. The approval names the route by its SHA-256,
+  binds each slot to one commit, app hash and marker hash, and has a start and an
+  end. All of that is checked before anything is reserved or sent. Both files are
+  read again before every request: if either changed or is gone, or the approval
+  has ended, the run stops, so removing the approval stops a run. The first run
+  that reserves with an approval uses it up, whatever happens next; that is kept
+  under the scope's `used-approvals/`. Every request carries `grant` (approval
+  digest, route digest, run ID) so the broker can hold the approval to one run too.
+- **Route.** `route.json` is `{"v": 1, "host", "port", "user", "host_key",
+  "identity_file"}`. SSH runs with no config file, agent, proxy, forwarding or
+  shared connection, and accepts only the pinned `ssh-ed25519` host key. The answer
+  must be exactly one JSON object on one line; anything else is an unknown outcome.
+  The broker cannot see which host key was accepted, so that check is only here.
 - **Reservation.** Broker v1 has two fixed slots, so one reservation scope per
   local user covers them: `~/.local/state/howdy-acceptance/atlantis-broker-v1/`
   (from the account's passwd entry, not `$HOME`; no CLI option changes it). The
@@ -46,7 +66,7 @@ pointed at a socket that does not exist.
   reservation records the run ID and the run's state directory. A run with any
   state directory is refused while another run is active (`busy`) or while a
   reservation exists (`reserved`). The run ID is generated here; no caller-chosen
-  run ID or self-asserted approval URL is accepted. The reservation is released
+  run ID or self-asserted approval is accepted. The reservation is released
   only when the run finishes cleanly. This serializes runs on this account only:
   exclusivity across accounts or hosts is the broker's and the G3 window's.
 - **Journal.** Each request is written to `<state-dir>/<run-id>.jsonl`, and
@@ -87,7 +107,8 @@ pointed at a socket that does not exist.
   that does not follow an empty inventory is reported for the owner to inspect. Without a transport (as the CLI runs it), a valid journal
   gives a journal-only report: no `recover` line and no inventory request. With
   a transport supplied from code, it writes a `recover` line and
-  makes one read-only `inventory` request, whose rows must
+  makes one read-only `inventory` request (only under the approval that run used, while it
+  still holds), whose rows must
   have one of the four kinds, a fixed slot and string fields. Each registered
   resource is:
   - *owned*: this run got its ID back in an ok answer, for the same slot and kind.
@@ -103,8 +124,9 @@ pointed at a socket that does not exist.
   Any ambiguous resource means no cleanup is proposed. Proposed cleanup requests
   are never sent: they need separate recovery authorization.
 
-The CLI's `run` always refuses with `no_transport`. A reviewed, pinned transport
-and an owner-opened G3 window are prerequisites for any live use.
+The CLI's `run` refuses with `no_transport` while the operator's files are absent.
+The CLI's `recover` reads the journal only. An owner-opened G3 window is still a
+prerequisite for any live use: installing the files does not open one.
 
 ## Clojure, dashboard and NGINX
 
