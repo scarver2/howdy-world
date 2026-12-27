@@ -892,24 +892,43 @@ def validate_remote(remote, branch, base):
         raise Refusal(f"PR #{number} is not open")
 
 
-def latest_exact_approval(reviews, author, head):
-    """Require an independent, trusted approval on the captured commit."""
-    latest = {}
-    for review in sorted(reviews, key=lambda item: (item.get("submitted_at") or "", item["id"])):
-        reviewer = (review.get("user") or {}).get("login")
-        if reviewer and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
-            latest[reviewer.casefold()] = review
-    trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
-    if any(name != (author or "").casefold() and review["state"] == "CHANGES_REQUESTED"
-           and review.get("author_association") in trusted for name, review in latest.items()):
+def user_identity(user):
+    """GitHub's stable node ID and case-folded login; no inferred identity."""
+    if not isinstance(user, dict):
+        return None
+    login, node_id = user.get("login"), user.get("id")
+    if (not isinstance(login, str) or not login or login != login.strip()
+            or not isinstance(node_id, str) or not node_id or node_id != node_id.strip()):
+        return None
+    return login.casefold(), node_id
+
+
+def latest_exact_approval(reviews, author, head, contributors):
+    """Require trusted approval from neither the PR opener nor a commit contributor."""
+    opener = user_identity(author)
+    if opener is None:
         return False
-    return bool(author) and any(
-        name != author.casefold()
-        and review["state"] == "APPROVED"
-        and review.get("commit_id") == head
-        and review.get("author_association") in trusted
-        for name, review in latest.items()
-    )
+    excluded_logins = {login for login, _ in contributors} | {opener[0]}
+    excluded_ids = {node_id for _, node_id in contributors} | {opener[1]}
+    latest = {}
+    trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
+    for review in sorted(reviews, key=lambda item: (item.get("submitted_at") or "", item["id"])):
+        if review.get("state") not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            continue
+        actor = user_identity(review.get("user"))
+        if actor is None:
+            if review.get("author_association") in trusted:
+                return False
+            continue
+        latest[actor[1]] = actor, review
+    if any(review["state"] == "CHANGES_REQUESTED" and review.get("author_association") in trusted
+           for _, review in latest.values()):
+        return False
+    return any(actor[0] not in excluded_logins and actor[1] not in excluded_ids
+               and review["state"] == "APPROVED"
+               and review.get("commit_id") == head
+               and review.get("author_association") in trusted
+               for actor, review in latest.values())
 
 
 def body_has_hold(body):
@@ -996,9 +1015,9 @@ def validate_merge_gate(remote, expected_head, expected_base):
             or remote.get("reviewDecision") != "APPROVED"):
         raise Refusal("PR is not open, ready and approved")
     if not latest_exact_approval(remote.get("reviews") or [],
-                                 (remote.get("author") or {}).get("login") or "",
-                                 expected_head):
-        raise Refusal("No independent approval on the exact head")
+                                 remote.get("author"),
+                                 expected_head, contributor_identities(remote)):
+        raise Refusal("No independent noncontributor approval on the exact head")
     if has_hold(remote):
         raise Refusal("PR has an explicit hold marker")
     checks = remote.get("statusCheckRollup") or []
@@ -1025,9 +1044,9 @@ def require_fresh_context(remote, boundary):
     """Require newly completed checks and approval after a changed base/head context."""
     validate_merge_gate(remote, remote["headRefOid"], remote["baseRefOid"])
     reviews = [r for r in remote.get("reviews", []) if at_or_after(r.get("submitted_at"), boundary)]
-    if not latest_exact_approval(reviews, (remote.get("author") or {}).get("login") or "",
-                                 remote["headRefOid"]):
-        raise Refusal("Fresh independent approval required after stage context changed")
+    if not latest_exact_approval(reviews, remote.get("author"),
+                                 remote["headRefOid"], contributor_identities(remote)):
+        raise Refusal("Fresh independent noncontributor approval required after stage context changed")
     for check in remote.get("statusCheckRollup", []):
         if not at_or_after(check.get("completedAt") or check.get("createdAt"), boundary):
             raise Refusal("Fresh checks required after stage context changed")
@@ -1295,8 +1314,146 @@ def queue_snapshot(repository, number, run=command):
 def review_snapshot(repository, number, run=command):
     rows = run("gh", "api", "--paginate",
                f"repos/{repository}/pulls/{number}/reviews?per_page=100",
-               "--jq", ".[] | {id, user: {login: .user.login}, state, commit_id, author_association, submitted_at}")
+               "--jq", ".[] | {id, user: {login: .user.login, id: .user.node_id}, state, commit_id, author_association, submitted_at}")
     return [json.loads(row) for row in rows.splitlines()]
+
+
+CONTRIBUTOR_IDENTITY_FIELDS = ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")
+
+
+def valid_commit_oid(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def contributor_identities(remote):
+    """Require a complete exact-context projection, not a caller's unbound login list."""
+    snapshot = remote.get("contributorSnapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("complete") is not True:
+        raise Refusal("Complete PR contributor identity snapshot required")
+    identity = snapshot.get("identity")
+    repo = remote.get("repository")
+    captured_repo = snapshot.get("repository")
+    if (not isinstance(repo, str) or not repo or not isinstance(captured_repo, str)
+            or captured_repo.casefold() != repo.casefold()
+            or not isinstance(identity, dict)
+            or any(field not in identity or field not in remote
+                   or identity[field] != remote[field] for field in CONTRIBUTOR_IDENTITY_FIELDS)
+            or type(identity["number"]) is not int or identity["number"] < 1
+            or not all(isinstance(identity[field], str) and identity[field]
+                       for field in ("headRefName", "baseRefName"))
+            or not all(valid_commit_oid(identity[field]) for field in ("headRefOid", "baseRefOid"))):
+        raise Refusal("Contributor identity snapshot belongs to a different PR context")
+    commits = snapshot.get("commits")
+    count = snapshot.get("commitCount")
+    if not isinstance(commits, dict) or type(count) is not int or count < 1 or len(commits) != count:
+        raise Refusal("Incomplete PR contributor commit set")
+    if identity["headRefOid"] not in commits:
+        raise Refusal("Contributor commit set lacks the exact head")
+    result = set()
+    for oid, actors in commits.items():
+        if not valid_commit_oid(oid) or not isinstance(actors, list) or not actors:
+            raise Refusal("Incomplete or malformed PR contributor identity")
+        for actor in actors:
+            actor_id = user_identity(actor)
+            if actor_id is None:
+                raise Refusal("Incomplete or malformed PR contributor identity")
+            result.add(actor_id)
+    return result
+
+
+def actor_identity(actor):
+    """Retain only attributable GitHub account identifiers, never raw commit emails."""
+    identity = user_identity(actor.get("user") if isinstance(actor, dict) else None)
+    if identity is None:
+        raise Refusal("PR commit contains an unresolved contributor identity")
+    return identity
+
+
+def contributor_snapshot(repository, remote, run=command):
+    """Read all PR commits and author/coauthor identities, bound to every page's refs."""
+    owner, name = repository.split("/")
+    if any(field not in remote for field in CONTRIBUTOR_IDENTITY_FIELDS):
+        raise Refusal("Incomplete PR contributor inspection context")
+    identity = {field: remote[field] for field in CONTRIBUTOR_IDENTITY_FIELDS}
+    query = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+      repository(owner: $owner, name: $name) {
+        nameWithOwner
+        pullRequest(number: $number) {
+          number headRefName headRefOid baseRefName baseRefOid
+          commits(first: 50, after: $cursor) {
+            totalCount pageInfo { hasNextPage endCursor }
+            nodes { commit {
+              oid
+              authors(first: 100) {
+                totalCount pageInfo { hasNextPage }
+                nodes { user { login id } }
+              }
+              committer { user { login id } }
+            } }
+          }
+        }
+      }
+    }"""
+    commits = {}
+    count = None
+    cursor = None
+    seen_cursors = set()
+    while True:
+        args = ["gh", "api", "graphql", "-f", f"query={query}",
+                "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={identity['number']}"]
+        if cursor is not None:
+            args.extend(["-f", f"cursor={cursor}"])
+        try:
+            result = json.loads(run(*args))
+            if result.get("errors"):
+                raise Refusal("Unable to establish PR contributor identities")
+            repo = result["data"]["repository"]
+            pr = repo["pullRequest"]
+            if (repo["nameWithOwner"].casefold() != repository.casefold()
+                    or any(pr.get(field) != identity[field] for field in CONTRIBUTOR_IDENTITY_FIELDS)):
+                raise Refusal("PR repository or refs changed during contributor inspection")
+            connection = pr["commits"]
+            total = connection["totalCount"]
+            page = connection["pageInfo"]
+            nodes = connection["nodes"]
+            if (type(total) is not int or total < 1 or (count is not None and total != count)
+                    or not isinstance(nodes, list) or not nodes or len(nodes) > 50
+                    or type(page["hasNextPage"]) is not bool):
+                raise Refusal("Incomplete or changed PR contributor commit pagination")
+            count = total
+            for node in nodes:
+                commit = node["commit"]
+                oid = commit["oid"]
+                if not valid_commit_oid(oid) or oid in commits:
+                    raise Refusal("Duplicate or invalid contributor commit OID")
+                authors = commit["authors"]
+                actors = authors["nodes"]
+                # A commit with more than 100 attributed authors cannot be completely
+                # established by this bounded nested query. Do not use partial evidence.
+                if (not isinstance(actors, list) or not actors
+                        or type(authors["totalCount"]) is not int
+                        or authors["totalCount"] != len(actors) or len(actors) > 100
+                        or authors["pageInfo"]["hasNextPage"] is not False):
+                    raise Refusal("Incomplete PR commit author/coauthor identity set")
+                identities = {actor_identity(actor) for actor in actors}
+                identities.add(actor_identity(commit["committer"]))
+                commits[oid] = [{"login": login, "id": node_id}
+                                for login, node_id in sorted(identities)]
+            if len(commits) > count:
+                raise Refusal("PR contributor commit count changed during pagination")
+            if not page["hasNextPage"]:
+                break
+            cursor = page["endCursor"]
+            if (len(commits) >= count or not isinstance(cursor, str) or not cursor
+                    or cursor in seen_cursors):
+                raise Refusal("Invalid contributor commit pagination cursor")
+            seen_cursors.add(cursor)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise Refusal("Malformed or incomplete PR contributor response") from exc
+    snapshot = {"complete": True, "repository": repository, "identity": identity,
+                "commitCount": count, "commits": commits}
+    contributor_identities(dict(remote, contributorSnapshot=snapshot))
+    return snapshot
 
 
 REMOTE_FIELDS = ("number,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,"
@@ -1319,6 +1476,11 @@ def remote_pr(repository, number, run=command):
     remote["queue"] = {"mergeQueueEntry": queue["mergeQueueEntry"],
                        "autoMergeRequest": queue["autoMergeRequest"]}
     remote["reviews"] = review_snapshot(repository, number, run=run)
+    remote["repository"] = repository
+    # An unapproved PR cannot pass the merge gate; avoid querying commit actors
+    # for hold-only/noneligible snapshots. Any approved snapshot must prove them.
+    if remote.get("reviewDecision") == "APPROVED" and remote.get("state") == "OPEN":
+        remote["contributorSnapshot"] = contributor_snapshot(repository, remote, run=run)
     return remote
 
 

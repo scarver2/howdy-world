@@ -19,6 +19,46 @@ def inventory_entry(number, head, base, head_repo="example/repo"):
             "headRepository": head_repo, "baseRepository": "example/repo"}
 
 
+def fixture_user(login):
+    return {"login": login, "id": "user-" + login.casefold()}
+
+
+def fixture_contributors(remote, logins=("author",)):
+    remote["repository"] = "example/repo"
+    remote["contributorSnapshot"] = {
+        "complete": True, "repository": "example/repo",
+        "identity": {field: remote[field] for field in
+                     ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")},
+        "commitCount": 1, "commits": {remote["headRefOid"]: [fixture_user(login) for login in logins]}}
+    return remote
+
+
+def actor(login):
+    return {"user": fixture_user(login) if login is not None else None}
+
+
+def contributor_node(oid, logins=("author",), committer="author"):
+    return {"commit": {"oid": oid, "authors": {"totalCount": len(logins),
+            "pageInfo": {"hasNextPage": False}, "nodes": [actor(login) for login in logins]},
+            "committer": actor(committer)}}
+
+
+def contributor_page(remote, nodes=None, total=None, has_next=False, cursor=None,
+                     repository="example/repo"):
+    if nodes is None:
+        nodes = [contributor_node(remote["headRefOid"])]
+    pr = {key: remote[key] for key in
+          ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")}
+    pr["commits"] = {"totalCount": len(nodes) if total is None else total,
+                     "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+                     "nodes": nodes}
+    return {"data": {"repository": {"nameWithOwner": repository, "pullRequest": pr}}}
+
+
+def is_contributor_query(args):
+    return any("commits(first:" in arg for arg in args if arg.startswith("query="))
+
+
 class FixtureFence:
     """The simulated host serializes its writers for the fixture only."""
     def __init__(self, held=True):
@@ -83,21 +123,23 @@ class PlannerTests(unittest.TestCase):
 
     def test_independent_changes_requested_blocks_other_approval(self):
         reviews = [
-            {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
+            {"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
              "commit_id": "a" * 40, "author_association": "MEMBER"},
-            {"id": 2, "user": {"login": "other"}, "state": "CHANGES_REQUESTED",
+            {"id": 2, "user": fixture_user("other"), "state": "CHANGES_REQUESTED",
              "commit_id": "b" * 40, "author_association": "COLLABORATOR"},
         ]
-        self.assertFalse(stack.latest_exact_approval(reviews, "author", "a" * 40))
+        self.assertFalse(stack.latest_exact_approval(reviews, fixture_user("author"), "a" * 40, {("author", "user-author")}))
         reviews.append(dict(reviews[1], id=3, state="DISMISSED"))
-        self.assertTrue(stack.latest_exact_approval(reviews, "author", "a" * 40))
+        self.assertTrue(stack.latest_exact_approval(reviews, fixture_user("author"), "a" * 40, {("author", "user-author")}))
 
     def test_merge_gate_rejects_stale_and_unapproved(self):
-        remote = dict(headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN",
+        remote = dict(number=104, headRefName="feature/104", baseRefName="main",
+                      headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN",
                       reviewDecision="APPROVED", mergeStateStatus="CLEAN",
                       mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}],
-                      author={"login": "author"}, reviews=[{"id": 1, "user": {"login": "reviewer"},
+                      author=fixture_user("author"), reviews=[{"id": 1, "user": fixture_user("reviewer"),
                       "state": "APPROVED", "commit_id": "a" * 40, "author_association": "MEMBER"}])
+        fixture_contributors(remote)
         stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
         for change in ({"headRefOid": "c" * 40}, {"baseRefOid": "c" * 40},
                        {"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"},
@@ -329,8 +371,9 @@ class SnapshotTests(unittest.TestCase):
                                     headRefOid=head, baseRefOid=previous, state="OPEN",
                                     reviewDecision="APPROVED", mergeStateStatus="CLEAN",
                                     mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}],
-                                    author={"login": "author"}, reviews=[{"id": i, "user": {"login": "reviewer"},
+                                    author=fixture_user("author"), reviews=[{"id": i, "user": fixture_user("reviewer"),
                                     "state": "APPROVED", "commit_id": head, "author_association": "MEMBER"}])
+            fixture_contributors(branch["remote"])
             inventory.append(inventory_entry(branch["pr"]["number"], branch["name"], branch["base"]))
             previous = head
         result = stack.validate_snapshot(self.stack, repository, [104], inventory)
@@ -805,13 +848,13 @@ class NativeStackTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)["exit_code"], 2)
 
     def test_exact_approval_rejects_stale_self_or_dismissed(self):
-        review = {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
+        review = {"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
                   "commit_id": "a" * 40, "author_association": "MEMBER"}
-        self.assertTrue(stack.latest_exact_approval([review], "author", "a" * 40))
-        self.assertFalse(stack.latest_exact_approval([review], "reviewer", "a" * 40))
-        self.assertFalse(stack.latest_exact_approval([review], "author", "b" * 40))
+        self.assertTrue(stack.latest_exact_approval([review], fixture_user("author"), "a" * 40, {("author", "user-author")}))
+        self.assertFalse(stack.latest_exact_approval([review], fixture_user("reviewer"), "a" * 40, {("author", "user-author")}))
+        self.assertFalse(stack.latest_exact_approval([review], fixture_user("author"), "b" * 40, {("author", "user-author")}))
         dismissed = dict(review, id=2, state="DISMISSED")
-        self.assertFalse(stack.latest_exact_approval([review, dismissed], "author", "a" * 40))
+        self.assertFalse(stack.latest_exact_approval([review, dismissed], fixture_user("author"), "a" * 40, {("author", "user-author")}))
 
     def test_queue_snapshot_refuses_incomplete_data(self):
         import json
@@ -823,6 +866,185 @@ class NativeStackTests(unittest.TestCase):
         del payload["data"]["repository"]["pullRequest"]["mergeQueueEntry"]
         with self.assertRaises(stack.Refusal):
             stack.queue_snapshot("example/repo", 104, run=run)
+
+
+class ContributorGateTests(unittest.TestCase):
+    def setUp(self):
+        self.head, self.base = "a" * 40, "b" * 40
+        self.remote = dict(number=104, repository="example/repo", headRefName="feature/104", baseRefName="main",
+                           headRefOid=self.head, baseRefOid=self.base, state="OPEN",
+                           reviewDecision="APPROVED", mergeStateStatus="CLEAN", mergeable="MERGEABLE",
+                           author=fixture_user("opener"),
+                           statusCheckRollup=[{"conclusion": "SUCCESS", "completedAt": "2026-12-26T12:30:00Z"}],
+                           reviews=[{"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
+                                     "commit_id": self.head, "author_association": "COLLABORATOR",
+                                     "submitted_at": "2026-12-26T12:30:00Z"}])
+
+    def capture(self, pages):
+        calls = []
+        def run(*args):
+            self.assertEqual(args[:3], ("gh", "api", "graphql"))
+            self.assertTrue(is_contributor_query(args))
+            query = next(arg for arg in args if arg.startswith("query="))
+            self.assertIn("headRefName headRefOid baseRefName baseRefOid", query)
+            self.assertIn("authors(first: 100)", query)
+            self.assertIn("nodes { user { login id } }", query)
+            self.assertIn("committer { user { login id } }", query)
+            calls.append(args)
+            return json.dumps(pages[len(calls) - 1])
+        result = stack.contributor_snapshot("example/repo", self.remote, run=run)
+        self.assertEqual(len(calls), len(pages))
+        return result, calls
+
+    def validate_both(self, remote):
+        stack.validate_merge_gate(remote, self.head, self.base)
+        stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
+
+    def test_review_snapshot_projects_global_node_id_without_raw_identity(self):
+        def run(*args):
+            self.assertIn("--paginate", args)
+            self.assertIn("repos/example/repo/pulls/104/reviews?per_page=100", args)
+            projection = args[args.index("--jq") + 1]
+            self.assertIn("login: .user.login, id: .user.node_id", projection)
+            self.assertNotIn(".email", projection)
+            return json.dumps(self.remote["reviews"][0])
+        self.assertEqual(stack.review_snapshot("example/repo", 104, run=run), self.remote["reviews"])
+
+    def test_all_paginated_commit_authors_and_committers_are_excluded(self):
+        earlier = contributor_node("c" * 40, ("older", "ReViEwEr"), "rebuilder")
+        current = contributor_node(self.head, ("author", "second"), "committer")
+        pages = [contributor_page(self.remote, [earlier], total=2, has_next=True, cursor="opaque"),
+                 contributor_page(self.remote, [current], total=2)]
+        snapshot, calls = self.capture(pages)
+        self.assertNotIn("cursor=opaque", calls[0])
+        self.assertIn("cursor=opaque", calls[1])
+        remote = dict(self.remote, contributorSnapshot=snapshot)
+        self.assertEqual(stack.contributor_identities(remote),
+                         {(login, "user-" + login) for login in
+                          ("older", "reviewer", "rebuilder", "author", "second", "committer")})
+        for gate in (lambda: stack.validate_merge_gate(remote, self.head, self.base),
+                     lambda: stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")):
+            with self.assertRaisesRegex(stack.Refusal, "noncontributor approval"):
+                gate()
+        independent = dict(remote["reviews"][0], id=2, user=fixture_user("independent"))
+        remote["reviews"] = remote["reviews"] + [independent]
+        self.validate_both(remote)
+        # A contributor's outstanding trusted objection still prevents a merge.
+        remote["reviews"].append(dict(remote["reviews"][0], id=3, state="CHANGES_REQUESTED"))
+        with self.assertRaises(stack.Refusal):
+            self.validate_both(remote)
+
+    def test_stable_account_id_excludes_renamed_contributor_or_opener(self):
+        node = contributor_node(self.head, ("old-login",), "committer")
+        node["commit"]["authors"]["nodes"][0]["user"]["id"] = "user-reviewer"
+        snapshot, _ = self.capture([contributor_page(self.remote, [node])])
+        remote = dict(self.remote, contributorSnapshot=snapshot)
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor"):
+            self.validate_both(remote)
+        remote["reviews"] = [dict(self.remote["reviews"][0], user={"login": "renamed-opener",
+                                                                "id": "user-opener"})]
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor"):
+            self.validate_both(remote)
+        remote["reviews"] = [dict(self.remote["reviews"][0], user={"login": "no-stable-id"})]
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor"):
+            self.validate_both(remote)
+
+    def test_renamed_reviewer_changes_request_supersedes_old_approval_by_node_id(self):
+        remote = fixture_contributors(dict(self.remote))
+        self.validate_both(remote)
+        remote["reviews"] = remote["reviews"] + [
+            dict(remote["reviews"][0], id=2, user={"login": "renamed-reviewer", "id": "user-reviewer"},
+                 state="CHANGES_REQUESTED")]
+        with self.assertRaises(stack.Refusal):
+            self.validate_both(remote)
+        # Unknown stable ID for a trusted change request cannot be treated as absent.
+        remote["reviews"] = [remote["reviews"][0],
+                             dict(remote["reviews"][1], user={"login": "unknown"})]
+        with self.assertRaises(stack.Refusal):
+            self.validate_both(remote)
+
+    def test_initial_and_changed_context_refuse_missing_or_stale_contributor_snapshot(self):
+        valid = fixture_contributors(dict(self.remote))
+        self.validate_both(valid)
+        for modification in (
+                lambda r: r.pop("contributorSnapshot"),
+                lambda r: r["contributorSnapshot"].update(complete=False),
+                lambda r: r["contributorSnapshot"].update(repository="other/repo"),
+                lambda r: r["contributorSnapshot"]["identity"].update(baseRefOid="f" * 40),
+                lambda r: r["contributorSnapshot"]["identity"].update(headRefOid="f" * 40),
+                lambda r: r["contributorSnapshot"]["identity"].update(number=105),
+                lambda r: r["contributorSnapshot"]["identity"].update(baseRefName="other"),
+                lambda r: r["contributorSnapshot"].update(commitCount=2),
+                lambda r: r["contributorSnapshot"].update(commits={"c" * 40: ["author"]}),
+                lambda r: r["contributorSnapshot"]["commits"].update({self.head: [None]})):
+            remote = json.loads(json.dumps(valid))
+            modification(remote)
+            for gate in (lambda: stack.validate_merge_gate(remote, self.head, self.base),
+                         lambda: stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")):
+                with self.assertRaises(stack.Refusal):
+                    gate()
+
+    def test_cannot_reuse_prior_approval_for_new_context_or_contributor_only_fresh_review(self):
+        remote = fixture_contributors(dict(self.remote), ("author", "fresh-writer"))
+        # A genuinely independent older approval may satisfy the ordinary gate,
+        # but a contributor's new approval cannot satisfy the changed-context gate.
+        remote["reviews"] = [dict(self.remote["reviews"][0], submitted_at="2026-12-26T11:00:00Z"),
+                             dict(self.remote["reviews"][0], id=2, user=fixture_user("fresh-writer"))]
+        stack.validate_merge_gate(remote, self.head, self.base)
+        with self.assertRaisesRegex(stack.Refusal, "Fresh independent noncontributor"):
+            stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
+
+    def test_incomplete_or_unattributed_author_data_never_establishes_snapshot(self):
+        values = [
+            contributor_node(self.head, (None,)),
+            contributor_node(self.head, ("author",), None),
+            contributor_node(self.head, ()),
+            contributor_node(self.head),
+            contributor_node(self.head),
+            contributor_node(self.head)]
+        values[5]["commit"]["authors"]["nodes"][0]["user"].pop("id")
+        values[3]["commit"]["authors"]["pageInfo"]["hasNextPage"] = True
+        values[4]["commit"]["authors"]["totalCount"] = 2
+        for node in values:
+            with self.subTest(node=node), self.assertRaises(stack.Refusal):
+                self.capture([contributor_page(self.remote, [node])])
+        for malformed in ({"errors": [{"message": "no access"}]}, {},
+                          contributor_page(self.remote, []),
+                          contributor_page(self.remote, [contributor_node("c" * 40)]),
+                          contributor_page(self.remote, [contributor_node(self.head)], total=2)):
+            with self.subTest(malformed=malformed), self.assertRaises(stack.Refusal):
+                self.capture([malformed])
+
+    def test_pagination_refuses_changed_context_count_duplicate_or_cursor_cycle(self):
+        first = contributor_page(self.remote, [contributor_node("c" * 40)],
+                                 total=2, has_next=True, cursor="next")
+        second = contributor_page(self.remote, [contributor_node(self.head)], total=2)
+        cases = [
+            contributor_page(dict(self.remote, headRefOid="d" * 40), total=2),
+            contributor_page(dict(self.remote, baseRefOid="d" * 40), total=2),
+            contributor_page(dict(self.remote, baseRefName="other"), total=2),
+            contributor_page(dict(self.remote, number=999), total=2),
+            contributor_page(self.remote, total=2, repository="other/repo"),
+            contributor_page(self.remote, total=3),
+            contributor_page(self.remote, [contributor_node("c" * 40)], total=2),
+            contributor_page(self.remote, [contributor_node(self.head)], total=2,
+                             has_next=True, cursor="next"),
+        ]
+        for page in cases:
+            with self.subTest(page=page), self.assertRaises(stack.Refusal):
+                self.capture([first, page])
+        with self.assertRaises(stack.Refusal):
+            self.capture([contributor_page(self.remote, [contributor_node(self.head)],
+                                          total=2, has_next=True, cursor=None)])
+        good_first = contributor_page(self.remote, [contributor_node("c" * 40)],
+                                      total=2, has_next=True, cursor="unique")
+        self.capture([good_first, second])
+        cyclic_first = contributor_page(self.remote, [contributor_node("c" * 40)],
+                                         total=3, has_next=True, cursor="repeated")
+        cyclic_second = contributor_page(self.remote, [contributor_node("d" * 40)],
+                                          total=3, has_next=True, cursor="repeated")
+        with self.assertRaisesRegex(stack.Refusal, "pagination cursor"):
+            self.capture([cyclic_first, cyclic_second])
 
 class NativeMutationTests(unittest.TestCase):
     def setUp(self):
@@ -969,15 +1191,17 @@ class GuardedMergeTests(unittest.TestCase):
                        "isCrossRepository": False, "reviewDecision": "APPROVED",
                        "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
                        "statusCheckRollup": [{"conclusion": "SUCCESS"}],
-                       "author": {"login": "author"}, "labels": [], "title": "", "body": ""}
+                       "author": fixture_user("author"), "labels": [], "title": "", "body": ""}
         self.captured = dict(self.remote)
         self.settings = {"nameWithOwner": "example/repo", "deleteBranchOnMerge": False,
                          "squashMergeAllowed": True, "defaultBranchRef": {"name": "main"}}
         self.rules = []
         self.trunk_rules = []
         self.trunk_protected = False
-        self.review = {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
+        self.review = {"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
                        "commit_id": "a" * 40, "author_association": "MEMBER"}
+        self.commit_actors = ("author",)
+        self.commit_committer = "author"
         self.writes = []
         self.queued = False
         self.response = {"merged": True, "sha": "c" * 40}
@@ -1000,6 +1224,9 @@ class GuardedMergeTests(unittest.TestCase):
                 return json.dumps(dict(self.remote, baseRefOid="e" * 40))
             return json.dumps(self.remote)
         if "graphql" in args:
+            if is_contributor_query(args):
+                node = contributor_node(self.remote["headRefOid"], self.commit_actors, self.commit_committer)
+                return json.dumps(contributor_page(self.remote, [node]))
             return json.dumps({"data": {"repository": {"pullRequest": {
                 "number": 104, "headRefOid": self.remote["headRefOid"],
                 "baseRefOid": self.remote["baseRefOid"], "autoMergeRequest": None,
@@ -1107,6 +1334,16 @@ class GuardedMergeTests(unittest.TestCase):
         with self.assertRaises(stack.Refusal):
             self.merge()
         self.assertEqual(self.writes, [])
+
+    def test_contributor_or_unknown_identity_refuses_guarded_merge_without_write(self):
+        for actors, committer in ((("author", "ReViEwEr"), "author"),
+                                  (("author",), "reviewer"),
+                                  ((None,), "author"), (("author",), None)):
+            with self.subTest(actors=actors, committer=committer):
+                self.commit_actors, self.commit_committer = actors, committer
+                with self.assertRaisesRegex(stack.Refusal, "noncontributor approval|unresolved contributor"):
+                    self.merge()
+                self.assertEqual(self.writes, [])
 
     def test_remote_read_retains_boolean_hold_not_body(self):
         self.remote["body"] = "**Merge hold: private fixture text.**"
@@ -1328,7 +1565,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             "state": p["state"], "isDraft": False, "isCrossRepository": False,
                             "reviewDecision": "APPROVED" if unchanged else "REVIEW_REQUIRED",
                             "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
-                            "labels": [{"name": "hold"}] if number in self.held else [], "author": {"login": "author"},
+                            "labels": [{"name": "hold"}] if number in self.held else [], "author": fixture_user("author"),
                             "title": "", "body": "**Merge hold: no live publication.**" if number in self.body_held else "",
                             "statusCheckRollup": [{"conclusion": "SUCCESS" if unchanged else "PENDING"}],
                             "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
@@ -1356,6 +1593,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     if "graphql" in args:
                         number = int(next(a.split("=")[1] for a in args if a.startswith("number=")))
                         p = self.pr(number)
+                        if is_contributor_query(args):
+                            return json.dumps(contributor_page(p))
                         return json.dumps({"data": {"repository": {"pullRequest": {
                             "number": number, "headRefOid": p["headRefOid"], "baseRefOid": p["baseRefOid"],
                             "mergeQueueEntry": None, "autoMergeRequest": None}}}})
@@ -1372,7 +1611,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     if any("/reviews?" in a for a in args):
                         path = next(a for a in args if "/reviews?" in a)
                         number = int(path.split("/pulls/")[1].split("/")[0])
-                        return json.dumps({"id": number, "user": {"login": "reviewer"},
+                        return json.dumps({"id": number, "user": fixture_user("reviewer"),
                                            "state": "APPROVED", "commit_id": initial[number][0],
                                            "author_association": "MEMBER"})
                     if "--method" in args:
@@ -1431,10 +1670,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             host = Host()
             native = stack.discover_stack("example/repo", number=42, run=host.fake)
             for b in native["branches"]:
-                b["remote"] = host.pr(b["pr"]["number"])
-                b["remote"]["reviews"] = [{"id": 1, "user": {"login": "reviewer"},
-                                           "state": "APPROVED", "commit_id": b["native_head"],
-                                           "author_association": "MEMBER"}]
+                b["remote"] = stack.remote_pr("example/repo", b["pr"]["number"], run=host.fake)
             config = {"defaultBranchRef": {"name": "main"}, "nameWithOwner": "example/repo"}
             inventory = [inventory_entry(n, p["branch"], p["base"]) for n, p in branches.items()]
             plan = stack.validate_snapshot(native, config, [selected], inventory)
@@ -1628,15 +1864,15 @@ class StagedSelectionTests(unittest.TestCase):
         for e in rows:
             n = e["number"]
             branch, base, head, base_sha = self.context[n]
-            result["remote_snapshot"].append({
+            result["remote_snapshot"].append(fixture_contributors({
                 "number": n, "headRefName": branch, "baseRefName": base,
                 "headRefOid": head, "baseRefOid": base_sha, "state": "OPEN",
                 "reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
-                "author": {"login": "author"}, "labels": [],
-                "reviews": [{"id": n, "user": {"login": "reviewer"}, "commit_id": head,
+                "author": fixture_user("author"), "labels": [],
+                "reviews": [{"id": n, "user": fixture_user("reviewer"), "commit_id": head,
                              "state": "APPROVED", "author_association": "MEMBER", "submitted_at": stamp}],
                 "statusCheckRollup": [{"conclusion": "SUCCESS", "completedAt": stamp}],
-            })
+            }))
         return result
 
     def test_stage_plan_contiguous_and_noncontiguous(self):
@@ -2021,10 +2257,11 @@ class CliExecutionTests(unittest.TestCase):
             remote = {"number": number, "headRefName": name, "baseRefName": base,
                       "headRefOid": head, "baseRefOid": base_sha,
                       "state": "OPEN", "reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN",
-                      "mergeable": "MERGEABLE", "author": {"login": "author"}, "labels": [],
-                      "reviews": [{"id": number, "user": {"login": "reviewer"}, "state": "APPROVED",
+                      "mergeable": "MERGEABLE", "author": fixture_user("author"), "labels": [],
+                      "reviews": [{"id": number, "user": fixture_user("reviewer"), "state": "APPROVED",
                                    "commit_id": head, "author_association": "MEMBER"}],
                       "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
+            fixture_contributors(remote)
             branches.append({"name": name, "base": base, "pr": {"number": number, "state": "OPEN"},
                              "remote": remote})
             inventory.append(inventory_entry(number, name, base))
