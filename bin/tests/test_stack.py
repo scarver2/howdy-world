@@ -841,6 +841,8 @@ class NativeMutationTests(unittest.TestCase):
         self.detached = False
         self.leave_grouped = False
         self.bodies = {}
+        self.trunk_rules = []
+        self.trunk_protected = False
         self.tips = {"main": "0" * 40, "a": "a" * 40, "b": "b" * 40}
 
     def fake(self, *args):
@@ -863,6 +865,10 @@ class NativeMutationTests(unittest.TestCase):
                                "headRefOid": pr["head"]["sha"], "baseRefName": pr["base"]["ref"],
                                "baseRefOid": pr["base"]["sha"], "state": "OPEN", "isCrossRepository": False,
                                "labels": [], "title": "", "body": self.bodies.get(number, "")})
+        if any("/rules/branches/" in a for a in args):
+            return "\n".join(json.dumps(rule) for rule in self.trunk_rules)
+        if "repos/example/repo/branches/main" in args:
+            return json.dumps({"name": "main", "protected": self.trunk_protected})
         if any("/stacks?pull_request=" in a for a in args):
             return "" if self.detached else "42"
         if "--method" in args:
@@ -894,6 +900,17 @@ class NativeMutationTests(unittest.TestCase):
         self.leave_grouped = False
         self.assertTrue(stack.unstack_native("example/repo", initial, authorized=True,
                                              run=self.fake, fence=FixtureFence())["dissolved"])
+
+    def test_dissolution_refuses_inherited_policy_even_before_bottom_merge(self):
+        initial = stack.discover_stack("example/repo", number=42, run=self.fake)
+        for protected, rules in ((True, []), (False, [{"type": "required_status_checks"}])):
+            with self.subTest(protected=protected, rules=rules):
+                self.trunk_protected, self.trunk_rules = protected, rules
+                with self.assertRaisesRegex(stack.Refusal, "inherits protection"):
+                    stack.unstack_native("example/repo", initial, authorized=True,
+                                         run=self.fake, fence=FixtureFence())
+                self.assertEqual(self.writes, [])
+                self.assertFalse(self.detached)
 
     def test_relink_exact_survivors(self):
         entries = [{"number": p["number"], "branch": p["head"]["ref"],
@@ -1178,9 +1195,15 @@ class ConstraintTests(unittest.TestCase):
             result = stack.inspect_constraints("example/repo", interior, "squash")
             self.assertTrue(result["stack_trunk_protection"]["protected"])
             self.assertIn("inherits protection", result["refusals"][0])
-            prefix = {"selected": [101, 102], "before": rows, "repairs": [], "refusals": [],
-                      "stages": stack.selection_stages("main", rows, [101, 102])}
-            self.assertEqual(stack.inspect_constraints("example/repo", prefix, "squash")["refusals"], [])
+            for selection in ([101], [101, 102]):
+                with self.subTest(selection=selection):
+                    prefix = {"selected": selection, "before": rows, "repairs": [], "refusals": [],
+                              "stages": stack.selection_stages("main", rows, selection)}
+                    result = stack.inspect_constraints("example/repo", prefix, "squash")
+                    self.assertTrue(any("inherits protection" in r for r in result["refusals"]))
+            singleton = {"selected": [101], "before": rows[:1], "repairs": [], "refusals": [],
+                         "stages": stack.selection_stages("main", rows[:1], [101])}
+            self.assertEqual(stack.inspect_constraints("example/repo", singleton, "squash")["refusals"], [])
 
     def test_branch_protection_projection_must_be_complete(self):
         import json
@@ -1233,6 +1256,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
 
     def test_new_trunk_protection_after_backup_refuses_before_unstack(self):
         self.exercise(104, "squash", before_unstack_drift="policy")
+
+    def test_new_trunk_protection_after_backup_refuses_bottom_extraction(self):
+        self.exercise(101, "merge", before_unstack_drift="policy")
 
     def test_new_shared_head_after_backup_refuses_before_unstack(self):
         self.exercise(104, "squash", before_unstack_drift="inventory")
@@ -1512,7 +1538,9 @@ class RecoveryPlanTests(unittest.TestCase):
     def test_uncertain_published_merge_and_guarded_restore(self):
         receipt = {"schema_version": 1, "merged": [104], "pending": [106],
                    "plan": {"repository": "example/repo", "default_branch": "main",
-                            "before": [{"number": 105, "branch": "feature/105"}]},
+                            "before": [{"number": 105, "branch": "feature/105"}],
+                            "remote_snapshot": [{"number": 105, "headRefName": "feature/105",
+                                                 "headRefOid": "c" * 40}]},
                    "events": [{"event": "merge_intent", "number": 106},
                               {"event": "backup_created", "number": 105,
                                "ref": "refs/howdy/backups/test/105"},
@@ -1520,10 +1548,33 @@ class RecoveryPlanTests(unittest.TestCase):
         result = stack.recovery_plan(receipt)
         self.assertEqual(result["unconfirmed_merge_intents"], [106])
         self.assertEqual(result["already_merged"], [104])
-        self.assertIn("--force-with-lease=refs/heads/feature/105:" + "a" * 40,
-                      result["restore_candidates"][0]["command"])
-        self.assertIn("--no-follow-tags", result["restore_candidates"][0]["command"])
+        candidate = result["restore_candidates"][0]
+        self.assertEqual(candidate["repository"], "example/repo")
+        self.assertEqual(candidate["branch_ref"], "refs/heads/feature/105")
+        self.assertEqual(candidate["backup_ref"], "refs/howdy/backups/test/105")
+        self.assertEqual(candidate["expected_backup_head"], "c" * 40)
+        self.assertEqual(candidate["expected_remote_head"], "a" * 40)
+        self.assertIsNone(candidate["command"])
+        self.assertIn("publication fence", candidate["requires"])
         self.assertEqual(result["inspection_commands"][0][:4], ["gh", "pr", "view", "105"])
+
+    def test_restore_evidence_does_not_invent_missing_or_conflicting_backup_head(self):
+        plan = {"repository": "example/repo", "default_branch": "main",
+                "before": [{"number": 105, "branch": "feature/105"}]}
+        receipt = {"schema_version": 1, "plan": plan, "events": [
+            {"event": "backup_created", "number": 105, "ref": "refs/howdy/backups/run/105"},
+            {"event": "repair_push_intent", "number": 105, "head": "a" * 40}]}
+        conflicting = [{"number": 105, "headRefName": "feature/105", "headRefOid": "b" * 40},
+                       {"number": 105, "headRefName": "feature/105", "headRefOid": "c" * 40}]
+        for snapshot in ([], conflicting, [conflicting[0], {**conflicting[1], "headRefName": "other"}],
+                         [{"number": 105, "headRefName": "other", "headRefOid": "b" * 40}],
+                         [{"number": 105, "headRefName": "feature/105", "headRefOid": "invalid"}]):
+            with self.subTest(snapshot=snapshot):
+                plan["remote_snapshot"] = snapshot
+                proposed = stack.recovery_plan(receipt)["restore_candidates"][0]
+                self.assertIsNone(proposed["expected_backup_head"])
+                self.assertIsNone(proposed["command"])
+                self.assertEqual(proposed["outcome"], "unknown")
 
 
 class StagedSelectionTests(unittest.TestCase):
@@ -2014,8 +2065,12 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(result["unconfirmed_merge_intents"], [104])
             self.assertEqual(result["unknown_stage_outcomes"], [104])
             self.assertEqual(result["restore_candidates"][0]["outcome"], "unknown")
-            self.assertIn("--force-with-lease=refs/heads/feature/105:" + "b" * 40,
-                          result["restore_candidates"][0]["command"])
+            candidate = result["restore_candidates"][0]
+            self.assertEqual(candidate["expected_remote_head"], "b" * 40)
+            self.assertEqual(candidate["repository"], "example/repo")
+            self.assertIsNone(candidate["expected_backup_head"])
+            self.assertIsNone(candidate["command"])
+            self.assertEqual(result["stage_evidence"][0]["restore_candidates"], [candidate])
             self.assertFalse(any("--resume" in cmd for cmd in result["recovery_candidates"]))
             self.assertEqual(result["stage_evidence"][0]["unconfirmed_merge_intents"], [104])
             self.assertEqual(json.loads(root.with_name("receipt.stage-001.json").read_text()), child)

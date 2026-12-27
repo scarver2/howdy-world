@@ -643,13 +643,27 @@ def recovery_plan(receipt, receipt_path=None):
         ref = "refs/heads/" + branches[number]
         if branches[number] == plan.get("default_branch"):
             continue
+        # A receipt is evidence, not authorization. Never advertise a raw push
+        # that would bypass the fence or use whatever `origin` resolves to later.
+        # Preserve both sides of the proposed restoration for a future qualified
+        # operator/provider to verify, including the original backup object.
+        captured = [p for p in plan.get("remote_snapshot", []) if p.get("number") == number]
+        original_head = (captured[0].get("headRefOid") if len(captured) == 1
+                         and captured[0].get("headRefName") == branches[number] else None)
+        if not isinstance(original_head, str) or not re.fullmatch(r"[0-9a-f]{40}", original_head):
+            original_head = None
         restore.append({"number": number,
                         "outcome": "unknown" if event["event"] == "repair_push_intent" else "confirmed",
-                        "requires": "Inspect remote head, backup ref, and authorization before using this exact lease",
+                        "repository": repository,
+                        "branch_ref": ref,
+                        "backup_ref": backups[number],
+                        "expected_backup_head": original_head,
                         "expected_remote_head": event["head"],
-                        "command": ["git", "push", "--no-follow-tags",
-                                    f"--force-with-lease={ref}:{event['head']}",
-                                    "origin", f"{backups[number]}:{ref}"]})
+                        "command": None,
+                        "requires": "No direct push is authorized. Verify the captured repository, every effective "
+                                    "fetch/push destination, the backup object and current branch/PR topology; "
+                                    "require independent publication fence, branch protections and explicit "
+                                    "restore authorization before any exact-lease restoration."})
     repair_results = receipt.get("repair_result", [])
     can_restore_group = (receipt.get("state") == "interrupted" and not merged and not unresolved
                          and any(e.get("event") == "dissolve_intent" for e in events))
@@ -1077,6 +1091,15 @@ def unstack_native(repository, captured, authorized=False, run=command, fence=No
         pair for branch in observed["branches"]
         for pair in ((branch["name"], branch["native_head"]),
                      (branch["base"], branch["native_base"]))], run=run)
+    # Dissolution exposes every configured base, not just the next merge target.
+    # Recheck at the low-level mutation boundary even for bottom extraction.
+    trunk = observed["trunk"]
+    rules = branch_rules(repository, trunk, run=run)
+    protected = branch_protection(repository, trunk, run=run)
+    for base in sorted({branch["base"] for branch in observed["branches"]}):
+        refusal = inherited_policy_refusal(trunk, base, rules, protected)
+        if refusal:
+            raise Refusal(refusal)
     require_publication_fence(fence, repository)
     response = stack_api("--method", "POST",
                          f"repos/{repository}/stacks/{captured['number']}/unstack", run=run)
@@ -1216,7 +1239,8 @@ def inherited_policy_refusal(trunk, target, rules, protected):
     after unstacking are governed by the configured target. A protected flag or
     rule listing does not prove classic rules, exemptions and required review
     contexts are equivalent. Until a qualified parity provider exists, refuse
-    interior extraction whenever the trunk has any observed protection.
+    dissolution that exposes any interior base whenever the trunk has any
+    observed protection, even when the next merge targets the trunk.
     """
     if target != trunk and (protected or rules):
         return (f"{target}: native stack inherits protection from {trunk}; "
@@ -1825,7 +1849,10 @@ def inspect_constraints(repository, result, method, run=command):
     for stage in result.get("stages", []):
         possible = set(stage["possible_repairs"])
         rewrites.update(entry["branch"] for entry in stage["before"] if entry["number"] in possible)
-    inspected = targets | rewrites | {trunk}
+    # Unstacking removes inherited protection for all members until grouping
+    # is restored, including survivors and layers selected for later stages.
+    exposed_bases = {entry["base"] for entry in result["before"]} if selected else set()
+    inspected = targets | rewrites | exposed_bases | {trunk}
     result["branch_rules"] = {branch: branch_rules(repository, branch, run=run)
                               for branch in sorted(inspected)}
     result["branch_protection"] = {branch: branch_protection(repository, branch, run=run)
@@ -1835,6 +1862,7 @@ def inspect_constraints(repository, result, method, run=command):
     for branch in sorted(targets):
         if any(rule.get("type") == "merge_queue" for rule in result["branch_rules"][branch]):
             result["refusals"].append(f"{branch}: merge queue required")
+    for branch in sorted(targets | exposed_bases):
         refusal = inherited_policy_refusal(trunk, branch, result["branch_rules"][trunk],
                                            result["branch_protection"][trunk])
         if refusal:
