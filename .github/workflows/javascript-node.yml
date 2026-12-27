@@ -99,6 +99,24 @@ jobs:
               "$RUNNER_TEMP/howdy-node-bench/bin/benchmark"
           } | tee "$RUNNER_TEMP/benchmark.txt"
           awk '$1 == "javascript-node" && $2 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ && $4 ~ /^[0-9.]+$/ && $5 == 0 { pass=1 } END { exit !pass }' "$RUNNER_TEMP/benchmark.txt"
+      - name: Verify partial-stack proxy startup without Node
+        run: |
+          set -euo pipefail
+          docker compose -p howdy-node-root rm -sf javascript-node
+          docker compose -p howdy-node-root restart infrastructure_proxy_nginx
+          ready=false
+          for attempt in {1..30}; do
+            code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1/)" || code=000
+            if [[ "$code" == 200 ]]; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            docker compose -p howdy-node-root logs infrastructure_proxy_nginx dashboard
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
