@@ -39,7 +39,7 @@ CHECKSUMS
   rack (3.2.9) sha256=8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460dcc
 
 RUBY VERSION
-  ruby 4.0.6
+  ruby 4.1.0
 
 BUNDLED WITH
   4.0.16

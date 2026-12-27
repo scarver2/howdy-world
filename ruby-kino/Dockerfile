@@ -1,5 +1,5 @@
 # ruby-kino/Dockerfile
-FROM ruby:4.0.6-alpine
+FROM ruby:4.1.0-alpine
 
 WORKDIR /app
 
