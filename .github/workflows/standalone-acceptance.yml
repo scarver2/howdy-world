@@ -1,0 +1,91 @@
+# .github/workflows/standalone-acceptance.yml
+name: Standalone loopback acceptance (AMD64)
+
+# Keep the full matrix opt-in for ordinary endpoint PRs: the acceptance
+# harness itself triggers it, and maintainers can dispatch future rechecks.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/standalone-acceptance.yml'
+      - 'bin/standalone_acceptance.py'
+      - 'bin/tests/test_standalone_acceptance.py'
+      - 'bin/assert_endpoint_smoke.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      files: ${{ steps.inventory.outputs.files }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: inventory
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s bin/tests -p test_standalone_acceptance.py
+          files=$(python3 bin/standalone_acceptance.py --inventory "$RUNNER_TEMP/standalone-inventory.json")
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: standalone-inventory-amd64
+          path: ${{ runner.temp }}/standalone-inventory.json
+          if-no-files-found: error
+          retention-days: 7
+  verify:
+    needs: inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        file: ${{ fromJSON(needs.inventory.outputs.files) }}
+    env:
+      COMPOSE_CASE: ${{ matrix.file }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify exact resolved and runtime bindings, HTTP access, and cleanup
+        run: |
+          set -euo pipefail
+          python3 bin/standalone_acceptance.py --verify "$COMPOSE_CASE" --evidence "$RUNNER_TEMP/standalone"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: standalone-amd64-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/standalone/receipt.json
+          if-no-files-found: error
+          retention-days: 7
+  reconcile:
+    if: ${{ always() && needs.inventory.result == 'success' }}
+    needs: [inventory, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/standalone-evidence
+      - name: Require one successful exact-head receipt per tracked case
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 bin/standalone_acceptance.py --reconcile "$RUNNER_TEMP/standalone-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: standalone-summary-amd64
+          path: ${{ runner.temp }}/standalone-evidence/summary.json
+          if-no-files-found: warn
+          retention-days: 7
