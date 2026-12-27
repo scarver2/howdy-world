@@ -24,4 +24,6 @@ COPY . .
 
 EXPOSE 3000
 
-CMD ["bundle", "exec", "rage", "s"]
+# In development Rage listens on localhost inside the container, which the
+# published port cannot reach.
+CMD ["bundle", "exec", "rage", "s", "-b", "0.0.0.0"]
