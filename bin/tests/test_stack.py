@@ -477,6 +477,10 @@ class GuardedRepairIntegrationTests(unittest.TestCase):
             git("commit", "-m", "new base")
             new_base = git("rev-parse", "HEAD")
             git("push", "origin", "main", "descendant")
+            git("branch", "alias", old_head)
+            git("tag", "-a", "unpublished", "-m", "not for publication", new_base)
+            git("config", "rebase.updateRefs", "true")
+            git("config", "push.followTags", "true")
             allow_fixture_origin(self, origin)
             backup = "refs/howdy/backups/test/descendant"
             with self.assertRaises(stack.Refusal):
@@ -491,6 +495,8 @@ class GuardedRepairIntegrationTests(unittest.TestCase):
             self.assertNotEqual(result["head"], old_head)
             self.assertEqual(stack.remote_branch_head(repo, "descendant"), result["head"])
             self.assertEqual(git("rev-parse", backup), old_head)
+            self.assertEqual(git("rev-parse", "alias"), old_head)
+            self.assertEqual(git("ls-remote", "--tags", "origin"), "")
             with self.assertRaises(stack.Refusal):
                 stack.repair_branch(repo, "descendant", old_base, old_head, "main",
                                     new_base, backup + "-stale", authorized=True, fence=FixtureFence(),
@@ -1516,6 +1522,7 @@ class RecoveryPlanTests(unittest.TestCase):
         self.assertEqual(result["already_merged"], [104])
         self.assertIn("--force-with-lease=refs/heads/feature/105:" + "a" * 40,
                       result["restore_candidates"][0]["command"])
+        self.assertIn("--no-follow-tags", result["restore_candidates"][0]["command"])
         self.assertEqual(result["inspection_commands"][0][:4], ["gh", "pr", "view", "105"])
 
 

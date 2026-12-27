@@ -396,8 +396,9 @@ def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
         "branch": branch, "expected_head": old_head, "old_base": old_base,
         "new_base": new_base, "backup_ref": backup_ref,
         "backup_command": ["git", "update-ref", backup_ref, old_head, "0" * 40],
-        "rebase_command": ["git", "rebase", "--onto", new_base, old_base],
-        "push_command": ["git", "push", "--force-with-lease=refs/heads/" + branch + ":" + old_head,
+        # Local Git settings must not move other branches or publish tags.
+        "rebase_command": ["git", "rebase", "--no-update-refs", "--onto", new_base, old_base],
+        "push_command": ["git", "push", "--no-follow-tags", "--force-with-lease=refs/heads/" + branch + ":" + old_head,
                          "origin", "HEAD:refs/heads/" + branch],
         "requires": ["explicit repair authorization", "clean worktree",
                      "verify patch identity before push"],
@@ -646,7 +647,8 @@ def recovery_plan(receipt, receipt_path=None):
                         "outcome": "unknown" if event["event"] == "repair_push_intent" else "confirmed",
                         "requires": "Inspect remote head, backup ref, and authorization before using this exact lease",
                         "expected_remote_head": event["head"],
-                        "command": ["git", "push", f"--force-with-lease={ref}:{event['head']}",
+                        "command": ["git", "push", "--no-follow-tags",
+                                    f"--force-with-lease={ref}:{event['head']}",
                                     "origin", f"{backups[number]}:{ref}"]})
     repair_results = receipt.get("repair_result", [])
     can_restore_group = (receipt.get("state") == "interrupted" and not merged and not unresolved
