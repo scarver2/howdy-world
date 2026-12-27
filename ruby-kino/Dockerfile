@@ -3,10 +3,10 @@ FROM ruby:4.1.0-alpine
 
 WORKDIR /app
 
-RUN apk add --no-cache build-base cargo
+RUN apk add --no-cache build-base cargo clang21-libclang
 
 COPY Gemfile Gemfile.lock ./
-RUN bundle install
+RUN LIBCLANG_PATH=/usr/lib/llvm21/lib bundle install
 
 COPY . .
 RUN adduser -D -H -u 10001 app && chown -R app:app /app
