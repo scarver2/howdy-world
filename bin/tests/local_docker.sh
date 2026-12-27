@@ -5,6 +5,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/bin/functions/local_docker.sh"
+require_command mktemp
+require_command rm
+require_command touch
+require_command ls
+require_command sort
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
@@ -44,6 +49,25 @@ export COMPOSE_BAKE=true COMPOSE_ENV_FILES=other.env BUILDX_BAKE_FILE=other.hcl 
 unset HOWDY_CI_DOCKER_CONTEXT
 endpoint="$(ci_local_docker_endpoint)"
 [[ "$endpoint" == unix:///tmp/docker.sock ]]
+# In isolated PATH fixtures, neither missing prerequisite may reach Docker
+# or create builder state. The standard abort diagnostic must be retained.
+mkdir -p "$TMP/no-tools" "$TMP/no-rm"
+cat > "$TMP/no-rm/mktemp" <<'MOCK'
+#!/bin/bash
+printf 'Unexpected mktemp invocation\n' >> "$CALLS"
+exit 99
+MOCK
+chmod +x "$TMP/no-rm/mktemp"
+count="$(wc -l < "$CALLS")"
+if out="$(PATH="$TMP/no-tools" ci_local_docker "$endpoint" compose build 2>&1)"; then
+  echo 'Accepted missing mktemp' >&2; exit 1
+fi
+[[ "$out" == *'Missing required command: mktemp'* ]]
+if out="$(PATH="$TMP/no-rm" ci_local_docker "$endpoint" compose build 2>&1)"; then
+  echo 'Accepted missing rm' >&2; exit 1
+fi
+[[ "$out" == *'Missing required command: rm'* ]]
+[[ "$(wc -l < "$CALLS")" == "$count" ]]
 ci_local_docker "$endpoint" image inspect nginx:test
 ci_local_docker "$endpoint" run --rm --network none nginx:test nginx -t
 ci_local_docker "$endpoint" compose -f compose.yml build
@@ -85,6 +109,7 @@ fi
 ROOT_DIR="$TMP/fixture"
 mkdir -p "$ROOT_DIR/bin/functions" "$ROOT_DIR/_infrastructure/proxy/nginx/conf.d"
 ln -s "$ROOT/bin/functions/local_docker.sh" "$ROOT_DIR/bin/functions/local_docker.sh"
+ln -s "$ROOT/bin/functions/commands.sh" "$ROOT_DIR/bin/functions/commands.sh"
 printf 'FROM nginx:test\n' > "$ROOT_DIR/_infrastructure/proxy/nginx/Dockerfile"
 printf 'http {}\n' > "$ROOT_DIR/_infrastructure/proxy/nginx/nginx.conf"
 source "$ROOT/bin/contracts/proxy.sh"

@@ -2,6 +2,10 @@
 # bin/functions/local_docker.sh
 # Resolve a local Unix socket without contacting the configured daemon.
 
+# Lightweight command/abort helpers; avoid loading the full root CLI.
+# shellcheck source=bin/functions/commands.sh
+source "${BASH_SOURCE[0]%/*}/commands.sh"
+
 ci_docker_cli() {
   env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
     -u BUILDX_BUILDER -u BUILDX_CONFIG -u BUILDKIT_HOST docker "$@"
@@ -34,7 +38,9 @@ ci_local_docker() (
       --builder|--builder=*) echo 'Refusing an explicit builder override for local Docker.' >&2; return 1 ;;
     esac
   done
-  builder_config="$(mktemp -d)" || return 1
+  require_command mktemp
+  require_command rm
+  builder_config="$(mktemp -d)" || abort "Unable to create disposable Buildx state."
   trap 'rm -rf -- "$builder_config"' EXIT
   # Empty values also prevent a Compose .env from reintroducing builder
   # routing. Disable default/alternate dotenv loading and Compose Bake here;
