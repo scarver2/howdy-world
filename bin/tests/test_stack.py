@@ -1532,6 +1532,27 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             if selected == 110:
                 self.assertFalse(any(e["event"] == "repair_branch_verified" for e in receipt["events"]))
             self.assertEqual(json.loads((root / "receipt.json").read_text()), receipt)
+            # The real adapter produced terminal evidence on a disposable Git
+            # remote. Reconstruct a crashed parent with precisely that child
+            # journal, and prove reconciliation cannot replay the merge.
+            parent_path = root / "parent.json"
+            child_path = root / "parent.stage-001.json"
+            stack.save_receipt(child_path, receipt, create=True)
+            parent = {"schema_version": 1, "operation": "stack.staged_merge", "plan": plan,
+                      "merged": [], "pending": [selected], "state": "preflight",
+                      "stages": [{"number": selected, "state": "executing", "receipt": str(child_path)}]}
+            stack.save_receipt(parent_path, parent, create=True)
+            expected_writes = list(host.writes)
+            report = stack.recovery_plan(parent, parent_path)
+            self.assertEqual(report["parent_checkpoint_reconciliation"], [selected])
+            self.assertTrue(any("--resume" in cmd for cmd in report["recovery_candidates"]))
+            def no_replay(*args):
+                self.fail("A verified child must not be re-executed")
+            completed = stack.run_staged_transaction(plan, no_replay, no_replay, parent_path,
+                                                      authorized=True, repair_authorized=True, resume=True)
+            self.assertEqual(completed["merged"], [selected])
+            self.assertEqual(completed["state"], "complete")
+            self.assertEqual(host.writes, expected_writes)
 
 
 class RecoveryPlanTests(unittest.TestCase):
@@ -1628,7 +1649,7 @@ class StagedSelectionTests(unittest.TestCase):
         self.assertEqual([s["configured_base"] for s in only["stages"]], ["feature/101", "feature/103"])
         self.assertEqual([e["number"] for e in only["stages"][-1]["after"]], [101, 103])
 
-    def exercise(self, fresh, interrupt_idle=False):
+    def exercise(self, fresh, interrupt_idle=False, interrupt_child=None, corrupt=None):
         import json
         from unittest.mock import patch
         root_plan = self.make_plan([101, 102], self.rows)
@@ -1643,7 +1664,7 @@ class StagedSelectionTests(unittest.TestCase):
             return self.make_plan([number], current_rows)
 
         def execute(stage, adapter, receipt_path, **kwargs):
-            nonlocal current_rows
+            nonlocal current_rows, interrupt_child
             number = stage["selected"][0]
             self.calls.append(number)
             current_rows = stage["after"]
@@ -1656,17 +1677,84 @@ class StagedSelectionTests(unittest.TestCase):
                 base_sha = head
             self.stack_number += 1
             self.fresh = fresh
-            result = {"schema_version": 1, "state": "complete", "merged": [number], "plan": stage,
-                      "completed_at": "2026-12-24T22:00:01+00:00",
-                      "relink_result": {"stack_number": self.stack_number},
-                      "verification": {"survivors": verified}}
+            result = {"schema_version": 1, "state": "complete", "merged": [number], "pending": [],
+                      "plan": stage, "completed_at": "2026-12-24T22:00:01+00:00",
+                      "events": [{"event": "merge_intent", "number": number, "at": "2026-12-24T22:00:00Z"},
+                                 {"event": "merged", "number": number, "sha": "a" * 40,
+                                  "at": "2026-12-24T22:00:00Z"},
+                                 {"event": "verified", "at": "2026-12-24T22:00:01Z"}],
+                      "relink_result": {"relinked": True, "stack_number": self.stack_number},
+                      "verification": {"selected": [number], "merge_sha": "a" * 40,
+                                       "survivors": verified}}
             stack.save_receipt(receipt_path, result, create=True)
+            if interrupt_child == number:
+                interrupt_child = None
+                raise KeyboardInterrupt()
             return result
 
         with tempfile.TemporaryDirectory() as directory:
             receipt_path = pathlib.Path(directory) / "receipt.json"
             with patch.object(stack, "run_transaction", side_effect=execute):
-                if interrupt_idle:
+                if interrupt_child is not None:
+                    interrupted_number = interrupt_child
+                    with self.assertRaises(KeyboardInterrupt):
+                        stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                     authorized=True, repair_authorized=True)
+                    parent = json.loads(receipt_path.read_text())
+                    recorded = [n for n in root_plan["selected"] if n < interrupted_number]
+                    confirmed = [*recorded, interrupted_number]
+                    self.assertEqual(parent["merged"], recorded)
+                    self.assertEqual(parent["stages"][-1]["state"], "executing")
+                    self.assertEqual(self.calls, confirmed)
+                    path = receipt_path.with_name(f"receipt.stage-{len(confirmed):03d}.json")
+                    child = json.loads(path.read_text())
+                    if corrupt:
+                        corrupt(parent, child, path)
+                        stack.save_receipt(receipt_path, parent)
+                        if path.exists():
+                            stack.save_receipt(path, child)
+                    before_parent = receipt_path.read_bytes()
+                    before_child = path.read_bytes() if path.exists() else None
+                    report = stack.recovery_plan(parent, receipt_path)
+                    self.assertEqual(receipt_path.read_bytes(), before_parent)
+                    self.assertEqual(path.read_bytes() if path.exists() else None, before_child)
+                    if corrupt:
+                        self.assertEqual(report["parent_checkpoint_reconciliation"], [])
+                        self.assertFalse(any("--resume" in cmd for cmd in report["recovery_candidates"]))
+                        with self.assertRaises(stack.Refusal):
+                            stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                         authorized=True, repair_authorized=True, resume=True)
+                        self.assertEqual(self.calls, confirmed)
+                        self.assertEqual(receipt_path.read_bytes(), before_parent)
+                        return
+                    self.assertEqual(report["parent_checkpoint_reconciliation"], [interrupted_number])
+                    self.assertEqual(report["already_merged"], confirmed)
+                    self.assertEqual(report["unknown_stage_outcomes"], [])
+                    self.assertTrue(any("--resume" in cmd for cmd in report["recovery_candidates"]))
+                    if not fresh:
+                        # Even a proven child completion does not restore stale
+                        # approvals or checks. The parent advances, the next
+                        # stage is refused before any mutation.
+                        with self.assertRaises(stack.Interrupted):
+                            stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                         authorized=True, repair_authorized=True, resume=True)
+                        reconciled = json.loads(receipt_path.read_text())
+                        self.assertEqual(reconciled["merged"], confirmed)
+                        self.assertEqual(self.calls, confirmed)
+                        self.fresh = True
+                    result = stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                          authorized=True, repair_authorized=True, resume=True)
+                    self.assertEqual(result["merged"], [101, 102])
+                    self.assertEqual(result["pending"], [])
+                    self.assertEqual(result["state"], "complete")
+                    self.assertTrue(result["stages"][len(confirmed)-1]["reconciled_from_child"])
+                    self.assertEqual(self.calls, [101, 102])
+                    self.assertEqual(path.read_bytes(), before_child)
+                    result = stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
+                                                          authorized=True, repair_authorized=True, resume=True)
+                    self.assertEqual(result["state"], "complete")
+                    self.assertEqual(self.calls, [101, 102])
+                elif interrupt_idle:
                     with self.assertRaises(KeyboardInterrupt):
                         stack.run_staged_transaction(root_plan, capture, lambda *a: None, receipt_path,
                                                      authorized=True, repair_authorized=True)
@@ -1723,6 +1811,48 @@ class StagedSelectionTests(unittest.TestCase):
 
     def test_crash_at_idle_checkpoint_can_resume_without_replay(self):
         self.exercise(True, interrupt_idle=True)
+
+    def test_crash_after_child_commit_reconciles_without_replaying_merge(self):
+        self.exercise(True, interrupt_child=101)
+
+    def test_crash_after_final_child_commit_reconciles_without_any_new_merge(self):
+        self.exercise(True, interrupt_child=102)
+
+    def test_reconciled_child_does_not_make_next_stage_checks_fresh(self):
+        self.exercise(False, interrupt_child=101)
+
+    def test_invalid_child_or_parent_checkpoint_never_authorizes_resume(self):
+        mutations = {
+            "incomplete": lambda parent, child, path: child.update(state="interrupted"),
+            "missing": lambda parent, child, path: path.unlink(),
+            "wrong repository": lambda parent, child, path: child["plan"].update(repository="other/repo"),
+            "wrong prior stack": lambda parent, child, path: child["plan"].update(stack_number=999),
+            "wrong selection": lambda parent, child, path: child["plan"].update(selected=[102]),
+            "wrong merge order": lambda parent, child, path: child["plan"].update(merge_order=[102]),
+            "wrong context": lambda parent, child, path: child["plan"]["remote_snapshot"][0].update(headRefOid="f" * 40),
+            "duplicate identity": lambda parent, child, path: child["plan"]["remote_snapshot"].append(
+                child["plan"]["remote_snapshot"][0]),
+            "missing terminal event": lambda parent, child, path: child["events"].pop(),
+            "unconfirmed merge": lambda parent, child, path: child["events"].pop(1),
+            "wrong merge sha": lambda parent, child, path: child["verification"].update(merge_sha="f" * 40),
+            "wrong target tip": lambda parent, child, path: child["verification"]["survivors"][0].update(base="f" * 40),
+            "invalid survivor chain": lambda parent, child, path: child["verification"]["survivors"][1].update(base="f" * 40),
+            "incomplete grouping": lambda parent, child, path: child["relink_result"].update(relinked=False),
+            "no time zone": lambda parent, child, path: child.update(completed_at="2026-12-24T22:00:01"),
+            "false early completion": lambda parent, child, path: child.update(completed_at="2026-12-24T21:00:00Z"),
+            "missing attempted stage": lambda parent, child, path: (
+                parent["stages"][-1].update(state="interrupted"), path.unlink()),
+            "parent not executing": lambda parent, child, path: parent["stages"][-1].update(state="checking"),
+            "persistence uncertain": lambda parent, child, path: parent["stages"][-1].update(receipt_persistence_failed=True),
+            "unexpected later child": lambda parent, child, path: stack.save_receipt(
+                path.with_name("receipt.stage-002.json"), child, create=True),
+            "child outside selection": lambda parent, child, path: stack.save_receipt(
+                path.with_name("receipt.stage-003.json"), child, create=True),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.exercise(True, interrupt_child=101, corrupt=mutate)
 
 
 class SnapshotRefFreshnessTests(unittest.TestCase):

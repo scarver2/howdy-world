@@ -2,6 +2,7 @@
 # bin/stack.py
 """Guarded planning and execution for selective stacked pull request merges."""
 import argparse
+from copy import deepcopy
 from datetime import datetime, timezone
 from contextlib import redirect_stdout
 import hashlib
@@ -223,56 +224,148 @@ def stage_context(rows):
 def verified_context(stage, receipt):
     expected = {entry["number"]: entry for entry in stage["after"]}
     verified = receipt.get("verification", {}).get("survivors", [])
-    if len(verified) != len(expected) or {p["number"] for p in verified} != set(expected):
-        raise Refusal("Stage receipt does not verify every survivor")
+    if len(verified) != len(expected) or [p["number"] for p in verified] != list(expected):
+        raise Refusal("Stage receipt does not verify every survivor in order")
+    previous_head = None
+    for row in verified:
+        if (not full_sha(row["head"]) or not full_sha(row["base"])
+                or (previous_head is not None and row["base"] != previous_head)):
+            raise Refusal("Verified survivor refs do not form an exact chain")
+        previous_head = row["head"]
     return {p["number"]: (expected[p["number"]]["branch"], expected[p["number"]]["base"],
                          p["head"], p["base"]) for p in verified}
 
 
-def staged_resume_checkpoint(plan, stages, receipt_path):
-    """Reconstruct the last verified checkpoint; reject any uncertain in-flight stage."""
-    with receipt_path.open(encoding="utf-8") as stream:
-        receipt = json.load(stream)
+def full_sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def completed_stage_context(plan, stage, result, expected, stack_number):
+    """Check terminal child evidence before advancing any parent checkpoint."""
+    number = stage["number"]
+    actual_plan = result.get("plan", {})
+    snapshot = actual_plan["remote_snapshot"]
+    if (result.get("schema_version") != 1 or result.get("state") != "complete"
+            or result.get("merged") != [number] or result.get("pending") != []
+            or actual_plan.get("repository") != plan["repository"]
+            or actual_plan.get("default_branch") != plan["default_branch"]
+            or actual_plan.get("stack_number") != stack_number
+            or actual_plan.get("merge_method") != plan["merge_method"]
+            or actual_plan.get("selected") != [number] or actual_plan.get("merge_order") != [number]
+            or actual_plan.get("before") != stage["before"] or actual_plan.get("after") != stage["after"]
+            or len(snapshot) != len(expected) or stage_context(snapshot) != expected):
+        raise Refusal("Completed stage receipt does not prove authorized topology")
+    events = result["events"]
+    intents = [e.get("number") for e in events if e.get("event") == "merge_intent"]
+    merges = [e for e in events if e.get("event") == "merged"]
+    verification = result["verification"]
+    sha = verification.get("merge_sha")
+    if (not events or events[-1].get("event") not in {"verified", "recovery_verified"}
+            or intents != [number] or len(merges) != 1 or merges[0].get("number") != number
+            or not full_sha(sha) or merges[0].get("sha") != sha
+            or verification.get("selected") != [number]):
+        raise Refusal("Completed stage lacks unique terminal merge verification")
+    stamp = datetime.fromisoformat(result["completed_at"].replace("Z", "+00:00"))
+    if (stamp.tzinfo is None or not at_or_after(result["completed_at"], merges[0].get("at"))
+            or not at_or_after(events[-1].get("at"), result["completed_at"])):
+        raise Refusal("Completed stage lacks a consistent time boundary for fresh checks")
+    updated = verified_context(stage, result)
+    # The selected merge must be reflected in the configured target's resulting
+    # ref, even when the target is an interior survivor rather than the trunk.
+    target = stage["configured_base"]
+    if target == plan["default_branch"]:
+        if updated and next(iter(updated.values()))[3] != sha:
+            raise Refusal("Verified trunk base differs from the selected merge")
+    elif not any(context[0] == target and context[2] == sha for context in updated.values()):
+        raise Refusal("Verified interior base differs from the selected merge")
+    relink = result["relink_result"]
+    next_stack = relink.get("stack_number")
+    if (len(updated) > 1 and (relink.get("relinked") is not True
+                              or type(next_stack) is not int or next_stack < 1)
+            or len(updated) <= 1 and (relink.get("relinked") is not False or next_stack is not None)):
+        raise Refusal("Completed stage lacks verified final grouping")
+    return updated, next_stack
+
+
+def staged_resume_checkpoint(plan, stages, receipt_path, observed_receipt=None):
+    """Reconstruct a checkpoint, including one durable child not yet recorded by its parent.
+
+    Read-only: the caller must authorize resume before persisting reconciliation.
+    Any uncertain, invalid, out-of-order or missing journal remains a hard stop.
+    """
+    receipt_path = Path(receipt_path)
+    if observed_receipt is None:
+        with receipt_path.open(encoding="utf-8") as stream:
+            receipt = json.load(stream)
+    else:
+        receipt = deepcopy(observed_receipt)
     if (receipt.get("schema_version") != 1 or receipt.get("operation") != "stack.staged_merge"
-            or receipt.get("plan") != plan):
+            or receipt.get("plan") != plan or stages != plan.get("stages")
+            or plan["merge_order"] != plan["selected"]):
         raise Refusal("Staged receipt does not match the authorized plan")
     if receipt.get("state") not in {"interrupted", "complete", "checkpoint", "preflight", "resuming"}:
         raise Refusal("Transaction is not at a resumable checkpoint")
     count = len(receipt["merged"])
-    if receipt["merged"] != plan["selected"][:count] or receipt["pending"] != plan["selected"][count:]:
+    if (count > len(stages) or receipt["merged"] != plan["selected"][:count]
+            or receipt["pending"] != plan["selected"][count:]
+            or (receipt["state"] == "complete" and receipt["pending"])):
         raise Refusal("Recorded merges differ from the requested selection")
     expected = stage_context(plan["remote_snapshot"])
+    if len(expected) != len(plan["before"]) or len(plan["remote_snapshot"]) != len(expected):
+        raise Refusal("Parent receipt lacks unique branch identities")
+    allowed_children = {f"{receipt_path.stem}.stage-{index:03d}.json"
+                        for index in range(1, len(stages) + 1)}
+    if any(path.name.startswith(f"{receipt_path.stem}.stage-") and path.name.endswith(".json")
+           and path.name not in allowed_children for path in receipt_path.parent.iterdir()):
+        raise Refusal("Unexpected child journal outside the requested selection")
     fresh_since = {}
     stack_number = plan["stack_number"]
+    recorded_count = count
     for index, stage in enumerate(stages, 1):
+        number = stage["number"]
         stage_path = receipt_path.with_name(f"{receipt_path.stem}.stage-{index:03d}.json")
+        checkpoint = next((entry for entry in reversed(receipt.get("stages", []))
+                           if entry.get("number") == number), {})
+        orphan = index == recorded_count + 1 and index > count and stage_path.exists()
         if index > count:
             if stage_path.exists():
-                raise Refusal("An incomplete stage receipt exists; inspect partial operation before resuming")
-            checkpoint = next((entry for entry in reversed(receipt.get("stages", []))
-                               if entry.get("number") == stage["number"]), {})
-            if (checkpoint.get("state") in {"executing", "complete"}
-                    or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
-                raise Refusal("Stage journal may be missing; inspect remote state before resuming")
-            continue
+                # Only one next child can have finished before the parent's
+                # atomic checkpoint write. The last durable parent entry must
+                # already authorize that exact stage's execution.
+                if (not orphan or not receipt.get("stages") or checkpoint is not receipt["stages"][-1]
+                        or checkpoint.get("state") != "executing"
+                        or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
+                    raise Refusal("Unexpected stage receipt; inspect partial operation before resuming")
+            else:
+                if (checkpoint.get("state") in {"executing", "complete"}
+                        or checkpoint.get("execution_started")
+                        or (checkpoint.get("state") == "interrupted" and checkpoint.get("execution_started") is not False)
+                        or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
+                    raise Refusal("Stage journal may be missing; inspect remote state before resuming")
+                continue
         if not stage_path.exists():
             raise Refusal("Completed stage receipt is missing")
-        with stage_path.open(encoding="utf-8") as stream:
-            result = json.load(stream)
-        actual_plan = result.get("plan", {})
-        if (result.get("state") != "complete" or result.get("merged") != [stage["number"]]
-                or actual_plan.get("repository") != plan["repository"]
-                or actual_plan.get("merge_method") != plan["merge_method"]
-                or actual_plan.get("selected") != [stage["number"]]
-                or actual_plan.get("before") != stage["before"] or actual_plan.get("after") != stage["after"]
-                or stage_context(actual_plan["remote_snapshot"]) != expected):
-            raise Refusal("Completed stage receipt does not prove authorized topology")
-        updated = verified_context(stage, result)
+        try:
+            with stage_path.open(encoding="utf-8") as stream:
+                result = json.load(stream)
+            updated, stack_number = completed_stage_context(plan, stage, result, expected, stack_number)
+        except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+            raise Refusal("Invalid completed stage journal; inspect before resuming") from exc
         for n, context in updated.items():
             if expected[n] != context:
                 fresh_since[n] = result["completed_at"]
         expected = updated
-        stack_number = result.get("relink_result", {}).get("stack_number")
+        if orphan:
+            # Copy only terminal, validated child evidence; never execute or
+            # re-merge this stage. The caller persists before continuing.
+            count += 1
+            receipt["merged"].append(number)
+            receipt["pending"].remove(number)
+            checkpoint["state"] = "complete"
+            checkpoint["verified_survivors"] = result["verification"]["survivors"]
+            checkpoint["reconciled_from_child"] = True
+            receipt["verified_stack_number"] = stack_number
+            receipt["state"] = "checkpoint"
     return receipt, count, expected, fresh_since, stack_number
 
 
@@ -314,7 +407,8 @@ def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
             continue
         number = stage["number"]
         stage_path = receipt_path.with_name(f"{receipt_path.stem}.stage-{index:03d}.json")
-        checkpoint = {"number": number, "receipt": str(stage_path), "state": "checking"}
+        checkpoint = {"number": number, "receipt": str(stage_path), "state": "checking",
+                      "execution_started": False}
         receipt["stages"].append(checkpoint)
         save_receipt(receipt_path, receipt)
         started_stage = False
@@ -336,21 +430,22 @@ def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
                 remote = next(p for p in fresh["remote_snapshot"] if p["number"] == number)
                 require_fresh_context(remote, fresh_since[number])
             checkpoint["state"] = "executing"
+            checkpoint["execution_started"] = True
             save_receipt(receipt_path, receipt)
             started_stage = True
             result = run_transaction(fresh, adapter_factory(index, fresh), stage_path,
                                      authorized=True, repair_authorized=repair_authorized)
             if result["merged"] != [number] or result["state"] != "complete":
                 raise Refusal("Stage did not complete exactly the selected merge")
+            updated, next_stack = completed_stage_context(plan, stage, result, expected, stack_number)
             receipt["merged"].append(number)
             receipt["pending"].remove(number)
             checkpoint["state"] = "complete"
-            updated = verified_context(stage, result)
             for n, context in updated.items():
                 if expected[n] != context:
                     fresh_since[n] = result["completed_at"]
             expected = updated
-            stack_number = result.get("relink_result", {}).get("stack_number")
+            stack_number = next_stack
             checkpoint["verified_survivors"] = result["verification"]["survivors"]
             receipt["verified_stack_number"] = stack_number
             receipt["state"] = "checkpoint"
@@ -673,6 +768,8 @@ def recovery_plan(receipt, receipt_path=None):
     commands = []
     evidence = []
     unknown = []
+    reconciliation = []
+    resume_refusal = None
     backup_refs = list(dict.fromkeys([*receipt.get("backup_refs", []), *backups.values()]))
     merged = list(merged)
     if receipt.get("operation") == "stack.staged_merge":
@@ -685,6 +782,8 @@ def recovery_plan(receipt, receipt_path=None):
             checkpoint = checkpoints.get(number, {})
             if path is None or not path.exists():
                 if (number in merged or checkpoint.get("state") in {"complete", "executing"}
+                        or checkpoint.get("execution_started")
+                        or (checkpoint.get("state") == "interrupted" and checkpoint.get("execution_started") is not False)
                         or checkpoint.get("receipt_unreadable") or checkpoint.get("receipt_persistence_failed")):
                     unknown.append(number)
                     evidence.append({"number": number, "state": "missing or unreadable stage evidence"})
@@ -712,15 +811,26 @@ def recovery_plan(receipt, receipt_path=None):
                              "restore_candidates": child["restore_candidates"]})
             if stage.get("state") != "complete" or number not in receipt.get("merged", []):
                 unknown.append(number)
-        if (receipt_path is not None and receipt.get("pending") and not unknown and not unresolved
+        if (receipt_path is not None and receipt.get("pending") and not unresolved
                 and receipt.get("state") in {"interrupted", "checkpoint", "preflight", "resuming"}):
-            commands.append(["bin/github", "stack", "recover", str(receipt_path), "--resume",
-                             "--yes", "--repair-branches"])
+            try:
+                stages = selection_stages(plan["default_branch"], plan["before"], selected)
+                recovered, _, _, _, _ = staged_resume_checkpoint(
+                    plan, stages, receipt_path, observed_receipt=receipt)
+                reconciliation = [n for n in recovered["merged"] if n not in receipt.get("merged", [])]
+                unknown = [n for n in unknown if n not in reconciliation]
+                if not unknown:
+                    commands.append(["bin/github", "stack", "recover", str(receipt_path), "--resume",
+                                     "--yes", "--repair-branches"])
+            except (OSError, ValueError, AttributeError, KeyError, TypeError, Refusal):
+                resume_refusal = "Parent and child journals do not prove a resumable checkpoint; inspect before proceeding."
     elif receipt_path is not None and (can_relink or can_restore_group):
         commands.append(["bin/github", "stack", "recover", str(receipt_path), "--relink", "--yes"])
     return {"schema_version": 1, "dry_run": True, "already_merged": merged,
             "unconfirmed_merge_intents": unresolved,
             "unknown_stage_outcomes": unknown,
+            "parent_checkpoint_reconciliation": reconciliation,
+            "resume_refusal": resume_refusal,
             "backup_refs": backup_refs,
             "pending": [n for n in receipt.get("pending", []) if n not in merged],
             "inspection_commands": inspections, "restore_candidates": restore,
