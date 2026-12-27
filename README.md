@@ -74,6 +74,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
 * [JavaScript](./javascript)
     * [Inertia](./javascript-inertia)
     * [jQuery](./javascript-jquery)
+    * [Node.js (native HTTP)](./javascript-node)
     * [React](./javascript-react)
     * [Stimulus](./javascript-stimulus)
     * [Vue](./javascript-vue)

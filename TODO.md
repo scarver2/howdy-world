@@ -73,7 +73,7 @@
   - [x] jQuery
   - [ ] Next
   - [ ] Nuxt
-  - [ ] Node
+  - [ ] [Node.js (native HTTP)](./javascript-node) — #175, verification and benchmark pending
   - [ ] React
   - [x] Stimulus
   - [ ] Svelte

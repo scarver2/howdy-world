@@ -1,0 +1,94 @@
+# .github/workflows/javascript-node.yml
+name: Node.js native endpoint
+on:
+  pull_request:
+    paths:
+      - 'javascript-node/**'
+      - '_infrastructure/proxy/nginx/conf.d/javascript-node.conf'
+      - 'bin/benchmark'
+      - 'bin/_lib.sh'
+      - 'bin/functions/**'
+      - '.github/workflows/javascript-node.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-and-standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate and test development image
+        run: |
+          set -euo pipefail
+          docker compose -f javascript-node/compose.yml config --quiet
+          docker compose -f javascript-node/compose.dev.yml config --quiet
+          docker compose -p howdy-node-dev -f javascript-node/compose.dev.yml build
+          docker compose -p howdy-node-dev -f javascript-node/compose.dev.yml run --rm -T --no-deps javascript-node npm run lint
+          docker compose -p howdy-node-dev -f javascript-node/compose.dev.yml run --rm -T --no-deps javascript-node npm test
+      - name: Standalone production and development
+        run: |
+          set -euo pipefail
+          verify() {
+            local project="$1" file="$2" uid
+            local -a compose=(docker compose -p "$project" -f "$file")
+            "${compose[@]}" up -d --build
+            curl -fsS --retry 20 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:3035/ > "$RUNNER_TEMP/$project.html"
+            grep -Fxq '  <h1>Howdy, World!</h1>' "$RUNNER_TEMP/$project.html"
+            grep -Fxq '  <title>Howdy from Node.js</title>' "$RUNNER_TEMP/$project.html"
+            test "$("${compose[@]}" port javascript-node 3000)" = '127.0.0.1:3035'
+            uid="$("${compose[@]}" exec -T javascript-node node -p 'process.getuid()')"
+            [[ "$uid" =~ ^[1-9][0-9]*$ ]]
+            "${compose[@]}" down --remove-orphans
+          }
+          verify howdy-node-prod javascript-node/compose.yml
+          verify howdy-node-dev javascript-node/compose.dev.yml
+          cmp "$RUNNER_TEMP/howdy-node-prod.html" "$RUNNER_TEMP/howdy-node-dev.html"
+      - name: Measure native endpoint through root proxy
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          docker compose -p howdy-node-root up -d --build javascript-node infrastructure_proxy_nginx dashboard
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1/javascript-node/ > "$RUNNER_TEMP/node-proxied.html"
+          cmp "$RUNNER_TEMP/howdy-node-prod.html" "$RUNNER_TEMP/node-proxied.html"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1/javascript-node)" = 301
+
+          # Use the repository's unchanged benchmark on an isolated checkout
+          # subset so unrelated stopped endpoints do not skew this result.
+          # GOBIN is private to this hosted runner; hey's version is pinned.
+          mkdir -p "$RUNNER_TEMP/howdy-tools" "$RUNNER_TEMP/howdy-node-bench"
+          GOBIN="$RUNNER_TEMP/howdy-tools" go install github.com/rakyll/hey@v0.1.5
+          git archive HEAD bin javascript-node | tar -x -C "$RUNNER_TEMP/howdy-node-bench"
+          {
+            printf 'PR head: %s\n' "$PR_HEAD_SHA"
+            printf 'Tested commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'Runner architecture: %s\n' "$(uname -m)"
+            printf 'Image ID: %s\n' "$(docker compose -p howdy-node-root images -q javascript-node)"
+            printf 'Node.js: %s\n' "$(docker compose -p howdy-node-root exec -T javascript-node node --version)"
+            PATH="$RUNNER_TEMP/howdy-tools:$PATH" BASE_URL=http://127.0.0.1 CONCURRENCY=20 DURATION=5s REQUESTS=0 \
+              "$RUNNER_TEMP/howdy-node-bench/bin/benchmark"
+          } | tee "$RUNNER_TEMP/benchmark.txt"
+          awk '$1 == "javascript-node" && $2 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ && $4 ~ /^[0-9.]+$/ && $5 == 0 { pass=1 } END { exit !pass }' "$RUNNER_TEMP/benchmark.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: javascript-node-verification
+          path: |
+            ${{ runner.temp }}/benchmark.txt
+            ${{ runner.temp }}/howdy-node-prod.html
+            ${{ runner.temp }}/howdy-node-dev.html
+            ${{ runner.temp }}/node-proxied.html
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Stop disposable stacks
+        if: always()
+        run: |
+          result=0
+          docker compose -p howdy-node-root down --remove-orphans || result=1
+          docker compose -p howdy-node-prod -f javascript-node/compose.yml down --remove-orphans || result=1
+          docker compose -p howdy-node-dev -f javascript-node/compose.dev.yml down --remove-orphans || result=1
+          exit "$result"
