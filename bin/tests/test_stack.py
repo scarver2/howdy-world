@@ -23,6 +23,44 @@ def fixture_user(login):
     return {"login": login, "id": "user-" + login.casefold()}
 
 
+def fixture_review_evidence(remote):
+    reviews = remote.get("reviews", [])
+    remote["reviews"] = [
+        dict(review, node_id=f"fixture-review-{review['id']}",
+             submitted_at=review.get("submitted_at", "2026-12-26T12:30:00Z"))
+        for review in reviews]
+    remote["reviewSnapshot"] = {
+        "complete": True, "repository": remote.get("repository", "example/repo"),
+        "identity": {key: remote[key] for key in stack.CONTRIBUTOR_IDENTITY_FIELDS},
+        "decision": remote.get("reviewDecision"), "state": remote.get("state"),
+        "isDraft": remote.get("isDraft", False), "opener": remote["author"],
+        "reviewCount": len(reviews), "reviewsSha256": stack.review_inventory_digest(remote["reviews"])}
+    return remote
+
+
+def review_node(review):
+    return {"id": review.get("node_id", f"fixture-review-{review['id']}"),
+            "fullDatabaseId": str(review["id"]), "state": review["state"],
+            "authorAssociation": review["author_association"], "author": review["user"],
+            "submittedAt": review.get("submitted_at", "2026-12-26T12:30:00Z"),
+            "commit": {"oid": review["commit_id"]} if review.get("commit_id") else None}
+
+
+def review_page(remote, nodes=None, total=None, has_next=False, cursor=None, repository="example/repo"):
+    if nodes is None:
+        nodes = [review_node(review) for review in remote.get("reviews", [])]
+    pr = {key: remote[key] for key in stack.CONTRIBUTOR_IDENTITY_FIELDS}
+    pr.update(reviewDecision=remote["reviewDecision"], state=remote["state"],
+              isDraft=remote.get("isDraft", False), author=remote["author"])
+    pr["reviews"] = {"totalCount": len(nodes) if total is None else total,
+                     "pageInfo": {"hasNextPage": has_next, "endCursor": cursor}, "nodes": nodes}
+    return {"data": {"repository": {"nameWithOwner": repository, "pullRequest": pr}}}
+
+
+def is_review_query(args):
+    return any("reviews(first: 100" in arg for arg in args if arg.startswith("query="))
+
+
 def fixture_check_evidence(remote):
     checks = remote.get("statusCheckRollup")
     if not isinstance(checks, list):
@@ -79,7 +117,7 @@ def fixture_contributors(remote, logins=("author",)):
         "identity": {field: remote[field] for field in
                      ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")},
         "commitCount": 1, "commits": {remote["headRefOid"]: [fixture_user(login) for login in logins]}}
-    return fixture_check_evidence(remote)
+    return fixture_check_evidence(fixture_review_evidence(remote))
 
 
 def actor(login):
@@ -173,12 +211,14 @@ class PlannerTests(unittest.TestCase):
     def test_independent_changes_requested_blocks_other_approval(self):
         reviews = [
             {"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
-             "commit_id": "a" * 40, "author_association": "MEMBER"},
+             "commit_id": "a" * 40, "author_association": "MEMBER", "submitted_at": "2026-12-26T12:00:00Z"},
             {"id": 2, "user": fixture_user("other"), "state": "CHANGES_REQUESTED",
-             "commit_id": "b" * 40, "author_association": "COLLABORATOR"},
+             "commit_id": "b" * 40, "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T12:01:00Z"},
         ]
         self.assertFalse(stack.latest_exact_approval(reviews, fixture_user("author"), "a" * 40, {("author", "user-author")}))
-        reviews.append(dict(reviews[1], id=3, state="DISMISSED"))
+        reviews.append(dict(reviews[1], id=3, state="DISMISSED", submitted_at="2026-12-26T12:02:00Z"))
+        self.assertFalse(stack.latest_exact_approval(reviews, fixture_user("author"), "a" * 40, {("author", "user-author")}))
+        reviews[1] = dict(reviews[1], state="DISMISSED")
         self.assertTrue(stack.latest_exact_approval(reviews, fixture_user("author"), "a" * 40, {("author", "user-author")}))
 
     def test_merge_gate_rejects_stale_and_unapproved(self):
@@ -370,6 +410,188 @@ class CheckInventoryTests(unittest.TestCase):
         stack.validate_merge_gate(remote, self.head, self.base)
         with self.assertRaisesRegex(stack.Refusal, "Fresh checks must start and complete"):
             stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
+
+
+class ReviewInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.head, self.base = "a" * 40, "b" * 40
+        self.approval = {"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
+                         "commit_id": self.head, "author_association": "MEMBER",
+                         "submitted_at": "2026-12-26T12:30:00Z"}
+        self.remote = fixture_contributors(dict(number=104, headRefName="feature/104",
+            headRefOid=self.head, baseRefName="main", baseRefOid=self.base, state="OPEN",
+            reviewDecision="APPROVED", mergeStateStatus="CLEAN", mergeable="MERGEABLE", isDraft=False,
+            author=fixture_user("author"), reviews=[self.approval], statusCheckRollup=[check_context(0)]))
+
+    def gate(self, remote):
+        stack.validate_merge_gate(remote, self.head, self.base)
+        stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
+
+    def capture(self, pages):
+        calls = []
+        def run(*args):
+            self.assertEqual(args[:3], ("gh", "api", "graphql"))
+            self.assertTrue(is_review_query(args))
+            query = next(arg for arg in args if arg.startswith("query="))
+            self.assertIn("headRefName headRefOid baseRefName baseRefOid", query)
+            self.assertIn("reviewDecision state isDraft author", query)
+            self.assertIn("totalCount pageInfo { hasNextPage endCursor }", query)
+            self.assertIn("id fullDatabaseId state authorAssociation submittedAt", query)
+            self.assertIn("commit { oid }", query)
+            calls.append(args)
+            return json.dumps(pages[len(calls) - 1])
+        reviews, proof = stack.review_snapshot("example/repo", self.remote, run=run)
+        self.assertEqual(len(calls), len(pages))
+        return dict(self.remote, reviews=reviews, reviewSnapshot=proof), calls
+
+    def test_unbound_approval_is_not_review_evidence(self):
+        self.gate(self.remote)
+        remote = dict(self.remote)
+        remote.pop("reviewSnapshot")
+        with self.assertRaisesRegex(stack.Refusal, "exact-context review"):
+            self.gate(remote)
+
+    def test_complete_pages_expose_late_trusted_objection(self):
+        first = [review_node(self.approval)] + [
+            review_node(dict(self.approval, id=i, user=fixture_user(f"commenter-{i}"),
+                             state="COMMENTED")) for i in range(2, 101)]
+        late = review_node(dict(self.approval, id=101, state="CHANGES_REQUESTED",
+                                user=fixture_user("objector")))
+        pages = [review_page(self.remote, first, total=101, has_next=True, cursor="opaque"),
+                 review_page(self.remote, [late], total=101)]
+        remote, calls = self.capture(pages)
+        self.assertNotIn("cursor=opaque", calls[0])
+        self.assertIn("cursor=opaque", calls[1])
+        self.assertEqual(len(remote["reviews"]), 101)
+        self.assertEqual(remote["reviewSnapshot"]["reviewCount"], 101)
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor approval"):
+            self.gate(remote)
+        late["state"] = "DISMISSED"  # that very review is now dismissed
+        remote, _ = self.capture(pages)
+        self.gate(remote)
+
+    def test_pagination_and_review_state_integrity_fail_closed(self):
+        first_review = review_node(self.approval)
+        second_review = review_node(dict(self.approval, id=2, state="COMMENTED"))
+        first = review_page(self.remote, [first_review], total=2, has_next=True, cursor="next")
+        second = review_page(self.remote, [second_review], total=2)
+        def pr(page): return page["data"]["repository"]["pullRequest"]
+        def conn(page): return pr(page)["reviews"]
+        def node(page): return conn(page)["nodes"][0]
+        modifications = (
+            lambda p: p.update(errors=[{"message": "partial result"}]),
+            lambda p: p["data"]["repository"].update(nameWithOwner="other/repo"),
+            lambda p: pr(p).update(number=105),
+            lambda p: pr(p).update(headRefName="other"),
+            lambda p: pr(p).update(baseRefName="other"),
+            lambda p: pr(p).update(headRefOid="c" * 40),
+            lambda p: pr(p).update(baseRefOid="c" * 40),
+            lambda p: pr(p).update(reviewDecision="REVIEW_REQUIRED"),
+            lambda p: pr(p).update(state="CLOSED"),
+            lambda p: pr(p).update(isDraft=True),
+            lambda p: pr(p).update(author=fixture_user("other")),
+            lambda p: conn(p).update(totalCount=3),
+            lambda p: conn(p).update(nodes=[]),
+            lambda p: node(p).update(id=first_review["id"]),
+            lambda p: node(p).update(fullDatabaseId=first_review["fullDatabaseId"]),
+            lambda p: node(p).update(fullDatabaseId=True),
+            lambda p: node(p).update(fullDatabaseId="00"),
+            lambda p: node(p).update(fullDatabaseId=str(2 ** 63)),
+            lambda p: node(p).pop("id"),
+            lambda p: node(p).update(state="UNKNOWN"),
+            lambda p: node(p).update(state=[]),
+            lambda p: node(p).update(authorAssociation="UNKNOWN"),
+            lambda p: node(p).update(author={"login": "reviewer"}),
+            lambda p: node(p).update(commit={"oid": "bad"}),
+            lambda p: node(p).update(commit={"oid": None}),
+            lambda p: node(p).pop("commit"),
+            lambda p: node(p).update(submittedAt=None),
+            lambda p: node(p).update(submittedAt="not-a-time"),
+            lambda p: conn(p)["pageInfo"].update(hasNextPage=True, endCursor="next"),
+        )
+        for modification in modifications:
+            bad = json.loads(json.dumps(second))
+            modification(bad)
+            with self.subTest(bad=bad), self.assertRaises(stack.Refusal):
+                self.capture([first, bad])
+        with self.assertRaisesRegex(stack.Refusal, "omitted"):
+            self.capture([review_page(self.remote, [first_review], total=2)])
+        with self.assertRaisesRegex(stack.Refusal, "cursor"):
+            self.capture([review_page(self.remote, [first_review], total=3, has_next=True, cursor="same"),
+                          review_page(self.remote, [second_review], total=3, has_next=True, cursor="same")])
+        with self.assertRaisesRegex(stack.Refusal, "pagination"):
+            self.capture([review_page(self.remote, [first_review] * 101)])
+        remote, _ = self.capture([first, second])
+        self.gate(remote)
+
+    def test_captured_review_evidence_refuses_omission_or_replacement(self):
+        valid, _ = self.capture([review_page(self.remote, [review_node(self.approval),
+            review_node(dict(self.approval, id=2, state="COMMENTED"))])])
+        self.gate(valid)
+        modifications = (
+            lambda r: r.pop("reviewSnapshot"),
+            lambda r: r["reviewSnapshot"].update(complete=False),
+            lambda r: r["reviewSnapshot"].update(repository="other/repo"),
+            lambda r: r["reviewSnapshot"]["identity"].update(headRefOid="c" * 40),
+            lambda r: r["reviewSnapshot"]["identity"].update(baseRefOid="c" * 40),
+            lambda r: r["reviewSnapshot"]["identity"].update(headRefName="other"),
+            lambda r: r["reviewSnapshot"]["identity"].update(baseRefName="other"),
+            lambda r: r["reviewSnapshot"]["identity"].update(number=105),
+            lambda r: r["reviewSnapshot"].update(decision="REVIEW_REQUIRED"),
+            lambda r: r["reviewSnapshot"].update(state="CLOSED"),
+            lambda r: r["reviewSnapshot"].update(isDraft=True),
+            lambda r: r["reviewSnapshot"].update(opener=fixture_user("other")),
+            lambda r: r["reviewSnapshot"].update(reviewCount=4),
+            lambda r: r["reviews"].pop(),
+            lambda r: r["reviews"][1].update(state="APPROVED"),
+            lambda r: r["reviews"][1].update(submitted_at="2026-12-26T13:00:00Z"),
+            lambda r: r["reviews"][1].update(user=fixture_user("other")),
+            lambda r: r["reviews"][1].update(node_id=r["reviews"][0]["node_id"]),
+            lambda r: r["reviewSnapshot"].pop("reviewsSha256"),
+        )
+        for modification in modifications:
+            remote = json.loads(json.dumps(valid))
+            modification(remote)
+            for gate in (lambda: stack.validate_merge_gate(remote, self.head, self.base),
+                         lambda: stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")):
+                with self.subTest(remote=remote), self.assertRaises(stack.Refusal):
+                    gate()
+
+    def test_unrelated_dismissal_cannot_erase_a_distinct_objection(self):
+        objector = dict(self.approval, id=2, state="CHANGES_REQUESTED", user=fixture_user("objector"))
+        dismissed = dict(objector, id=3, state="DISMISSED", submitted_at="2026-12-26T12:31:00Z")
+        remote, _ = self.capture([review_page(self.remote, [review_node(r) for r in
+            (self.approval, objector, dismissed)])])
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor approval"):
+            self.gate(remote)
+        # A later non-dismissed trusted approval from the same identity
+        # supersedes the objection. An untrusted approval cannot do so.
+        approval = dict(objector, id=4, state="APPROVED", submitted_at="2026-12-26T12:32:00Z")
+        untrusted = dict(approval, author_association="CONTRIBUTOR")
+        remote, _ = self.capture([review_page(self.remote, [review_node(r) for r in
+            (self.approval, objector, dismissed, untrusted)])])
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor approval"):
+            self.gate(remote)
+        remote, _ = self.capture([review_page(self.remote, [review_node(r) for r in
+            (self.approval, objector, dismissed, approval)])])
+        self.gate(remote)
+
+    def test_conflicting_same_instant_review_order_is_not_inferred_from_ids(self):
+        objection = dict(self.approval, id=2, state="CHANGES_REQUESTED")
+        for reviews in ([self.approval, objection], [objection, self.approval]):
+            remote, _ = self.capture([review_page(self.remote, [review_node(r) for r in reviews])])
+            with self.assertRaisesRegex(stack.Refusal, "noncontributor approval"):
+                self.gate(remote)
+        late = dict(self.approval, id=3, submitted_at="2026-12-26T12:31:00Z")
+        remote, _ = self.capture([review_page(self.remote, [review_node(r) for r in
+            (objection, late, self.approval)])])
+        self.gate(remote)
+
+    def test_unknown_trusted_reviewer_identity_cannot_be_ignored(self):
+        unresolved = review_node(dict(self.approval, id=2, state="CHANGES_REQUESTED", user=None))
+        remote, _ = self.capture([review_page(self.remote, [review_node(self.approval), unresolved])])
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor approval"):
+            self.gate(remote)
 
 
 class PatchTests(unittest.TestCase):
@@ -1074,11 +1296,11 @@ class NativeStackTests(unittest.TestCase):
 
     def test_exact_approval_rejects_stale_self_or_dismissed(self):
         review = {"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
-                  "commit_id": "a" * 40, "author_association": "MEMBER"}
+                  "commit_id": "a" * 40, "author_association": "MEMBER", "submitted_at": "2026-12-26T12:00:00Z"}
         self.assertTrue(stack.latest_exact_approval([review], fixture_user("author"), "a" * 40, {("author", "user-author")}))
         self.assertFalse(stack.latest_exact_approval([review], fixture_user("reviewer"), "a" * 40, {("author", "user-author")}))
         self.assertFalse(stack.latest_exact_approval([review], fixture_user("author"), "b" * 40, {("author", "user-author")}))
-        dismissed = dict(review, id=2, state="DISMISSED")
+        dismissed = dict(review, id=2, state="DISMISSED", submitted_at="2026-12-26T12:01:00Z")
         self.assertFalse(stack.latest_exact_approval([review, dismissed], fixture_user("author"), "a" * 40, {("author", "user-author")}))
 
     def test_queue_snapshot_refuses_incomplete_data(self):
@@ -1105,6 +1327,7 @@ class ContributorGateTests(unittest.TestCase):
                            reviews=[{"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
                                      "commit_id": self.head, "author_association": "COLLABORATOR",
                                      "submitted_at": "2026-12-26T12:30:00Z"}])
+        fixture_review_evidence(self.remote)
         fixture_check_evidence(self.remote)
 
     def capture(self, pages):
@@ -1129,13 +1352,16 @@ class ContributorGateTests(unittest.TestCase):
 
     def test_review_snapshot_projects_global_node_id_without_raw_identity(self):
         def run(*args):
-            self.assertIn("--paginate", args)
-            self.assertIn("repos/example/repo/pulls/104/reviews?per_page=100", args)
-            projection = args[args.index("--jq") + 1]
-            self.assertIn("login: .user.login, id: .user.node_id", projection)
-            self.assertNotIn(".email", projection)
-            return json.dumps(self.remote["reviews"][0])
-        self.assertEqual(stack.review_snapshot("example/repo", 104, run=run), self.remote["reviews"])
+            self.assertTrue(is_review_query(args))
+            query = next(arg for arg in args if arg.startswith("query="))
+            self.assertIn("author { login ... on Node { id } }", query)
+            self.assertIn("fullDatabaseId", query)
+            self.assertNotIn("email", query)
+            self.assertNotIn("body", query)
+            return json.dumps(review_page(self.remote))
+        reviews, proof = stack.review_snapshot("example/repo", self.remote, run=run)
+        self.assertEqual(reviews, self.remote["reviews"])
+        self.assertEqual(proof["reviewsSha256"], stack.review_inventory_digest(reviews))
 
     def test_all_paginated_commit_authors_and_committers_are_excluded(self):
         earlier = contributor_node("c" * 40, ("older", "ReViEwEr"), "rebuilder")
@@ -1155,9 +1381,11 @@ class ContributorGateTests(unittest.TestCase):
                 gate()
         independent = dict(remote["reviews"][0], id=2, user=fixture_user("independent"))
         remote["reviews"] = remote["reviews"] + [independent]
+        fixture_review_evidence(remote)
         self.validate_both(remote)
         # A contributor's outstanding trusted objection still prevents a merge.
         remote["reviews"].append(dict(remote["reviews"][0], id=3, state="CHANGES_REQUESTED"))
+        fixture_review_evidence(remote)
         with self.assertRaises(stack.Refusal):
             self.validate_both(remote)
 
@@ -1170,10 +1398,12 @@ class ContributorGateTests(unittest.TestCase):
             self.validate_both(remote)
         remote["reviews"] = [dict(self.remote["reviews"][0], user={"login": "renamed-opener",
                                                                 "id": "user-opener"})]
+        fixture_review_evidence(remote)
         with self.assertRaisesRegex(stack.Refusal, "noncontributor"):
             self.validate_both(remote)
         remote["reviews"] = [dict(self.remote["reviews"][0], user={"login": "no-stable-id"})]
-        with self.assertRaisesRegex(stack.Refusal, "noncontributor"):
+        fixture_review_evidence(remote)
+        with self.assertRaisesRegex(stack.Refusal, "Malformed or incomplete PR review"):
             self.validate_both(remote)
 
     def test_renamed_reviewer_changes_request_supersedes_old_approval_by_node_id(self):
@@ -1182,11 +1412,13 @@ class ContributorGateTests(unittest.TestCase):
         remote["reviews"] = remote["reviews"] + [
             dict(remote["reviews"][0], id=2, user={"login": "renamed-reviewer", "id": "user-reviewer"},
                  state="CHANGES_REQUESTED")]
+        fixture_review_evidence(remote)
         with self.assertRaises(stack.Refusal):
             self.validate_both(remote)
         # Unknown stable ID for a trusted change request cannot be treated as absent.
         remote["reviews"] = [remote["reviews"][0],
                              dict(remote["reviews"][1], user={"login": "unknown"})]
+        fixture_review_evidence(remote)
         with self.assertRaises(stack.Refusal):
             self.validate_both(remote)
 
@@ -1217,6 +1449,7 @@ class ContributorGateTests(unittest.TestCase):
         # but a contributor's new approval cannot satisfy the changed-context gate.
         remote["reviews"] = [dict(self.remote["reviews"][0], submitted_at="2026-12-26T11:00:00Z"),
                              dict(self.remote["reviews"][0], id=2, user=fixture_user("fresh-writer"))]
+        fixture_review_evidence(remote)
         stack.validate_merge_gate(remote, self.head, self.base)
         with self.assertRaisesRegex(stack.Refusal, "Fresh independent noncontributor"):
             stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
@@ -1458,6 +1691,7 @@ class GuardedMergeTests(unittest.TestCase):
         self.pr_reads = 0
         self.drift_final_base = False
         self.independent_check_page = None
+        self.independent_review_page = None
         self.tips = {"feature/104": "a" * 40, "feature/103": "b" * 40, "main": "0" * 40}
 
     def fake(self, *args):
@@ -1474,6 +1708,8 @@ class GuardedMergeTests(unittest.TestCase):
                 return json.dumps(dict(self.remote, baseRefOid="e" * 40))
             return json.dumps(self.remote)
         if "graphql" in args:
+            if is_review_query(args):
+                return json.dumps(self.independent_review_page or review_page(self.remote, [review_node(self.review)]))
             if is_check_query(args):
                 return json.dumps(self.independent_check_page or check_page(self.remote))
             if is_contributor_query(args):
@@ -1488,8 +1724,6 @@ class GuardedMergeTests(unittest.TestCase):
             return "\n".join(json.dumps(rule) for rule in rules)
         if any("/branches/main" in a for a in args):
             return json.dumps({"name": "main", "protected": self.trunk_protected})
-        if any("/reviews?" in a for a in args):
-            return json.dumps(self.review)
         if "--method" in args:
             self.writes.append(args)
             return json.dumps(self.response)
@@ -1499,6 +1733,18 @@ class GuardedMergeTests(unittest.TestCase):
         return stack.guarded_merge("example/repo", self.captured, "squash",
                                    authorized=authorized, run=self.fake, fence=self.fence,
                                    fresh_since=fresh_since)
+
+    def test_final_merge_refuses_incomplete_review_even_with_green_gate(self):
+        self.independent_review_page = review_page(self.remote, [review_node(self.review)], total=2)
+        with self.assertRaisesRegex(stack.Refusal, "omitted reviews"):
+            self.merge()
+        self.assertEqual(self.writes, [])
+        objection = review_node(dict(self.review, id=2, state="CHANGES_REQUESTED",
+                                      user=fixture_user("objector")))
+        self.independent_review_page = review_page(self.remote, [review_node(self.review), objection])
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor approval"):
+            self.merge()
+        self.assertEqual(self.writes, [])
 
     def test_final_merge_does_not_trust_green_pr_view_when_bound_inventory_fails(self):
         self.independent_check_page = check_page(self.remote, [check_context(1, conclusion="FAILURE")])
@@ -1891,6 +2137,11 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     if "graphql" in args:
                         number = int(next(a.split("=")[1] for a in args if a.startswith("number=")))
                         p = self.pr(number)
+                        if is_review_query(args):
+                            return json.dumps(review_page(p, [review_node({
+                                "id": number, "user": fixture_user("reviewer"), "state": "APPROVED",
+                                "commit_id": initial[number][0], "author_association": "MEMBER",
+                                "submitted_at": "2026-12-26T12:30:00Z"})]))
                         if is_check_query(args):
                             return json.dumps(check_page(p))
                         if is_contributor_query(args):
@@ -1908,13 +2159,6 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                         from urllib.parse import unquote
                         branch = unquote(next(a.split("/branches/")[1] for a in args if "/branches/" in a))
                         return json.dumps({"name": branch, "protected": self.trunk_protected and branch == "main"})
-                    if any("/reviews?" in a for a in args):
-                        path = next(a for a in args if "/reviews?" in a)
-                        number = int(path.split("/pulls/")[1].split("/")[0])
-                        return json.dumps({"id": number, "user": fixture_user("reviewer"),
-                                           "state": "APPROVED", "commit_id": initial[number][0],
-                                           "author_association": "MEMBER",
-                                           "submitted_at": "2026-12-26T12:30:00Z"})
                     if "--method" in args:
                         method = args[args.index("--method") + 1]
                         path = args[args.index("--method") + 2]

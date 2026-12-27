@@ -915,9 +915,24 @@ def latest_exact_approval(reviews, author, head, contributors):
         return False
     excluded_logins = {login for login, _ in contributors} | {opener[0]}
     excluded_ids = {node_id for _, node_id in contributors} | {opener[1]}
-    latest = {}
+    latest, active = {}, {}
     trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
-    for review in sorted(reviews, key=lambda item: (item.get("submitted_at") or "", item["id"])):
+
+    def observe(records, actor, review, stamp):
+        previous = records.get(actor[1])
+        if previous is not None:
+            prior_actor, prior_review, prior_stamp, ambiguous = previous
+            if stamp < prior_stamp:
+                return
+            if stamp == prior_stamp:
+                ambiguous = ambiguous or actor != prior_actor or any(
+                    review.get(key) != prior_review.get(key)
+                    for key in ("state", "commit_id", "author_association"))
+                records[actor[1]] = actor, review, stamp, ambiguous
+                return
+        records[actor[1]] = actor, review, stamp, False
+
+    for review in reviews:
         if review.get("state") not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
             continue
         actor = user_identity(review.get("user"))
@@ -925,15 +940,24 @@ def latest_exact_approval(reviews, author, head, contributors):
             if review.get("author_association") in trusted:
                 return False
             continue
-        latest[actor[1]] = actor, review
-    if any(review["state"] == "CHANGES_REQUESTED" and review.get("author_association") in trusted
-           for _, review in latest.values()):
+        stamp = review_time(review.get("submitted_at"))
+        if stamp is None:
+            return False
+        observe(latest, actor, review, stamp)
+        # Dismissal changes a particular review's state; a different dismissed
+        # review must not erase an outstanding trusted changes request. Only a
+        # later trusted, non-dismissed approval can supersede that objection.
+        if review.get("state") != "DISMISSED" and review.get("author_association") in trusted:
+            observe(active, actor, review, stamp)
+    if any(ambiguous for records in (latest, active) for _, _, _, ambiguous in records.values()):
+        return False  # same latest observed instant, conflicting decisions
+    if any(review["state"] == "CHANGES_REQUESTED" for _, review, _, _ in active.values()):
         return False
     return any(actor[0] not in excluded_logins and actor[1] not in excluded_ids
                and review["state"] == "APPROVED"
                and review.get("commit_id") == head
                and review.get("author_association") in trusted
-               for actor, review in latest.values())
+               for actor, review, _, _ in latest.values())
 
 
 def body_has_hold(body):
@@ -1019,6 +1043,7 @@ def validate_merge_gate(remote, expected_head, expected_base):
     if (remote.get("isDraft") or remote.get("state") != "OPEN"
             or remote.get("reviewDecision") != "APPROVED"):
         raise Refusal("PR is not open, ready and approved")
+    validate_review_evidence(remote)
     if not latest_exact_approval(remote.get("reviews") or [],
                                  remote.get("author"),
                                  expected_head, contributor_identities(remote)):
@@ -1349,12 +1374,184 @@ def queue_snapshot(repository, number, run=command):
     return pr
 
 
-def review_snapshot(repository, number, run=command):
-    rows = run("gh", "api", "--paginate",
-               f"repos/{repository}/pulls/{number}/reviews?per_page=100",
-               "--jq", ".[] | {id, user: {login: .user.login, id: .user.node_id}, state, commit_id, author_association, submitted_at}")
-    return [json.loads(row) for row in rows.splitlines()]
+REVIEW_STATES = {"PENDING", "COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+REVIEW_ASSOCIATIONS = {"COLLABORATOR", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR",
+                       "MANNEQUIN", "MEMBER", "NONE", "OWNER"}
+REVIEW_FIELDS = {"id", "node_id", "user", "state", "commit_id", "author_association", "submitted_at"}
 
+
+def review_time(value):
+    """Return a timezone-aware observation, never invent a missing submission time."""
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is not None and stamp.utcoffset() is not None:
+            return stamp
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
+def valid_review_id(value):
+    # GraphQL's fullDatabaseId (BigInt) may be serialized as a string.
+    return type(value) is int and 0 < value < 2 ** 63
+
+
+def validate_review_record(review):
+    if (not isinstance(review, dict) or set(review) != REVIEW_FIELDS
+            or not valid_review_id(review["id"])
+            or not isinstance(review["node_id"], str) or not review["node_id"]
+            or review["node_id"] != review["node_id"].strip()
+            or not isinstance(review["state"], str) or review["state"] not in REVIEW_STATES
+            or not isinstance(review["author_association"], str) or review["author_association"] not in REVIEW_ASSOCIATIONS
+            or (review["user"] is not None and (user_identity(review["user"]) is None
+                                                or set(review["user"]) != {"login", "id"}))
+            or (review["commit_id"] is not None and not valid_commit_oid(review["commit_id"]))
+            or (review["submitted_at"] is not None and review_time(review["submitted_at"]) is None)
+            or (review["state"] != "PENDING" and review_time(review["submitted_at"]) is None)):
+        raise Refusal("Malformed or incomplete PR review record")
+
+
+def review_inventory_digest(reviews):
+    data = json.dumps(reviews, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def validate_review_evidence(remote):
+    """Refuse a review list without a complete, exact-context inventory proof."""
+    snapshot = remote.get("reviewSnapshot")
+    identity = snapshot.get("identity") if isinstance(snapshot, dict) else None
+    repo = remote.get("repository")
+    captured_repo = snapshot.get("repository") if isinstance(snapshot, dict) else None
+    if (not isinstance(snapshot, dict) or snapshot.get("complete") is not True
+            or not isinstance(identity, dict)
+            or not isinstance(repo, str) or not repo or not isinstance(captured_repo, str)
+            or captured_repo.casefold() != repo.casefold()
+            or any(field not in identity or field not in remote or identity[field] != remote[field]
+                   for field in CONTRIBUTOR_IDENTITY_FIELDS)
+            or type(identity["number"]) is not int or identity["number"] < 1
+            or not all(isinstance(identity[field], str) and identity[field]
+                       for field in ("headRefName", "baseRefName"))
+            or not all(valid_commit_oid(identity[field]) for field in ("headRefOid", "baseRefOid"))
+            or snapshot.get("decision") != remote.get("reviewDecision")
+            or snapshot.get("decision") != "APPROVED"
+            or snapshot.get("state") != remote.get("state")
+            or snapshot.get("state") != "OPEN"
+            or snapshot.get("isDraft") is not remote.get("isDraft", False)
+            or type(snapshot.get("isDraft")) is not bool
+            or user_identity(snapshot.get("opener")) is None
+            or user_identity(snapshot.get("opener")) != user_identity(remote.get("author"))):
+        raise Refusal("Complete exact-context review inventory required")
+    reviews = remote.get("reviews")
+    count = snapshot.get("reviewCount")
+    if not isinstance(reviews, list) or type(count) is not int or count < 1 or len(reviews) != count:
+        raise Refusal("Incomplete PR review inventory")
+    ids = set()
+    nodes = set()
+    for review in reviews:
+        validate_review_record(review)
+        if review["id"] in ids or review["node_id"] in nodes:
+            raise Refusal("Duplicate PR review identity")
+        ids.add(review["id"])
+        nodes.add(review["node_id"])
+    try:
+        if snapshot.get("reviewsSha256") != review_inventory_digest(reviews):
+            raise Refusal("PR review inventory differs from captured evidence")
+    except (TypeError, ValueError) as exc:
+        raise Refusal("Malformed saved review inventory") from exc
+
+
+def review_snapshot(repository, remote, run=command):
+    """Read every PR review, with identity and aggregate decision bound on each page."""
+    owner, name = repository.split("/")
+    if any(field not in remote for field in CONTRIBUTOR_IDENTITY_FIELDS):
+        raise Refusal("Incomplete PR review inspection context")
+    identity = {field: remote[field] for field in CONTRIBUTOR_IDENTITY_FIELDS}
+    opener = user_identity(remote.get("author"))
+    if opener is None:
+        raise Refusal("Unable to establish PR opener identity")
+    query = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+      repository(owner: $owner, name: $name) {
+        nameWithOwner
+        pullRequest(number: $number) {
+          number headRefName headRefOid baseRefName baseRefOid
+          reviewDecision state isDraft author { login ... on Node { id } }
+          reviews(first: 100, after: $cursor) {
+            totalCount pageInfo { hasNextPage endCursor }
+            nodes { id fullDatabaseId state authorAssociation submittedAt
+              author { login ... on Node { id } }
+              commit { oid }
+            }
+          }
+        }
+      }
+    }"""
+    reviews = []
+    ids, nodes_seen, cursors = set(), set(), set()
+    count = cursor = None
+    while True:
+        args = ["gh", "api", "graphql", "-f", f"query={query}",
+                "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={identity['number']}"]
+        if cursor is not None:
+            args.extend(["-f", f"cursor={cursor}"])
+        try:
+            result = json.loads(run(*args))
+            if result.get("errors"):
+                raise Refusal("Unable to establish PR review inventory")
+            repo = result["data"]["repository"]
+            pr = repo["pullRequest"]
+            if (repo["nameWithOwner"].casefold() != repository.casefold()
+                    or any(pr.get(field) != identity[field] for field in CONTRIBUTOR_IDENTITY_FIELDS)
+                    or pr["reviewDecision"] != remote.get("reviewDecision")
+                    or pr["state"] != remote.get("state")
+                    or pr["isDraft"] is not remote.get("isDraft", False)
+                    or user_identity(pr["author"]) != opener):
+                raise Refusal("PR identity or review state changed during review inspection")
+            connection = pr["reviews"]
+            total, page, nodes = connection["totalCount"], connection["pageInfo"], connection["nodes"]
+            if (type(total) is not int or total < 1 or (count is not None and total != count)
+                    or not isinstance(nodes, list) or not nodes or len(nodes) > 100
+                    or type(page["hasNextPage"]) is not bool):
+                raise Refusal("Incomplete or changed PR review inventory pagination")
+            count = total
+            for node in nodes:
+                database_id = node["fullDatabaseId"]
+                if isinstance(database_id, str) and re.fullmatch(r"[1-9][0-9]{0,18}", database_id):
+                    database_id = int(database_id)
+                author = node["author"]
+                actor = user_identity(author)
+                if author is not None and actor is None:
+                    raise Refusal("Malformed PR reviewer identity")
+                commit = node["commit"]
+                if commit is not None and not valid_commit_oid(commit["oid"]):
+                    raise Refusal("Malformed PR review commit identity")
+                review = {"id": database_id, "node_id": node["id"],
+                          "user": {"login": actor[0], "id": actor[1]} if actor else None,
+                          "state": node["state"], "commit_id": commit["oid"] if commit is not None else None,
+                          "author_association": node["authorAssociation"], "submitted_at": node["submittedAt"]}
+                validate_review_record(review)
+                if review["id"] in ids or review["node_id"] in nodes_seen:
+                    raise Refusal("Duplicate PR review identity")
+                ids.add(review["id"])
+                nodes_seen.add(review["node_id"])
+                reviews.append(review)
+            if len(reviews) > count:
+                raise Refusal("PR review inventory count changed during pagination")
+            if not page["hasNextPage"]:
+                break
+            cursor = page["endCursor"]
+            if (len(reviews) >= count or not isinstance(cursor, str) or not cursor or cursor in cursors):
+                raise Refusal("Incomplete or repeated PR review page cursor")
+            cursors.add(cursor)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise Refusal("Malformed PR review inventory response") from exc
+    if len(reviews) != count:
+        raise Refusal("PR review inventory pagination omitted reviews")
+    proof = {"complete": True, "repository": repository, "identity": identity,
+             "decision": remote.get("reviewDecision"), "state": remote.get("state"),
+             "isDraft": remote.get("isDraft", False), "opener": {"login": opener[0], "id": opener[1]},
+             "reviewCount": count, "reviewsSha256": review_inventory_digest(reviews)}
+    validate_review_evidence(dict(remote, repository=repository, reviews=reviews, reviewSnapshot=proof))
+    return reviews, proof
 
 CONTRIBUTOR_IDENTITY_FIELDS = ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")
 
@@ -1666,11 +1863,12 @@ def remote_pr(repository, number, run=command):
         raise Refusal("PR is queued or auto-merge is enabled")
     remote["queue"] = {"mergeQueueEntry": queue["mergeQueueEntry"],
                        "autoMergeRequest": queue["autoMergeRequest"]}
-    remote["reviews"] = review_snapshot(repository, number, run=run)
+    remote["reviews"] = []
     remote["repository"] = repository
     # An unapproved PR cannot pass the merge gate; avoid querying commit actors
     # for hold-only/noneligible snapshots. Any approved snapshot must prove them.
     if remote.get("reviewDecision") == "APPROVED" and remote.get("state") == "OPEN":
+        remote["reviews"], remote["reviewSnapshot"] = review_snapshot(repository, remote, run=run)
         remote["contributorSnapshot"] = contributor_snapshot(repository, remote, run=run)
         # gh pr view's exported list strips the per-page commit identity,
         # total count and node IDs. Never use that list as the merge gate.
