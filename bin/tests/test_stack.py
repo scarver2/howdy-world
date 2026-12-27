@@ -875,7 +875,8 @@ class ContributorGateTests(unittest.TestCase):
                            headRefOid=self.head, baseRefOid=self.base, state="OPEN",
                            reviewDecision="APPROVED", mergeStateStatus="CLEAN", mergeable="MERGEABLE",
                            author=fixture_user("opener"),
-                           statusCheckRollup=[{"conclusion": "SUCCESS", "completedAt": "2026-12-26T12:30:00Z"}],
+                           statusCheckRollup=[{"conclusion": "SUCCESS", "startedAt": "2026-12-26T12:15:00Z",
+                                               "completedAt": "2026-12-26T12:30:00Z"}],
                            reviews=[{"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
                                      "commit_id": self.head, "author_association": "COLLABORATOR",
                                      "submitted_at": "2026-12-26T12:30:00Z"}])
@@ -993,6 +994,25 @@ class ContributorGateTests(unittest.TestCase):
         stack.validate_merge_gate(remote, self.head, self.base)
         with self.assertRaisesRegex(stack.Refusal, "Fresh independent noncontributor"):
             stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
+
+    def test_refresh_requires_check_start_and_completion_not_just_publication(self):
+        remote = fixture_contributors(dict(self.remote))
+        good = remote["statusCheckRollup"][0]
+        self.validate_both(remote)
+        for stale in (
+                dict(good, startedAt="2026-12-26T11:59:59Z"),
+                dict(good, startedAt=None),
+                dict(good, completedAt=None),
+                dict(good, completedAt="2026-12-26T12:14:59Z"),
+                dict(good, startedAt="not-a-timestamp"),
+                {"state": "SUCCESS", "createdAt": "2026-12-26T12:30:00Z"}):
+            with self.subTest(stale=stale):
+                # An ordinary exact-head approval may have passed, while the
+                # changed-context gate must refuse even one unproven check.
+                remote["statusCheckRollup"] = [good, stale]
+                stack.validate_merge_gate(remote, self.head, self.base)
+                with self.assertRaisesRegex(stack.Refusal, "Fresh checks must start and complete"):
+                    stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")
 
     def test_incomplete_or_unattributed_author_data_never_establishes_snapshot(self):
         values = [
@@ -1243,9 +1263,29 @@ class GuardedMergeTests(unittest.TestCase):
             return json.dumps(self.response)
         raise AssertionError("Unexpected command")
 
-    def merge(self, authorized=True):
+    def merge(self, authorized=True, fresh_since=None):
         return stack.guarded_merge("example/repo", self.captured, "squash",
-                                   authorized=authorized, run=self.fake, fence=self.fence)
+                                   authorized=authorized, run=self.fake, fence=self.fence,
+                                   fresh_since=fresh_since)
+
+    def test_final_merge_refuses_replaced_fresh_review_or_checks(self):
+        boundary = "2026-12-26T12:00:00Z"
+        fresh = "2026-12-26T12:30:00Z"
+        old = "2026-12-26T11:59:59Z"
+        check = {"conclusion": "SUCCESS", "startedAt": fresh, "completedAt": fresh}
+        self.review["submitted_at"] = old
+        self.remote["statusCheckRollup"] = [check]
+        with self.assertRaisesRegex(stack.Refusal, "Fresh independent"):
+            self.merge(fresh_since=boundary)
+        self.assertEqual(self.writes, [])
+        self.review["submitted_at"] = fresh
+        self.remote["statusCheckRollup"] = [dict(check, startedAt=old)]
+        with self.assertRaisesRegex(stack.Refusal, "Fresh checks"):
+            self.merge(fresh_since=boundary)
+        self.assertEqual(self.writes, [])
+        self.remote["statusCheckRollup"] = [check]
+        self.assertTrue(self.merge(fresh_since=boundary)["merged"])
+        self.assertEqual(len(self.writes), 1)
 
     def test_missing_fence_and_final_base_drift_refuse(self):
         self.fence.held = False
@@ -1506,8 +1546,17 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_new_body_hold_after_backup_refuses_before_unstack(self):
         self.exercise(104, "squash", before_unstack_drift="body_hold")
 
+    def test_changed_context_check_drift_after_backup_refuses_before_unstack(self):
+        self.exercise(104, "squash", before_unstack_drift="fresh_checks")
+
+    def test_changed_context_check_drift_after_unstack_refuses_before_merge_intent(self):
+        self.exercise(104, "squash", late_gate_drift="after_unstack")
+
+    def test_changed_context_check_drift_at_final_merge_refuses_write(self):
+        self.exercise(104, "squash", late_gate_drift="after_revalidate")
+
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
-                 before_unstack_drift=None):
+                 before_unstack_drift=None, late_gate_drift=None):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -1552,6 +1601,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.writes = []
                     self.interrupt_relink = interrupt_relink
                     self.trunk_protected = False
+                    self.check_started = "2026-12-26T12:30:00Z"
                     self.extra_inventory = []
                     self.held = set()
                     self.body_held = set()
@@ -1567,7 +1617,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
                             "labels": [{"name": "hold"}] if number in self.held else [], "author": fixture_user("author"),
                             "title": "", "body": "**Merge hold: no live publication.**" if number in self.body_held else "",
-                            "statusCheckRollup": [{"conclusion": "SUCCESS" if unchanged else "PENDING"}],
+                            "statusCheckRollup": [{"conclusion": "SUCCESS" if unchanged else "PENDING",
+                                                   "startedAt": self.check_started,
+                                                   "completedAt": "2026-12-26T12:30:00Z"}],
                             "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
 
                 def native(self):
@@ -1613,7 +1665,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                         number = int(path.split("/pulls/")[1].split("/")[0])
                         return json.dumps({"id": number, "user": fixture_user("reviewer"),
                                            "state": "APPROVED", "commit_id": initial[number][0],
-                                           "author_association": "MEMBER"})
+                                           "author_association": "MEMBER",
+                                           "submitted_at": "2026-12-26T12:30:00Z"})
                     if "--method" in args:
                         method = args[args.index("--method") + 1]
                         path = args[args.index("--method") + 2]
@@ -1675,6 +1728,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             inventory = [inventory_entry(n, p["branch"], p["base"]) for n, p in branches.items()]
             plan = stack.validate_snapshot(native, config, [selected], inventory)
             plan.update(repository="example/repo", stack_number=42, default_branch="main", merge_method=merge_method)
+            if before_unstack_drift == "fresh_checks" or late_gate_drift:
+                plan["fresh_context_since"] = "2026-12-26T12:00:00Z"
             fence = FixtureFence()
             adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake, fence=fence)
             # The fixture's origin is a temporary bare repository, never a live GitHub remote.
@@ -1689,6 +1744,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             host.extra_inventory = [inventory_entry(999, "feature/105", "main")]
                         elif before_unstack_drift == "body_hold":
                             host.body_held.add(105)
+                        elif before_unstack_drift == "fresh_checks":
+                            host.check_started = "2026-12-26T11:59:59Z"
                         else:
                             host.held.add(105)
                         return refs
@@ -1700,6 +1757,30 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.assertEqual(journal["merged"], [])
                     self.assertEqual(host.writes, [])
                     self.assertEqual(host.members, list(branches))
+                    self.assertEqual(initial, {n: (remote_head(p["branch"]), remote_head(p["base"]))
+                                               for n, p in branches.items()})
+                    return
+                if late_gate_drift:
+                    dissolve, revalidate = adapter.dissolve, adapter.revalidate
+                    def dissolve_then_drift(plan):
+                        dissolve(plan)
+                        host.check_started = "2026-12-26T11:59:59Z"
+                    def revalidate_then_drift(number, plan):
+                        revalidate(number, plan)
+                        if not host.members:
+                            host.check_started = "2026-12-26T11:59:59Z"
+                    target, replacement = (("dissolve", dissolve_then_drift) if late_gate_drift == "after_unstack"
+                                           else ("revalidate", revalidate_then_drift))
+                    with patch.object(adapter, target, side_effect=replacement):
+                        with self.assertRaises(stack.Interrupted):
+                            stack.run_transaction(plan, adapter, root / "receipt.json",
+                                                  authorized=True, repair_authorized=True)
+                    journal = json.loads((root / "receipt.json").read_text())
+                    self.assertEqual(journal["merged"], [])
+                    intents = [e for e in journal["events"] if e["event"] == "merge_intent"]
+                    self.assertEqual(bool(intents), late_gate_drift == "after_revalidate")
+                    self.assertEqual(len(host.writes), 1)
+                    self.assertTrue(host.writes[0][1].endswith("/unstack"))
                     self.assertEqual(initial, {n: (remote_head(p["branch"]), remote_head(p["base"]))
                                                for n, p in branches.items()})
                     return
@@ -1871,7 +1952,7 @@ class StagedSelectionTests(unittest.TestCase):
                 "author": fixture_user("author"), "labels": [],
                 "reviews": [{"id": n, "user": fixture_user("reviewer"), "commit_id": head,
                              "state": "APPROVED", "author_association": "MEMBER", "submitted_at": stamp}],
-                "statusCheckRollup": [{"conclusion": "SUCCESS", "completedAt": stamp}],
+                "statusCheckRollup": [{"conclusion": "SUCCESS", "startedAt": stamp, "completedAt": stamp}],
             }))
         return result
 
@@ -1902,6 +1983,10 @@ class StagedSelectionTests(unittest.TestCase):
         def execute(stage, adapter, receipt_path, **kwargs):
             nonlocal current_rows, interrupt_child
             number = stage["selected"][0]
+            if number == 102:
+                self.assertEqual(stage["fresh_context_since"], "2026-12-24T22:00:01+00:00")
+            else:
+                self.assertNotIn("fresh_context_since", stage)
             self.calls.append(number)
             current_rows = stage["after"]
             base_sha = "a" * 40
@@ -2056,6 +2141,18 @@ class StagedSelectionTests(unittest.TestCase):
 
     def test_reconciled_child_does_not_make_next_stage_checks_fresh(self):
         self.exercise(False, interrupt_child=101)
+
+    def test_completed_second_stage_receipt_must_preserve_freshness_boundary_and_evidence(self):
+        def stale_check(parent, child, path):
+            selected = child["plan"]["selected"][0]
+            remote = next(p for p in child["plan"]["remote_snapshot"] if p["number"] == selected)
+            remote["statusCheckRollup"][0]["startedAt"] = "2026-12-24T21:00:00Z"
+        for mutate in (lambda parent, child, path: child["plan"].pop("fresh_context_since"),
+                       lambda parent, child, path: child["plan"].update(fresh_context_since="2026-12-24T21:00:00Z"),
+                       stale_check):
+            with self.subTest(mutate=mutate):
+                self.setUp()
+                self.exercise(True, interrupt_child=102, corrupt=mutate)
 
     def test_invalid_child_or_parent_checkpoint_never_authorizes_resume(self):
         mutations = {

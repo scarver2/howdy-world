@@ -240,7 +240,7 @@ def full_sha(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
-def completed_stage_context(plan, stage, result, expected, stack_number):
+def completed_stage_context(plan, stage, result, expected, stack_number, fresh_since=None):
     """Check terminal child evidence before advancing any parent checkpoint."""
     number = stage["number"]
     actual_plan = result.get("plan", {})
@@ -255,6 +255,10 @@ def completed_stage_context(plan, stage, result, expected, stack_number):
             or actual_plan.get("before") != stage["before"] or actual_plan.get("after") != stage["after"]
             or len(snapshot) != len(expected) or stage_context(snapshot) != expected):
         raise Refusal("Completed stage receipt does not prove authorized topology")
+    if actual_plan.get("fresh_context_since") != fresh_since:
+        raise Refusal("Completed stage receipt lacks the expected freshness boundary")
+    if fresh_since is not None:
+        require_fresh_context(next(p for p in snapshot if p["number"] == number), fresh_since)
     events = result["events"]
     intents = [e.get("number") for e in events if e.get("event") == "merge_intent"]
     merges = [e for e in events if e.get("event") == "merged"]
@@ -348,7 +352,7 @@ def staged_resume_checkpoint(plan, stages, receipt_path, observed_receipt=None):
         try:
             with stage_path.open(encoding="utf-8") as stream:
                 result = json.load(stream)
-            updated, stack_number = completed_stage_context(plan, stage, result, expected, stack_number)
+            updated, stack_number = completed_stage_context(plan, stage, result, expected, stack_number, fresh_since.get(number))
         except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
             raise Refusal("Invalid completed stage journal; inspect before resuming") from exc
         for n, context in updated.items():
@@ -429,6 +433,7 @@ def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
             if number in fresh_since:
                 remote = next(p for p in fresh["remote_snapshot"] if p["number"] == number)
                 require_fresh_context(remote, fresh_since[number])
+                fresh["fresh_context_since"] = fresh_since[number]
             checkpoint["state"] = "executing"
             checkpoint["execution_started"] = True
             save_receipt(receipt_path, receipt)
@@ -437,7 +442,7 @@ def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
                                      authorized=True, repair_authorized=repair_authorized)
             if result["merged"] != [number] or result["state"] != "complete":
                 raise Refusal("Stage did not complete exactly the selected merge")
-            updated, next_stack = completed_stage_context(plan, stage, result, expected, stack_number)
+            updated, next_stack = completed_stage_context(plan, stage, result, expected, stack_number, fresh_since.get(number))
             receipt["merged"].append(number)
             receipt["pending"].remove(number)
             checkpoint["state"] = "complete"
@@ -1048,8 +1053,22 @@ def require_fresh_context(remote, boundary):
                                  remote["headRefOid"], contributor_identities(remote)):
         raise Refusal("Fresh independent noncontributor approval required after stage context changed")
     for check in remote.get("statusCheckRollup", []):
-        if not at_or_after(check.get("completedAt") or check.get("createdAt"), boundary):
-            raise Refusal("Fresh checks required after stage context changed")
+        # Completion after the boundary does not prove that a job was started
+        # against the refreshed context. A legacy commit status has only a
+        # publication timestamp and cannot prove when its underlying job began.
+        started, completed = check.get("startedAt"), check.get("completedAt")
+        if not at_or_after(started, boundary) or not at_or_after(completed, started):
+            raise Refusal("Fresh checks must start and complete after stage context changed")
+
+
+def validate_stage_gate(remote, captured, fresh_since=None):
+    """Retain the stage's freshness boundary at every later merge gate."""
+    if fresh_since is None:
+        validate_merge_gate(remote, captured["headRefOid"], captured["baseRefOid"])
+    else:
+        if remote.get("headRefOid") != captured["headRefOid"] or remote.get("baseRefOid") != captured["baseRefOid"]:
+            raise Refusal("Remote head or base changed")
+        require_fresh_context(remote, fresh_since)
 
 
 def open_pr_inventory(repository, run=command):
@@ -1556,7 +1575,8 @@ def validate_pr_identity(remote, number, branch, head, base, base_sha):
         raise Refusal(f"PR #{number} has an explicit hold marker at publication boundary")
 
 
-def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None, trunk=None):
+def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None, trunk=None,
+                  fresh_since=None):
     """Merge one approved head after fresh identity, queue, rules and review checks."""
     if not authorized:
         raise Refusal("Explicit merge authorization required")
@@ -1581,7 +1601,7 @@ def guarded_merge(repository, captured, method, authorized=False, run=command, f
             raise Refusal(refusal)
     remote = remote_pr(repository, number, run=run)
     validate_remote(remote, captured["headRefName"], captured["baseRefName"])
-    validate_merge_gate(remote, captured["headRefOid"], captured["baseRefOid"])
+    validate_stage_gate(remote, captured, fresh_since)
     validate_pr_identity(read_pr_identity(repository, number, run=run), number,
                          captured["headRefName"], captured["headRefOid"],
                          captured["baseRefName"], captured["baseRefOid"])
@@ -1709,7 +1729,7 @@ class SingleExtractionAdapter:
         self.selected = self.original[plan["selected"][0]]
         remote = remote_pr(self.repository, self.selected["number"], run=self.run)
         validate_remote(remote, self.selected["headRefName"], self.selected["baseRefName"])
-        validate_merge_gate(remote, self.selected["headRefOid"], self.selected["baseRefOid"])
+        validate_stage_gate(remote, self.selected, plan.get("fresh_context_since"))
 
     def backup(self, plan):
         refs = []
@@ -1734,6 +1754,10 @@ class SingleExtractionAdapter:
         self._check_inventory(plan["before"])
         self._check_policy(plan)
         self._check_survivor_holds(plan)
+        # Backups and other reads can outlast a check or review refresh.
+        # Revalidate before even dissolving grouping in a later stage.
+        if plan.get("fresh_context_since") is not None:
+            self.revalidate(self.selected["number"], plan)
         if self.native["number"] is not None:
             require_publication_fence(self.fence, self.repository)
             unstack_native(self.repository, self.native, authorized=True, run=self.run, fence=self.fence)
@@ -1745,7 +1769,7 @@ class SingleExtractionAdapter:
         self._same_refs(plan)
         remote = remote_pr(self.repository, number, run=self.run)
         validate_remote(remote, self.selected["headRefName"], self.selected["baseRefName"])
-        validate_merge_gate(remote, self.selected["headRefOid"], self.selected["baseRefOid"])
+        validate_stage_gate(remote, self.selected, plan.get("fresh_context_since"))
 
     def merge(self, number, plan):
         if number != self.selected["number"]:
@@ -1756,7 +1780,8 @@ class SingleExtractionAdapter:
             if stack_memberships(self.repository, remote["number"], run=self.run):
                 raise Refusal("Stack member regrouped before merge")
         result = guarded_merge(self.repository, self.selected, plan["merge_method"],
-                               authorized=True, run=self.run, fence=self.fence, trunk=plan["default_branch"])
+                               authorized=True, run=self.run, fence=self.fence, trunk=plan["default_branch"],
+                               fresh_since=plan.get("fresh_context_since"))
         self.merge_sha = result["sha"]
         return result
 
