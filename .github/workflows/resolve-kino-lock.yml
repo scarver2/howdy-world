@@ -1,3 +1,4 @@
+# .github/workflows/resolve-kino-lock.yml
 name: Isolated Kino Ruby 4.1 source lock resolution
 on:
   pull_request:
@@ -21,7 +22,7 @@ jobs:
       - name: Resolve exact lock
         working-directory: ruby-kino
         run: |
-          bundle lock --update kino --conservative
+          bundle lock --add-platform ruby aarch64-linux aarch64-linux-musl arm64-darwin x86_64-linux x86_64-linux-musl
           printf 'LOCKFILE_BASE64='
           base64 -w0 Gemfile.lock
           printf '\n'
