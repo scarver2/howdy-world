@@ -136,16 +136,57 @@ class PlannerTests(unittest.TestCase):
         remote = dict(number=104, headRefName="feature/104", baseRefName="main",
                       headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN",
                       reviewDecision="APPROVED", mergeStateStatus="CLEAN",
-                      mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}],
+                      mergeable="MERGEABLE", statusCheckRollup=[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
                       author=fixture_user("author"), reviews=[{"id": 1, "user": fixture_user("reviewer"),
                       "state": "APPROVED", "commit_id": "a" * 40, "author_association": "MEMBER"}])
         fixture_contributors(remote)
         stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
         for change in ({"headRefOid": "c" * 40}, {"baseRefOid": "c" * 40},
                        {"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"},
-                       {"statusCheckRollup": []}, {"statusCheckRollup": [{"state": "PENDING"}]}):
+                       {"statusCheckRollup": []}, {"statusCheckRollup": [{"__typename": "StatusContext", "state": "PENDING"}]}):
             with self.assertRaises(stack.Refusal):
                 stack.validate_merge_gate(dict(remote, **change), "a" * 40, "b" * 40)
+
+    def test_merge_gate_requires_typed_completed_successful_checks(self):
+        remote = fixture_contributors(dict(number=104, headRefName="feature/104", baseRefName="main",
+                      headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN",
+                      reviewDecision="APPROVED", mergeStateStatus="CLEAN",
+                      mergeable="MERGEABLE", author=fixture_user("author"),
+                      reviews=[{"id": 1, "user": fixture_user("reviewer"),
+                                "state": "APPROVED", "commit_id": "a" * 40,
+                                "author_association": "MEMBER"}]))
+        completed = {"__typename": "CheckRun", "name": "CI", "status": "COMPLETED",
+                     "conclusion": "SUCCESS"}
+        legacy = {"__typename": "StatusContext", "context": "external", "state": "SUCCESS"}
+        remote["statusCheckRollup"] = [completed, legacy]
+        stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
+        invalid = [
+            dict(completed, status="IN_PROGRESS"),
+            dict(completed, status="QUEUED"),
+            dict(completed, status=None),
+            {k: v for k, v in completed.items() if k != "status"},
+            dict(completed, conclusion="", state="SUCCESS"),
+            dict(completed, conclusion=None, state="SUCCESS"),
+            dict(completed, conclusion="NEUTRAL"),
+            dict(completed, state="PENDING"),
+            dict(completed, __typename="Unknown"),
+            {"name": "missing type", "conclusion": "SUCCESS"},
+            dict(legacy, state="PENDING", conclusion="SUCCESS"),
+            dict(legacy, status="QUEUED"),
+            {"context": "unknown", "state": "SUCCESS"},
+            dict(legacy, __typename="Unknown"),
+            None,
+        ]
+        for check in invalid:
+            with self.subTest(check=check):
+                remote["statusCheckRollup"] = [completed, check]
+                with self.assertRaises(stack.CheckFailure):
+                    stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
+        for rollup in ("not-a-list", {"check": completed}):
+            with self.subTest(rollup=rollup):
+                remote["statusCheckRollup"] = rollup
+                with self.assertRaises(stack.CheckFailure):
+                    stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
 
 class PatchTests(unittest.TestCase):
     def test_rebased_patch_and_changed_patch(self):
@@ -370,7 +411,7 @@ class SnapshotTests(unittest.TestCase):
                                     headRefName=branch["name"], baseRefName=branch["base"],
                                     headRefOid=head, baseRefOid=previous, state="OPEN",
                                     reviewDecision="APPROVED", mergeStateStatus="CLEAN",
-                                    mergeable="MERGEABLE", statusCheckRollup=[{"conclusion": "SUCCESS"}],
+                                    mergeable="MERGEABLE", statusCheckRollup=[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
                                     author=fixture_user("author"), reviews=[{"id": i, "user": fixture_user("reviewer"),
                                     "state": "APPROVED", "commit_id": head, "author_association": "MEMBER"}])
             fixture_contributors(branch["remote"])
@@ -875,7 +916,7 @@ class ContributorGateTests(unittest.TestCase):
                            headRefOid=self.head, baseRefOid=self.base, state="OPEN",
                            reviewDecision="APPROVED", mergeStateStatus="CLEAN", mergeable="MERGEABLE",
                            author=fixture_user("opener"),
-                           statusCheckRollup=[{"conclusion": "SUCCESS", "startedAt": "2026-12-26T12:15:00Z",
+                           statusCheckRollup=[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-26T12:15:00Z",
                                                "completedAt": "2026-12-26T12:30:00Z"}],
                            reviews=[{"id": 1, "user": fixture_user("reviewer"), "state": "APPROVED",
                                      "commit_id": self.head, "author_association": "COLLABORATOR",
@@ -1005,7 +1046,9 @@ class ContributorGateTests(unittest.TestCase):
                 dict(good, completedAt=None),
                 dict(good, completedAt="2026-12-26T12:14:59Z"),
                 dict(good, startedAt="not-a-timestamp"),
-                {"state": "SUCCESS", "createdAt": "2026-12-26T12:30:00Z"}):
+                {"__typename": "StatusContext", "state": "SUCCESS", "startedAt": "2026-12-26T12:30:00Z"},
+                {"__typename": "StatusContext", "state": "SUCCESS", "startedAt": "2026-12-26T12:30:00Z",
+                 "completedAt": "2026-12-26T12:31:00Z"}):
             with self.subTest(stale=stale):
                 # An ordinary exact-head approval may have passed, while the
                 # changed-context gate must refuse even one unproven check.
@@ -1210,7 +1253,7 @@ class GuardedMergeTests(unittest.TestCase):
                        "baseRefOid": "b" * 40, "isDraft": False, "state": "OPEN",
                        "isCrossRepository": False, "reviewDecision": "APPROVED",
                        "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
-                       "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                       "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
                        "author": fixture_user("author"), "labels": [], "title": "", "body": ""}
         self.captured = dict(self.remote)
         self.settings = {"nameWithOwner": "example/repo", "deleteBranchOnMerge": False,
@@ -1268,11 +1311,19 @@ class GuardedMergeTests(unittest.TestCase):
                                    authorized=authorized, run=self.fake, fence=self.fence,
                                    fresh_since=fresh_since)
 
+    def test_final_merge_refuses_incomplete_check_even_with_success_conclusion(self):
+        # The captured plan was green; the fresh remote at the merge gate is not.
+        self.remote["statusCheckRollup"] = [
+            dict(self.captured["statusCheckRollup"][0], status="IN_PROGRESS")]
+        with self.assertRaisesRegex(stack.CheckFailure, "IN_PROGRESS/SUCCESS"):
+            self.merge()
+        self.assertEqual(self.writes, [])
+
     def test_final_merge_refuses_replaced_fresh_review_or_checks(self):
         boundary = "2026-12-26T12:00:00Z"
         fresh = "2026-12-26T12:30:00Z"
         old = "2026-12-26T11:59:59Z"
-        check = {"conclusion": "SUCCESS", "startedAt": fresh, "completedAt": fresh}
+        check = {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": fresh, "completedAt": fresh}
         self.review["submitted_at"] = old
         self.remote["statusCheckRollup"] = [check]
         with self.assertRaisesRegex(stack.Refusal, "Fresh independent"):
@@ -1364,7 +1415,7 @@ class GuardedMergeTests(unittest.TestCase):
                         {"reviewDecision": "REVIEW_REQUIRED"},
                         {"labels": [{"name": "DO NOT MERGE"}]},
                         {"body": "**Merge hold: live publication not qualified.**"},
-                        {"statusCheckRollup": [{"conclusion": "FAILURE"}]},
+                        {"statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]},
                         {"isDraft": True}, {"state": "CLOSED"}, {"state": "MERGED"}):
             self.remote = dict(self.captured, **changed)
             with self.assertRaises(stack.Refusal):
@@ -1617,7 +1668,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
                             "labels": [{"name": "hold"}] if number in self.held else [], "author": fixture_user("author"),
                             "title": "", "body": "**Merge hold: no live publication.**" if number in self.body_held else "",
-                            "statusCheckRollup": [{"conclusion": "SUCCESS" if unchanged else "PENDING",
+                            "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED" if unchanged else "QUEUED", "conclusion": "SUCCESS" if unchanged else "",
                                                    "startedAt": self.check_started,
                                                    "completedAt": "2026-12-26T12:30:00Z"}],
                             "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
@@ -1952,7 +2003,7 @@ class StagedSelectionTests(unittest.TestCase):
                 "author": fixture_user("author"), "labels": [],
                 "reviews": [{"id": n, "user": fixture_user("reviewer"), "commit_id": head,
                              "state": "APPROVED", "author_association": "MEMBER", "submitted_at": stamp}],
-                "statusCheckRollup": [{"conclusion": "SUCCESS", "startedAt": stamp, "completedAt": stamp}],
+                "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": stamp, "completedAt": stamp}],
             }))
         return result
 
@@ -2357,7 +2408,7 @@ class CliExecutionTests(unittest.TestCase):
                       "mergeable": "MERGEABLE", "author": fixture_user("author"), "labels": [],
                       "reviews": [{"id": number, "user": fixture_user("reviewer"), "state": "APPROVED",
                                    "commit_id": head, "author_association": "MEMBER"}],
-                      "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
+                      "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]}
             fixture_contributors(remote)
             branches.append({"name": name, "base": base, "pr": {"number": number, "state": "OPEN"},
                              "remote": remote})
@@ -2378,7 +2429,7 @@ class CliExecutionTests(unittest.TestCase):
         supplied = self.make_snapshot()
         supplied[1]["stale_bases"] = list(stale_bases)
         if failed_check:
-            supplied[0]["branches"][0]["remote"]["statusCheckRollup"] = [{"conclusion": "FAILURE"}]
+            supplied[0]["branches"][0]["remote"]["statusCheckRollup"] = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]
         output, errors = io.StringIO(), io.StringIO()
         with patch.object(stack, "snapshot", return_value=supplied, side_effect=snapshot_error), patch.object(
             stack, "inspect_constraints", side_effect=lambda repo, result, method, **kwargs:

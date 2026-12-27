@@ -1028,9 +1028,26 @@ def validate_merge_gate(remote, expected_head, expected_base):
     checks = remote.get("statusCheckRollup") or []
     if not checks:
         raise CheckFailure("Checks are missing")
-    blocking = [f"{check.get('name') or check.get('context') or 'unnamed check'}: "
-                f"{check.get('conclusion') or check.get('state') or 'UNKNOWN'}"
-                for check in checks if (check.get("conclusion") or check.get("state")) != "SUCCESS"]
+    if not isinstance(checks, list):
+        raise CheckFailure("Check rollup has an invalid shape")
+    blocking = []
+    for check in checks:
+        if not isinstance(check, dict):
+            blocking.append("malformed check")
+            continue
+        kind = check.get("__typename")
+        if kind == "CheckRun":
+            passed = (check.get("status") == "COMPLETED"
+                      and check.get("conclusion") == "SUCCESS" and "state" not in check)
+            detail = f"{check.get('status') or 'UNKNOWN'}/{check.get('conclusion') or 'UNKNOWN'}"
+        elif kind == "StatusContext":
+            passed = (check.get("state") == "SUCCESS"
+                      and "conclusion" not in check and "status" not in check)
+            detail = check.get("state") or "UNKNOWN"
+        else:
+            passed, detail = False, "UNKNOWN CHECK TYPE"
+        if not passed:
+            blocking.append(f"{check.get('name') or check.get('context') or 'unnamed check'}: {detail}")
     if blocking:
         raise CheckFailure("Checks are not successful: " + "; ".join(blocking))
     if remote.get("mergeStateStatus") != "CLEAN" or remote.get("mergeable") != "MERGEABLE":
@@ -1057,7 +1074,8 @@ def require_fresh_context(remote, boundary):
         # against the refreshed context. A legacy commit status has only a
         # publication timestamp and cannot prove when its underlying job began.
         started, completed = check.get("startedAt"), check.get("completedAt")
-        if not at_or_after(started, boundary) or not at_or_after(completed, started):
+        if (check.get("__typename") != "CheckRun"
+                or not at_or_after(started, boundary) or not at_or_after(completed, started)):
             raise Refusal("Fresh checks must start and complete after stage context changed")
 
 
