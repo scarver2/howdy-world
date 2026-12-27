@@ -8,11 +8,14 @@ source "$ROOT/bin/functions/local_docker.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
-export CALLS="$TMP/calls"
+export CALLS="$TMP/calls" BUILDER_CONFIGS="$TMP/builder-configs"
+mkdir -p "$TMP/inherited-builder"
+touch "$TMP/inherited-builder/selected-remote"
+export INHERITED_BUILDER_CONFIG="$TMP/inherited-builder"
 cat > "$TMP/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ -z "${DOCKER_CONTEXT:-}${DOCKER_HOST:-}${DOCKER_TLS_VERIFY:-}${DOCKER_CERT_PATH:-}${BUILDX_BUILDER:-}" ]] || exit 9
+[[ -z "${DOCKER_CONTEXT:-}${DOCKER_HOST:-}${DOCKER_TLS_VERIFY:-}${DOCKER_CERT_PATH:-}${BUILDX_BUILDER:-}${BUILDKIT_HOST:-}" ]] || exit 9
 printf '%s\n' "$*" >> "$CALLS"
 case "$*" in
   'context show') printf '%s\n' "${MOCK_CONTEXT:-local}" ;;
@@ -23,18 +26,46 @@ case "$*" in
       tcp) printf '%s\n' 'tcp://example:2375' ;;
       *) exit 1 ;;
     esac ;;
-  '--host unix:///tmp/docker.sock '*) exit 0 ;;
+  '--host unix:///tmp/docker.sock '*)
+    [[ -n "${BUILDX_CONFIG:-}" && "$BUILDX_CONFIG" != "$INHERITED_BUILDER_CONFIG" && -d "$BUILDX_CONFIG" ]] || exit 11
+    [[ -z "$(ls -A "$BUILDX_CONFIG")" ]] || exit 12
+    [[ "${COMPOSE_BAKE:-}" == false && "${COMPOSE_DISABLE_ENV_FILE:-}" == 1 && -z "${COMPOSE_ENV_FILES:-}${BUILDX_BAKE_FILE:-}${BUILDX_BAKE_FILE_SEPARATOR:-}" ]] || exit 13
+    printf '%s\n' "$BUILDX_CONFIG" >> "$BUILDER_CONFIGS"
+    touch "$BUILDX_CONFIG/simulated-state"
+    exit "${MOCK_DOCKER_EXIT:-0}" ;;
   *) exit 10 ;;
 esac
 MOCK
 chmod +x "$TMP/bin/docker"
 export PATH="$TMP/bin:$PATH" DOCKER_CONTEXT=atlantis DOCKER_HOST=ssh://atlantis-docker
 export DOCKER_TLS_VERIFY=1 DOCKER_CERT_PATH=/tmp/cert BUILDX_BUILDER=atlantis
+export BUILDX_CONFIG="$INHERITED_BUILDER_CONFIG" BUILDKIT_HOST=tcp://atlantis:1234
+export COMPOSE_BAKE=true COMPOSE_ENV_FILES=other.env BUILDX_BAKE_FILE=other.hcl BUILDX_BAKE_FILE_SEPARATOR=other
 unset HOWDY_CI_DOCKER_CONTEXT
 endpoint="$(ci_local_docker_endpoint)"
 [[ "$endpoint" == unix:///tmp/docker.sock ]]
 ci_local_docker "$endpoint" image inspect nginx:test
 ci_local_docker "$endpoint" run --rm --network none nginx:test nginx -t
+ci_local_docker "$endpoint" compose -f compose.yml build
+ci_local_docker "$endpoint" compose -f compose.dev.yml up --build
+# Fresh, disposable state for each invocation: none is the caller's state,
+# none survives even on a failing Docker command, and its status propagates.
+if MOCK_DOCKER_EXIT=23 ci_local_docker "$endpoint" compose build; then
+  echo 'Docker failure was swallowed' >&2; exit 1
+else
+  [[ "$?" == 23 ]]
+fi
+[[ "$(sort -u "$BUILDER_CONFIGS" | wc -l | tr -d ' ')" == 5 ]]
+while IFS= read -r path; do [[ ! -e "$path" ]]; done < "$BUILDER_CONFIGS"
+[[ -f "$INHERITED_BUILDER_CONFIG/selected-remote" ]]
+# Explicit builder override must fail before Docker sees any invocation.
+count="$(wc -l < "$CALLS")"
+for override in --builder --builder=atlantis; do
+  if ci_local_docker "$endpoint" compose build "$override" atlantis; then
+    echo 'Accepted explicit builder override' >&2; exit 1
+  fi
+done
+[[ "$(wc -l < "$CALLS")" == "$count" ]]
 for context in atlantis tcp missing; do
   export HOWDY_CI_DOCKER_CONTEXT="$context"
   if ci_local_docker_endpoint >/dev/null; then

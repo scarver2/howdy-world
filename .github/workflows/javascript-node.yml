@@ -8,6 +8,7 @@ on:
       - 'bin/benchmark'
       - 'bin/atlantis'
       - 'bin/tests/atlantis.sh'
+      - 'bin/tests/local_docker.sh'
       - 'compose.atlantis.yml'
       - 'bin/_lib.sh'
       - 'bin/functions/**'
@@ -47,6 +48,22 @@ jobs:
           docker compose -p howdy-node-dev -f javascript-node/compose.dev.yml build
           docker compose -p howdy-node-dev -f javascript-node/compose.dev.yml run --rm -T --no-deps javascript-node npm run lint
           docker compose -p howdy-node-dev -f javascript-node/compose.dev.yml run --rm -T --no-deps javascript-node npm test
+      - name: Prove endpoint build ignores selected remote builder (loopback-only fixture)
+        run: |
+          set -euo pipefail
+          # The deliberately unreachable builder exists only in temporary state
+          # and points to this disposable runner's loopback, NEVER Atlantis.
+          builder_state="$(mktemp -d "$RUNNER_TEMP/howdy-node-builder.XXXXXX")"
+          trap 'rm -rf -- "$builder_state"' EXIT
+          BUILDX_CONFIG="$builder_state" docker buildx create --driver remote --name howdy-unreachable --use tcp://127.0.0.1:1
+          local_wrapper() {
+            HOWDY_CI_DOCKER_CONTEXT=default COMPOSE_PROJECT_NAME=howdy-node-prod \
+              BUILDX_CONFIG="$builder_state" BUILDX_BUILDER=howdy-unreachable \
+              BUILDKIT_HOST=tcp://127.0.0.1:1 COMPOSE_BAKE=true \
+              "$@"
+          }
+          local_wrapper javascript-node/bin/build
+          local_wrapper javascript-node/bin/up
       - name: Standalone production and development
         run: |
           set -euo pipefail

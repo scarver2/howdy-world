@@ -28,7 +28,10 @@ loopback port. The development command watches the JavaScript source.
 
 A local Unix Docker context is required; remote Docker contexts are refused
 by the endpoint scripts. If needed, select your local context with
-`HOWDY_CI_DOCKER_CONTEXT`. Never point these scripts at Atlantis.
+`HOWDY_CI_DOCKER_CONTEXT`. Builds use the selected daemon's default builder with
+a disposable Buildx state directory; configured remote builders, explicit
+`--builder` overrides, inherited Bake settings and automatic Compose dotenv
+loading are not used by these local scripts. Never point these scripts at Atlantis.
 
 ```sh
 bin/run                       # development, with file watching

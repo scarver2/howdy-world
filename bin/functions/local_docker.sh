@@ -4,7 +4,7 @@
 
 ci_docker_cli() {
   env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
-    -u BUILDX_BUILDER docker "$@"
+    -u BUILDX_BUILDER -u BUILDX_CONFIG -u BUILDKIT_HOST docker "$@"
 }
 
 ci_local_docker_endpoint() {
@@ -20,9 +20,28 @@ ci_local_docker_endpoint() {
   printf '%s\n' "$endpoint"
 }
 
-ci_local_docker() {
-  local endpoint="$1"
+ci_local_docker() (
+  local endpoint="$1" arg builder_config
   shift
   [[ "$endpoint" == unix:///* && "$endpoint" != *$'\n'* ]] || return 1
-  ci_docker_cli --host "$endpoint" "$@"
-}
+  # Compose can select a different (even remote) Buildx builder despite the
+  # daemon's --host. Do not allow a caller to override the builder, and use
+  # fresh Buildx state so neither a global/current selection nor an inherited
+  # BUILDX_CONFIG can redirect any build. The default builder is bound to the
+  # explicitly selected daemon. No builder inspection/bootstrap is performed.
+  for arg in "$@"; do
+    case "$arg" in
+      --builder|--builder=*) echo 'Refusing an explicit builder override for local Docker.' >&2; return 1 ;;
+    esac
+  done
+  builder_config="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$builder_config"' EXIT
+  # Empty values also prevent a Compose .env from reintroducing builder
+  # routing. Disable default/alternate dotenv loading and Compose Bake here;
+  # these repository scripts supply their own Compose file and local daemon.
+  env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+    -u BUILDX_BAKE_FILE -u BUILDX_BAKE_FILE_SEPARATOR \
+    BUILDX_CONFIG="$builder_config" BUILDX_BUILDER='' BUILDKIT_HOST='' \
+    COMPOSE_BAKE=false COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_ENV_FILES='' \
+    docker --host "$endpoint" "$@"
+)
