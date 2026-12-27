@@ -31,6 +31,8 @@ bin/atlantis doctor
 
 The overlay uses Compose's `!override` tag, so `bin/atlantis` needs the Docker Compose plugin at v2.24.4 or later, and refuses every operation, `down` included, on an older or unreadable one. Before taking over the shared stack from another workstation, run `bin/atlantis config` there. It parses the overlay, so a workstation that couldn't stop the stack finds out before it needs to.
 
+Node.js is implemented and hosted-tested but its Atlantis deployment remains held. The Atlantis overlay omits it from the default enabled services; the wrapper refuses explicit Node.js build/up and fails closed if the held service appears in the resolved project. Local and hosted root Compose still include Node.js. A separate authorized change must lift this guard; merge is not deployment approval.
+
 `bin/atlantis` guards against mistakes on your workstation. It is not an access boundary: what the SSH account can do on Atlantis is decided on Atlantis.
 
 UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes the proxy on port **8088** instead (set `HOWDY_ATLANTIS_HTTP_PORT` to a port from 1024 to 65535 to pick another). `bin/atlantis doctor` checks that:

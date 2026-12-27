@@ -6,6 +6,9 @@ on:
       - 'javascript-node/**'
       - '_infrastructure/proxy/nginx/conf.d/javascript-node.conf'
       - 'bin/benchmark'
+      - 'bin/atlantis'
+      - 'bin/tests/atlantis.sh'
+      - 'compose.atlantis.yml'
       - 'bin/_lib.sh'
       - 'bin/functions/**'
       - '.github/workflows/javascript-node.yml'
@@ -21,6 +24,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Verify deployment hold without contacting Atlantis
+        run: |
+          set -euo pipefail
+          export COMPOSE_PROFILES=''
+          # Config rendering only. The offline contract below uses mocked
+          # Docker, SSH and curl; no live endpoint is contacted.
+          local_services="$(docker compose -f compose.yml config --services)"
+          grep -Fxq javascript-node <<<"$local_services"
+          held_services="$(docker compose -f compose.yml -f compose.atlantis.yml config --services)"
+          grep -Fxq infrastructure_proxy_nginx <<<"$held_services"
+          if grep -Fxq javascript-node <<<"$held_services"; then
+            echo 'Held service unexpectedly enabled on Atlantis' >&2
+            exit 1
+          fi
+          bin/tests/atlantis.sh
       - name: Validate and test development image
         run: |
           set -euo pipefail

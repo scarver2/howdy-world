@@ -75,8 +75,9 @@ hey v0.1.5, 20 concurrent clients for 5s; zero failed requests. This measures PR
 `b72c2b7b73798e96253b316f38dedbf755d5094d` (tested merge commit
 `b33431b328909a89fde967a55736fc83fa072c68`) after the request-time DNS proxy correction.
 The [hosted job](https://github.com/scarver2/howdy-world/actions/runs/52052495766/job/160946602930)
-and [benchmark artifact](https://github.com/scarver2/howdy-world/actions/runs/52052495766/artifacts/17952832975)
-record the actual run. Do not compare directly with the earlier tables, which were measured
+and [durable benchmark receipt](javascript-node/BENCHMARK.md) record the actual run. The
+original [benchmark artifact](https://github.com/scarver2/howdy-world/actions/runs/52052495766/artifacts/17952832975)
+is retained temporarily by GitHub Actions. Do not compare directly with the earlier tables, which were measured
 on different setups.
 
 ```text

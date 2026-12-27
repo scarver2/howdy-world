@@ -87,6 +87,24 @@ refused() {
   [[ ! -s "$CALLS" ]] || { cat "$CALLS" >&2; fail "'$*' reached Docker"; }
 }
 
+# Explicit Node.js deployment remains held; accidental enabled-profile
+# resolution refuses both default and selected build/up before any mutation.
+for operation in build up; do
+  refused "$operation" javascript-node
+  grep -Fq 'Node.js deployment is held pending separate authorization.' "$TMP/error"
+  for selected in '' ruby-webrick; do
+    args=("$operation")
+    [[ -z "$selected" ]] || args+=("$selected")
+    if MOCK_SERVICES='infrastructure_proxy_nginx dashboard ruby-webrick javascript-node' run "${args[@]}"; then
+      fail "held Node accepted for $operation $selected"
+    fi
+    grep -Fq 'held Node.js service is enabled' "$TMP/error"
+    if grep -Eq ' buildx inspect| howdy-world .* (build|up)( |$)' "$CALLS"; then
+      fail 'held Node reached build or start'
+    fi
+  done
+done
+
 run config
 called "$FIXED config --quiet"
 [[ "$(wc -l < "$CALLS" | tr -d ' ')" == 4 ]] || fail 'config: expected inspect, probe, Compose version and one Compose call'
