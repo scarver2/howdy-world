@@ -2330,13 +2330,29 @@ def verify_group_membership(repository, entries, run=command):
     return memberships[0][0] if memberships and memberships[0] else None
 
 
+def verify_recovery_entries(repository, entries, run=command):
+    """Independently establish exact PR, queue, inventory and named-ref evidence."""
+    validate_open_pr_inventory(repository, entries, open_pr_inventory(repository, run=run))
+    refs, queues = [], []
+    for entry in entries:
+        number, head, base_sha = entry["number"], entry["head_sha"], entry["base_sha"]
+        validate_pr_identity(read_pr_identity(repository, number, run=run),
+                             number, entry["branch"], head, entry["base"], base_sha)
+        queue = queue_snapshot(repository, number, run=run)
+        if (queue["headRefOid"] != head or queue["baseRefOid"] != base_sha
+                or queue["mergeQueueEntry"] is not None or queue["autoMergeRequest"] is not None):
+            raise Refusal("Recovery member changed or is queued")
+        queues.append({"number": number, "mergeQueueEntry": queue["mergeQueueEntry"],
+                       "autoMergeRequest": queue["autoMergeRequest"]})
+        refs.extend([(entry["branch"], head), (entry["base"], base_sha)])
+    require_named_refs(repository, refs, run=run)
+    return {"branch_ref_verification": dict(refs), "queue_verification": queues}
+
+
 def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, run=command, fence=None):
     stack_number = verify_group_membership(repository, entries, run=run)
     if stack_number is None:
-        validate_open_pr_inventory(repository, entries, open_pr_inventory(repository, run=run))
-        for entry in entries:
-            if has_hold(remote_pr(repository, entry["number"], run=run)):
-                raise Refusal("Survivor acquired an explicit hold; recovery relink refused")
+        verify_recovery_entries(repository, entries, run=run)
         receipt["events"].append({"event": "recovery_relink_intent", "at": datetime.now(timezone.utc).isoformat()})
         save_receipt(receipt_path, receipt)
         require_publication_fence(fence, repository)
@@ -2348,11 +2364,17 @@ def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, r
         native = discover_stack(repository, number=stack_number, run=run)
         actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"]) for b in native["branches"]]
         expected = [(e["number"], e["branch"], e["base"], e["head_sha"], e["base_sha"]) for e in entries]
-        if native["trunk"] != trunk or actual != expected or verify_group_membership(repository, entries, run=run) != stack_number:
+        if native["trunk"] != trunk or actual != expected:
             raise Refusal("Recovered stack does not match verified topology")
     elif len(entries) > 1:
         raise Refusal("Expected multiple PRs to be grouped")
-    return relinked
+    # A relink response or already-existing stack is not proof of the final
+    # underlying refs, hold, queue or inventory. Recheck all of them and the
+    # per-member listings before the caller records restored/completed state.
+    evidence = verify_recovery_entries(repository, entries, run=run)
+    if verify_group_membership(repository, entries, run=run) != stack_number:
+        raise Refusal("Recovered stack membership changed during final verification")
+    return {**relinked, **evidence}
 
 
 def restore_unmerged_group(receipt, receipt_path, repository_path, run=command, fence=None):

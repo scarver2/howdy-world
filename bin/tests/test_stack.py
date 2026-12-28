@@ -2049,6 +2049,18 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_restore_original_group_after_premerge_interruption(self):
         self.exercise(104, "squash", interrupt_before_merge=True)
 
+    def test_original_group_recovery_refuses_stale_named_ref_after_relink(self):
+        self.exercise(104, "squash", interrupt_before_merge=True, recovery_drift="ref")
+
+    def test_original_group_recovery_refuses_new_hold_after_relink(self):
+        self.exercise(104, "squash", interrupt_before_merge=True, recovery_drift="hold")
+
+    def test_original_group_recovery_refuses_new_queue_after_relink(self):
+        self.exercise(104, "squash", interrupt_before_merge=True, recovery_drift="queue")
+
+    def test_original_group_recovery_rechecks_inventory_when_relink_already_succeeded(self):
+        self.exercise(104, "squash", interrupt_before_merge=True, recovery_drift="already_grouped_inventory")
+
     def test_new_trunk_protection_after_backup_refuses_before_unstack(self):
         self.exercise(104, "squash", before_unstack_drift="policy")
 
@@ -2117,7 +2129,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             self.assertEqual(adapter.verify(plan)["branch_ref_verification"], refs)
 
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
-                 before_unstack_drift=None, late_gate_drift=None, after_relink_drift=None):
+                 before_unstack_drift=None, late_gate_drift=None, after_relink_drift=None,
+                 recovery_drift=None):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -2168,6 +2181,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.extra_inventory = []
                     self.held = set()
                     self.body_held = set()
+                    self.queued = set()
 
                 def pr(self, number):
                     p = branches[number]
@@ -2219,7 +2233,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             return json.dumps(contributor_page(p))
                         return json.dumps({"data": {"repository": {"pullRequest": {
                             "number": number, "headRefOid": p["headRefOid"], "baseRefOid": p["baseRefOid"],
-                            "mergeQueueEntry": None, "autoMergeRequest": None}}}})
+                            "mergeQueueEntry": {"id": "fixture-entry"} if number in self.queued else None,
+                            "autoMergeRequest": None}}}})
                     if any("/pulls?state=open" in a for a in args):
                         rows = [inventory_entry(n, p["branch"], p["base"])
                                 for n, p in branches.items() if p["state"] == "OPEN"]
@@ -2412,12 +2427,72 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     with self.assertRaises(stack.Refusal):
                         stack.recover_relink(unsafe, root / "receipt.json", repo,
                                              authorized=True, run=host.fake, fence=fence)
+                    if recovery_drift:
+                        relink = stack.relink_native
+                        original_pr, original_native = host.pr, host.native
+                        def relink_then_drift(*args, **kwargs):
+                            outcome = relink(*args, **kwargs)
+                            if recovery_drift == "ref":
+                                cached_prs = {n: host.pr(n) for n in branches}
+                                cached_native = host.native()
+                                host.pr = lambda n: cached_prs[n]
+                                host.native = lambda: cached_native
+                                # Actual disposable bare ref changed after the
+                                # successful relink; GitHub metadata lags.
+                                git("update-ref", "refs/heads/feature/105",
+                                    initial[104][0], cwd=origin)
+                            elif recovery_drift == "hold":
+                                host.body_held.add(105)
+                            elif recovery_drift == "queue":
+                                host.queued.add(105)
+                            elif recovery_drift == "already_grouped_inventory":
+                                raise stack.Refusal("Mocked lost acknowledgment after native relink")
+                            else:
+                                self.fail("Unknown recovery regression")
+                            return outcome
+                        with patch.object(stack, "relink_native", side_effect=relink_then_drift):
+                            with self.assertRaises(stack.Refusal):
+                                stack.recover_relink(interrupted, root / "receipt.json", repo,
+                                                     authorized=True, run=host.fake, fence=fence)
+                        interrupted = json.loads((root / "receipt.json").read_text())
+                        self.assertEqual(interrupted["state"], "interrupted")
+                        self.assertEqual(interrupted["merged"], [])
+                        self.assertFalse(any(e["event"] == "original_group_restored"
+                                             for e in interrupted["events"]))
+                        self.assertEqual(host.members, list(branches))
+                        self.assertEqual(host.writes, [("POST", "repos/example/repo/stacks/42/unstack"),
+                                                       ("POST", "repos/example/repo/stacks")])
+                        if recovery_drift == "already_grouped_inventory":
+                            host.extra_inventory = [inventory_entry(999, "feature/105", "main")]
+                            with self.assertRaises(stack.Refusal):
+                                stack.recover_relink(interrupted, root / "receipt.json", repo,
+                                                     authorized=True, run=host.fake, fence=fence)
+                            interrupted = json.loads((root / "receipt.json").read_text())
+                            self.assertEqual(interrupted["state"], "interrupted")
+                            self.assertEqual(len(host.writes), 2)
+                        # Remove fixture drift, then independently confirm the
+                        # already-grouped original chain without another write.
+                        if recovery_drift == "ref":
+                            git("update-ref", "refs/heads/feature/105",
+                                initial[105][0], cwd=origin)
+                        host.pr, host.native = original_pr, original_native
+                        host.body_held.clear()
+                        host.queued.clear()
+                        host.extra_inventory = []
                     receipt = stack.recover_relink(interrupted, root / "receipt.json", repo,
                                                    authorized=True, run=host.fake, fence=fence)
                     self.assertEqual(receipt["state"], "restored")
                     self.assertEqual(receipt["merged"], [])
                     self.assertEqual(receipt["pending"], [selected])
                     self.assertEqual(host.members, list(branches))
+                    if recovery_drift:
+                        self.assertEqual(len(host.writes), 2)
+                    self.assertEqual(receipt["relink_result"]["branch_ref_verification"],
+                                     {name: remote_head(name) for name in ["main"] +
+                                      [p["branch"] for p in branches.values()]})
+                    self.assertEqual(receipt["relink_result"]["queue_verification"],
+                                     [{"number": n, "mergeQueueEntry": None, "autoMergeRequest": None}
+                                      for n in branches])
                     self.assertEqual([p for p in host.writes if p[1].endswith("/merge")], [])
                     self.assertEqual(initial, {n: (remote_head(p["branch"]), remote_head(p["base"]))
                                                for n, p in branches.items()})
