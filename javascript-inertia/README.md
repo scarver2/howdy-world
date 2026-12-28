@@ -20,6 +20,7 @@ and visit http://localhost:3000/. The development command builds the client firs
 
 ```bash
 npm run typecheck
+npm test
 npm run build
 node dist/server.js
 ```
@@ -28,6 +29,8 @@ node dist/server.js
 ```
   package.json
   server.ts
+  render.ts
+  tests/render.test.mjs
   public/
     app.js
     Pages/

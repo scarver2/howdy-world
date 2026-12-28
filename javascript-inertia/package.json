@@ -7,6 +7,7 @@
         "dev": "tsx watch server.ts",
         "dev:client": "esbuild public/app.js --bundle --format=esm --define:process.env.NODE_ENV='\"development\"' --outfile=public/bundle.js --watch=forever",
         "typecheck": "tsc --noEmit",
+        "test": "node --import tsx --test tests/render.test.mjs",
         "build:client": "esbuild public/app.js --bundle --format=esm --define:process.env.NODE_ENV='\"production\"' --outfile=public/bundle.js",
         "build": "tsc && npm run build:client",
         "start": "node dist/server.js",
@@ -23,6 +24,6 @@
         "@types/node": "^26.6.12",
         "tsx": "^4.23.16",
         "typescript": "^7.1.2",
-        "esbuild": "^0.25.0"
+        "esbuild": "^0.28.2"
     }
 }
