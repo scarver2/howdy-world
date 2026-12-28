@@ -2107,6 +2107,25 @@ def retarget_pr(repository, number, branch, head, old_base, old_base_sha,
     return after
 
 
+def verify_published_selection(repository, selected, merge_sha, run=command):
+    """Before relink, prove the committed selection and its retained named refs."""
+    number = selected.get("number")
+    if (type(number) is not int or number < 1 or not full_sha(selected.get("headRefOid"))
+            or not full_sha(merge_sha)):
+        raise Refusal("Invalid selected merge receipt identity")
+    remote = json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
+                            "--json", "number,state,headRefOid,mergeCommit"))
+    if (not isinstance(remote, dict) or type(remote.get("number")) is not int or remote["number"] != number
+            or remote.get("state") != "MERGED" or remote.get("headRefOid") != selected["headRefOid"]
+            or not isinstance(remote.get("mergeCommit"), dict)
+            or remote["mergeCommit"].get("oid") != merge_sha):
+        raise Refusal("Published merge differs from receipt")
+    if stack_memberships(repository, number, run=run):
+        raise Refusal("Selected merged PR remains grouped")
+    require_named_refs(repository, [(selected["headRefName"], selected["headRefOid"]),
+                                    (selected["baseRefName"], merge_sha)], run=run)
+
+
 class SingleExtractionAdapter:
     """Coordinate one selected layer through guarded merge and repair operations."""
 
@@ -2329,6 +2348,7 @@ class SingleExtractionAdapter:
         for entry in plan["after"]:
             if has_hold(remote_pr(self.repository, entry["number"], run=self.run)):
                 raise Refusal(f"PR #{entry['number']} has an explicit hold marker; relink refused")
+        verify_published_selection(self.repository, self.selected, self.merge_sha, run=self.run)
         self.relinked = relink_native(self.repository, self.survivors, authorized=True, run=self.run, fence=self.fence)
         return self.relinked
 
@@ -2406,12 +2426,17 @@ def verify_recovery_entries(repository, entries, run=command):
     return {"branch_ref_verification": dict(refs), "queue_verification": queues}
 
 
-def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, run=command, fence=None):
+def verify_or_restore_group(repository, entries, trunk, receipt, receipt_path, run=command, fence=None,
+                            verify_selection=None):
     stack_number = verify_group_membership(repository, entries, run=run)
     if stack_number is None:
         verify_recovery_entries(repository, entries, run=run)
+        if verify_selection is not None:
+            verify_selection()
         receipt["events"].append({"event": "recovery_relink_intent", "at": datetime.now(timezone.utc).isoformat()})
         save_receipt(receipt_path, receipt)
+        if verify_selection is not None:
+            verify_selection()
         require_publication_fence(fence, repository)
         relinked = relink_native(repository, entries, authorized=True, run=run, fence=fence)
         stack_number = relinked.get("stack_number")
@@ -2481,22 +2506,27 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
             or len(plan["selected"]) != 1):
         raise Refusal("Receipt does not prove a completed single-layer merge")
     result = receipt.get("repair_result")
-    if result is None or len(result) != len(plan["after"]) or any(not p.get("verified") for p in result):
+    if (not isinstance(result, list) or len(result) != len(plan["after"])
+            or any(not isinstance(p, dict) or p.get("verified") is not True for p in result)):
         raise Refusal("Receipt lacks completed patch verification for all survivors")
     repository = plan["repository"]
     check_origin(repository_path, repository)
     original = {p["number"]: p for p in plan["remote_snapshot"]}
     selected = original[plan["selected"][0]]
-    merge_events = [e for e in receipt.get("events", []) if e.get("event") == "merged"
-                    and e.get("number") == selected["number"]]
-    if len(merge_events) != 1:
-        raise Refusal("Receipt has no unique confirmed merge event")
-    merge_sha = merge_events[0]["sha"]
-    selected_remote = json.loads(run("gh", "pr", "view", str(selected["number"]), "--repo",
-                                     repository, "--json", "number,state,headRefOid,mergeCommit"))
-    if (selected_remote["state"] != "MERGED" or selected_remote["headRefOid"] != selected["headRefOid"]
-            or (selected_remote.get("mergeCommit") or {}).get("oid") != merge_sha):
-        raise Refusal("Published merge differs from receipt")
+    events = receipt.get("events", [])
+    intents = [i for i, e in enumerate(events) if e.get("event") == "merge_intent"]
+    merges = [i for i, e in enumerate(events) if e.get("event") == "merged"]
+    repairs = [i for i, e in enumerate(events) if e.get("event") == "repairs_complete"]
+    if (len(intents) != 1 or len(merges) != 1 or len(repairs) != 1
+            or not intents[0] < merges[0] < repairs[0]
+            or events[intents[0]].get("number") != selected["number"]
+            or events[merges[0]].get("number") != selected["number"]):
+        raise Refusal("Receipt lacks a unique confirmed merge and completed repairs")
+    merge_sha = events[merges[0]].get("sha")
+    def verify_selection():
+        verify_published_selection(repository, selected, merge_sha, run=run)
+    verify_selection()
+    fetch_exact(repository_path, selected["headRefName"], selected["headRefOid"])
     fetch_exact(repository_path, selected["baseRefName"], merge_sha)
     if git_at(repository_path, "rev-parse", merge_sha + "^{tree}") != git_at(
         repository_path, "rev-parse", selected["headRefOid"] + "^{tree}"
@@ -2506,7 +2536,9 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
     for entry, proof in zip(plan["after"], result):
         if any(proof.get(key) != entry[key] for key in ("number", "branch", "base")):
             raise Refusal("Recorded survivor topology differs from plan")
-        head, base_sha = proof["head"], proof["base_sha"]
+        head, base_sha = proof.get("head"), proof.get("base_sha")
+        if not full_sha(head) or not full_sha(base_sha):
+            raise Refusal("Recorded survivor lacks exact Git identities")
         remote = remote_pr(repository, entry["number"], run=run)
         validate_remote(remote, entry["branch"], entry["base"])
         if remote["headRefOid"] != head or remote["baseRefOid"] != base_sha:
@@ -2515,13 +2547,20 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
         fetch_exact(repository_path, entry["base"], base_sha)
         old = original[entry["number"]]
         if entry["branch"] != selected["baseRefName"]:
-            verify_surviving_patch(old["baseRefOid"], old["headRefOid"],
-                                   base_sha, head, repository_path)
+            observed = verify_surviving_patch(old["baseRefOid"], old["headRefOid"],
+                                              base_sha, head, repository_path)
+            if any(proof.get(key) != observed[key] for key in ("before", "after", "proof")):
+                raise Refusal("Recorded survivor patch digests differ from recomputed Git evidence")
         elif head != merge_sha:
             raise Refusal("Merged parent differs from captured merge")
         survivors.append({**entry, "head_sha": head, "base_sha": base_sha})
+    updated = {e["number"]: (e["branch"], e["base"], e["head_sha"], e["base_sha"]) for e in survivors}
+    validate_completed_patch_evidence({"after": plan["after"], "configured_base": selected["baseRefName"]},
+                                      receipt, stage_context(plan["remote_snapshot"]), updated, merge_sha)
+    verify_selection()
     relinked = verify_or_restore_group(repository, survivors, plan["default_branch"],
-                                      receipt, receipt_path, run=run, fence=fence)
+                                      receipt, receipt_path, run=run, fence=fence,
+                                      verify_selection=verify_selection)
     adapter = SingleExtractionAdapter(repository_path, repository, "recovery", run=run)
     adapter.selected, adapter.merge_sha, adapter.survivors, adapter.relinked = selected, merge_sha, survivors, relinked
     receipt["verification"] = adapter.verify(plan)

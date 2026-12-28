@@ -2158,6 +2158,21 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_recovery_relinks_after_interruption(self):
         self.exercise(104, "squash", interrupt_relink=True)
 
+    def test_postmerge_recovery_refuses_retained_selected_ref_drift(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="selected_ref")
+
+    def test_postmerge_recovery_refuses_wrong_selected_pr_identity(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="selected_number")
+
+    def test_postmerge_recovery_refuses_selected_pr_still_grouped(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="selected_group")
+
+    def test_postmerge_recovery_refuses_forged_matching_patch_digests(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="patch_digest")
+
+    def test_postmerge_recovery_refuses_missing_completed_repair_event(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="missing_repair_event")
+
     def test_restore_original_group_after_premerge_interruption(self):
         self.exercise(104, "squash", interrupt_before_merge=True)
 
@@ -2242,7 +2257,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
 
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
                  before_unstack_drift=None, late_gate_drift=None, after_relink_drift=None,
-                 recovery_drift=None):
+                 recovery_drift=None, postmerge_recovery_drift=None):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -2621,6 +2636,52 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.assertEqual(interrupted["state"], "interrupted")
                     self.assertEqual(interrupted["merged"], [selected])
                     self.assertEqual(host.members, [])
+                    if postmerge_recovery_drift:
+                        path = root / "receipt.json"
+                        valid_receipt = path.read_bytes()
+                        original_pr, original_fake = host.pr, host.fake
+                        selected_branch = branches[selected]["branch"]
+                        selected_head = remote_head(selected_branch)
+                        if postmerge_recovery_drift == "selected_ref":
+                            # A PR's cached head can remain unchanged even while its
+                            # retained named Git ref has drifted.
+                            git("update-ref", f"refs/heads/{selected_branch}",
+                                initial[selected][1], cwd=origin)
+                            host.pr = lambda number: dict(original_pr(number), headRefOid=selected_head) if number == selected else original_pr(number)
+                        elif postmerge_recovery_drift == "selected_number":
+                            host.pr = lambda number: dict(original_pr(number), number=999) if number == selected else original_pr(number)
+                        elif postmerge_recovery_drift == "selected_group":
+                            def grouped_selected(*args):
+                                if any(f"/stacks?pull_request={selected}&" in arg for arg in args):
+                                    return "999"
+                                return original_fake(*args)
+                            host.fake = grouped_selected
+                        elif postmerge_recovery_drift == "patch_digest":
+                            proof = next(p for p in interrupted["repair_result"] if "before" in p)
+                            old_digest = proof["before"]
+                            other_digest = "f" * 64 if old_digest != "f" * 64 else "0" * 64
+                            proof.update(before=other_digest, after=other_digest)
+                            stack.save_receipt(path, interrupted)
+                        elif postmerge_recovery_drift == "missing_repair_event":
+                            interrupted["events"] = [e for e in interrupted["events"] if e["event"] != "repairs_complete"]
+                            stack.save_receipt(path, interrupted)
+                        else:
+                            self.fail("Unknown recovery fixture drift")
+                        before_writes = list(host.writes)
+                        before_receipt = path.read_bytes()
+                        with self.assertRaises(stack.Refusal):
+                            stack.recover_relink(interrupted, path, repo,
+                                                 authorized=True, run=host.fake, fence=fence)
+                        self.assertEqual(host.writes, before_writes)
+                        self.assertEqual(host.members, [])
+                        self.assertEqual(path.read_bytes(), before_receipt)
+                        # Once the simulated drift is removed, normal recovery
+                        # must be possible without replaying the selected merge.
+                        if postmerge_recovery_drift == "selected_ref":
+                            git("update-ref", f"refs/heads/{selected_branch}", selected_head, cwd=origin)
+                        host.pr, host.fake = original_pr, original_fake
+                        path.write_bytes(valid_receipt)
+                        interrupted = json.loads(valid_receipt)
                     receipt = stack.recover_relink(interrupted, root / "receipt.json", repo,
                                                    authorized=True, run=host.fake, fence=fence)
                     writes = len(host.writes)
