@@ -2220,6 +2220,17 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_top_extraction_with_rebase(self):
         self.exercise(110, "rebase")
 
+    def test_noncontiguous_real_stages_recover_orphan_then_require_fresh_gate(self):
+        self.exercise(102, "squash", staged_selection=[102, 104], layers=5, staged_orphan=True)
+
+    def test_real_bounded_contiguous_stages_preserve_unselected_layers(self):
+        selection = stack.select([101, 102, 103, 104], start=102, end=103)
+        self.exercise(102, "squash", staged_selection=selection, layers=4)
+
+    def test_real_stages_through_top_collapse_to_zero_survivors(self):
+        selection = stack.select([101, 102, 103], through=103)
+        self.exercise(101, "squash", staged_selection=selection, layers=3)
+
     def test_recovery_relinks_after_interruption(self):
         self.exercise(104, "squash", interrupt_relink=True)
 
@@ -2328,7 +2339,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
 
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
                  before_unstack_drift=None, late_gate_drift=None, after_relink_drift=None,
-                 recovery_drift=None, postmerge_recovery_drift=None):
+                 recovery_drift=None, postmerge_recovery_drift=None,
+                 staged_selection=None, layers=10, staged_orphan=False):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -2349,7 +2361,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             git("commit", "--allow-empty", "-m", "trunk")
             branches = {}
             base = "main"
-            for number in range(101, 111):
+            for number in range(101, 101 + layers):
                 branch = f"feature/{number}"
                 git("checkout", "-b", branch)
                 (repo / f"layer-{number}").write_text(f"layer {number}\n")
@@ -2374,6 +2386,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.interrupt_relink = interrupt_relink
                     self.trunk_protected = False
                     self.check_started = "2026-12-26T12:30:00Z"
+                    self.approved_context = dict(initial)
+                    self.fresh_stamps = {}
+                    self.merge_requests = []
                     self.review_revoked = False
                     self.check_failed = False
                     self.extra_inventory = []
@@ -2381,10 +2396,16 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.body_held = set()
                     self.queued = set()
 
+                def refresh_gate(self, number, stamp=None):
+                    p = branches[number]
+                    self.approved_context[number] = (remote_head(p["branch"]), remote_head(p["base"]))
+                    self.fresh_stamps[number] = stamp or stack.datetime.now(stack.timezone.utc).isoformat()
+
                 def pr(self, number):
                     p = branches[number]
                     head, base_sha = remote_head(p["branch"]), remote_head(p["base"])
-                    unchanged = (head, base_sha) == initial[number]
+                    unchanged = (head, base_sha) == self.approved_context[number]
+                    fresh_stamp = self.fresh_stamps.get(number)
                     return {"number": number, "headRefName": p["branch"], "headRefOid": head,
                             "baseRefName": p["base"], "baseRefOid": base_sha,
                             "state": p["state"], "isDraft": False, "isCrossRepository": False,
@@ -2393,8 +2414,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             "labels": [{"name": "hold"}] if number in self.held else [], "author": fixture_user("author"),
                             "title": "", "body": "**Merge hold: no live publication.**" if number in self.body_held else "",
                             "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED" if unchanged else "QUEUED", "conclusion": ("FAILURE" if number == selected and self.check_failed else "SUCCESS") if unchanged else "",
-                                                   "startedAt": self.check_started,
-                                                   "completedAt": "2026-12-26T12:30:00Z"}],
+                                                   "startedAt": fresh_stamp or self.check_started,
+                                                   "completedAt": fresh_stamp or "2026-12-26T12:30:00Z"}],
                             "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
 
                 def native(self):
@@ -2406,6 +2427,16 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                 for n in self.members]}
 
                 def fake(self, *args):
+                    if args[:3] == ("gh", "auth", "status"):
+                        return ""
+                    if args == ("git", "rev-parse", "--show-toplevel"):
+                        return str(repo)
+                    if args[:2] == ("git", "-C"):
+                        # All registered fixture worktrees must be local to the
+                        # disposable repository. No real shell/remote access.
+                        if pathlib.Path(args[2]).resolve() != repo.resolve():
+                            raise AssertionError("Unexpected worktree in fixture")
+                        return stack.git_at(repo, *args[3:])
                     if args[:2] == ("gh", "api") and "/git/ref/heads/" in args[2]:
                         from urllib.parse import unquote
                         branch = unquote(args[2].split("/git/ref/heads/", 1)[1])
@@ -2423,8 +2454,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                         if is_review_query(args):
                             return json.dumps(review_page(p, [review_node({
                                 "id": number, "user": fixture_user("reviewer"), "state": "APPROVED",
-                                "commit_id": initial[number][0], "author_association": "MEMBER",
-                                "submitted_at": "2026-12-26T12:30:00Z"})]))
+                                "commit_id": self.approved_context[number][0], "author_association": "MEMBER",
+                                "submitted_at": self.fresh_stamps.get(number, "2026-12-26T12:30:00Z")})]))
                         if is_check_query(args):
                             return json.dumps(check_page(p))
                         if is_contributor_query(args):
@@ -2454,17 +2485,19 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             number = int(path.split("/pulls/")[1].split("/")[0])
                             p = branches[number]
                             self.assert_expected_head(args, number)
+                            head = remote_head(p["branch"])
+                            self.merge_requests.append((number, head, p["base"], remote_head(p["base"])))
                             with tempfile.TemporaryDirectory() as tmp:
                                 worktree = pathlib.Path(tmp) / "merge"
                                 git("worktree", "add", "--detach", str(worktree), remote_head(p["base"]))
                                 try:
                                     if merge_method == "merge":
-                                        git("merge", "--no-ff", "-m", f"merge {number}", p["head"], cwd=worktree)
+                                        git("merge", "--no-ff", "-m", f"merge {number}", head, cwd=worktree)
                                     elif merge_method == "rebase":
-                                        git("cherry-pick", "--no-commit", p["head"], cwd=worktree)
+                                        git("cherry-pick", "--no-commit", head, cwd=worktree)
                                         git("commit", "-m", f"rebased {number}", cwd=worktree)
                                     else:
-                                        git("merge", "--squash", p["head"], cwd=worktree)
+                                        git("merge", "--squash", head, cwd=worktree)
                                         git("commit", "-m", f"squash {number}", cwd=worktree)
                                     sha = git("rev-parse", "HEAD", cwd=worktree)
                                     git("push", "origin", "HEAD:refs/heads/" + p["base"], cwd=worktree)
@@ -2482,7 +2515,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                 self.interrupt_relink = False
                                 raise stack.Refusal("simulated relink failure before mutation")
                             self.members = [int(a.split("=")[1]) for a in args if a.startswith("pull_requests[]=")]
-                            self.stack_number = 43
+                            self.stack_number += 1
                             return json.dumps(self.native())
                     if any("/stacks?pull_request=" in a for a in args):
                         number = int(next(a.split("pull_request=")[1].split("&")[0]
@@ -2493,10 +2526,148 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     raise AssertionError(f"Unexpected mocked command: {args}")
 
                 def assert_expected_head(self, args, number):
-                    if "sha=" + initial[number][0] not in args:
+                    if "sha=" + self.approved_context[number][0] not in args:
                         raise AssertionError("Merge omitted expected head")
+                    if self.approved_context[number] != (remote_head(branches[number]["branch"]), remote_head(branches[number]["base"])):
+                        raise AssertionError("Merge did not match refreshed exact approved context")
 
             host = Host()
+            if staged_selection:
+                allow_fixture_origin(self, origin)
+                fence = FixtureFence()
+                initial_refs = {name: remote_head(name) for name in ["main"] + [p["branch"] for p in branches.values()]}
+                native, repo_info = stack.snapshot(42, staged_selection[0], run=host.fake)
+                plan = stack.build_preflight(native, repo_info, staged_selection, merge_method, run=host.fake)
+                self.assertEqual(plan["refusals"], [])
+                self.assertEqual(host.writes, [])
+                self.assertEqual({name: remote_head(name) for name in initial_refs}, initial_refs)
+                self.assertEqual(plan["merge_order"], staged_selection)
+                path = root / "staged.json"
+                def execute(resume=False):
+                    return stack.execute_plan(plan, path, "fixture-stage", repo, True,
+                                              run=host.fake, resume=resume, fence=fence)
+                if staged_orphan:
+                    # Lose the parent checkpoint write after the real first
+                    # child is durably complete. Native grouping and actual
+                    # Git repairs have already happened; resume must not replay.
+                    original_save = stack.save_receipt
+                    def crash_on_parent_checkpoint(destination, receipt, *args, **kwargs):
+                        if pathlib.Path(destination) == path and receipt.get("state") == "checkpoint":
+                            raise KeyboardInterrupt("fixture crash")
+                        return original_save(destination, receipt, *args, **kwargs)
+                    with patch.object(stack, "save_receipt", side_effect=crash_on_parent_checkpoint):
+                        with self.assertRaises(KeyboardInterrupt):
+                            execute()
+                    parent = json.loads(path.read_text())
+                    self.assertEqual(parent["merged"], [])
+                    self.assertEqual(parent["stages"][-1]["state"], "executing")
+                    writes = list(host.writes)
+                    refs = {name: remote_head(name) for name in initial_refs}
+                    report = stack.recovery_plan(parent, path)
+                    self.assertEqual(report["parent_checkpoint_reconciliation"], [staged_selection[0]])
+                    self.assertTrue(any("--resume" in cmd for cmd in report["recovery_candidates"]))
+                    self.assertEqual(host.writes, writes)
+                    self.assertEqual({name: remote_head(name) for name in initial_refs}, refs)
+                    # The recovered checkpoint becomes durable, but the old
+                    # second approval/check cannot authorize another write.
+                    with self.assertRaises(stack.Interrupted):
+                        execute(resume=True)
+                    self.assertEqual(host.writes, writes)
+                    self.assertEqual({name: remote_head(name) for name in initial_refs}, refs)
+                else:
+                    with self.assertRaises(stack.Interrupted):
+                        execute()
+                for index, completed_number in enumerate(staged_selection[:-1], 1):
+                    parent = json.loads(path.read_text())
+                    self.assertEqual(parent["merged"], staged_selection[:index])
+                    self.assertEqual(parent["pending"], staged_selection[index:])
+                    self.assertEqual(parent["stages"][-1]["execution_started"], False)
+                    child_path = root / f"staged.stage-{index:03d}.json"
+                    child = json.loads(child_path.read_text())
+                    self.assertEqual(child["state"], "complete")
+                    self.assertEqual(child["merged"], [completed_number])
+                    self.assertEqual([r[0] for r in host.merge_requests], staged_selection[:index])
+                    self.assertFalse((root / f"staged.stage-{index+1:03d}.json").exists())
+                    self.assertEqual(child["verification"]["branch_ref_verification"],
+                                     {name: remote_head(name) for name in child["verification"]["branch_ref_verification"]})
+                    # Require a new exact-context approval and successful check
+                    # independently timestamped after the terminal evidence.
+                    next_number = staged_selection[index]
+                    self.assertNotEqual(host.approved_context[next_number],
+                                        (remote_head(branches[next_number]["branch"]), remote_head(branches[next_number]["base"])))
+                    current_survivors = [n for n in branches if n not in staged_selection[:index]]
+                    if len(current_survivors) == 1:
+                        self.assertEqual(host.members, [])
+                        self.assertEqual(child["relink_result"], {"relinked": False, "reason": "One verified ungrouped survivor"})
+                    if staged_orphan and index == 1:
+                        # Even green, independently approved exact-current
+                        # context is stale if its evidence predates the boundary.
+                        writes = list(host.writes)
+                        refs = {name: remote_head(name) for name in initial_refs}
+                        host.refresh_gate(next_number, "2026-12-26T12:30:00Z")
+                        stale = host.pr(next_number)
+                        self.assertEqual(stale["reviewDecision"], "APPROVED")
+                        self.assertEqual(stale["statusCheckRollup"][0]["conclusion"], "SUCCESS")
+                        with self.assertRaises(stack.Interrupted):
+                            execute(resume=True)
+                        self.assertEqual(host.writes, writes)
+                        self.assertEqual({name: remote_head(name) for name in initial_refs}, refs)
+                        self.assertFalse((root / f"staged.stage-{index+1:03d}.json").exists())
+                    host.refresh_gate(next_number)
+                    if index == len(staged_selection) - 1:
+                        result = execute(resume=True)
+                    else:
+                        with self.assertRaises(stack.Interrupted):
+                            execute(resume=True)
+                self.assertEqual(result["state"], "complete")
+                self.assertEqual(result["merged"], staged_selection)
+                self.assertEqual(result["pending"], [])
+                self.assertEqual([r[0] for r in host.merge_requests], staged_selection)
+                survivors = [n for n in branches if n not in staged_selection]
+                self.assertEqual(host.members, survivors if len(survivors) > 1 else [])
+                self.assertEqual([n for n,p in branches.items() if p["state"] == "OPEN"], survivors)
+                self.assertEqual([n for n,p in branches.items() if p["state"] == "MERGED"], staged_selection)
+                self.assertEqual(set(git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=origin).splitlines()),
+                                 set(initial_refs))
+                previous = "main"
+                expected_paths = {"main": []}
+                for n in branches:
+                    if n in staged_selection:
+                        expected_paths[previous].append(f"layer-{n}")
+                    else:
+                        self.assertEqual(branches[n]["base"], previous)
+                        previous = branches[n]["branch"]
+                        expected_paths[previous] = [f"layer-{n}"]
+                previous = None
+                for name, paths in expected_paths.items():
+                    observed_paths = (git("ls-tree", "--name-only", remote_head(name), cwd=origin).splitlines()
+                                      if previous is None else
+                                      git("diff", "--name-only", remote_head(previous), remote_head(name), cwd=origin).splitlines())
+                    self.assertEqual(sorted(observed_paths), sorted(paths))
+                    for file in paths:
+                        self.assertEqual(git("show", f"{remote_head(name)}:{file}", cwd=origin),
+                                         "layer " + file.split("-")[1])
+                    previous = name
+                for index, request in enumerate(host.merge_requests, 1):
+                    number, head, target, base = request
+                    child = json.loads((root / f"staged.stage-{index:03d}.json").read_text())
+                    selected_snapshot = next(row for row in child["plan"]["remote_snapshot"] if row["number"] == number)
+                    gate = next(event for event in child["events"] if event["event"] == "merge_gate")
+                    self.assertEqual((selected_snapshot["headRefOid"], selected_snapshot["baseRefName"],
+                                      selected_snapshot["baseRefOid"]), (head, target, base))
+                    self.assertEqual(remote_head(branches[number]["branch"]), head)
+                    self.assertEqual(gate["evidence"]["headRefOid"], head)
+                    if index > 1:
+                        self.assertTrue(stack.strictly_after(gate["evidence"]["reviews"][0]["submitted_at"],
+                                                           child["plan"]["fresh_context_since"]))
+                        self.assertTrue(stack.strictly_after(gate["evidence"]["statusCheckRollup"][0]["startedAt"],
+                                                           child["plan"]["fresh_context_since"]))
+                    for row, backup in zip(child["plan"]["remote_snapshot"], child["backup_refs"]):
+                        self.assertEqual(git("rev-parse", backup), row["headRefOid"])
+                writes = list(host.writes)
+                self.assertEqual(execute(resume=True), result)
+                self.assertEqual(host.writes, writes)
+                return
             native = stack.discover_stack("example/repo", number=42, run=host.fake)
             for b in native["branches"]:
                 b["remote"] = stack.remote_pr("example/repo", b["pr"]["number"], run=host.fake)
