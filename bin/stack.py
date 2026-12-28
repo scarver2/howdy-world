@@ -257,8 +257,11 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
         raise Refusal("Completed stage receipt does not prove authorized topology")
     if actual_plan.get("fresh_context_since") != fresh_since:
         raise Refusal("Completed stage receipt lacks the expected freshness boundary")
-    if fresh_since is not None:
-        require_fresh_context(next(p for p in snapshot if p["number"] == number), fresh_since)
+    selected = next(p for p in snapshot if p["number"] == number)
+    if fresh_since is None:
+        validate_merge_gate(selected, expected[number][2], expected[number][3])
+    else:
+        require_fresh_context(selected, fresh_since)
     events = result["events"]
     intents = [e.get("number") for e in events if e.get("event") == "merge_intent"]
     merges = [e for e in events if e.get("event") == "merged"]
@@ -1560,6 +1563,12 @@ def valid_commit_oid(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
+def contributor_inventory_digest(commits):
+    """Bind the exact normalized commit/actor projection to its captured evidence."""
+    data = json.dumps(commits, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def contributor_identities(remote):
     """Require a complete exact-context projection, not a caller's unbound login list."""
     snapshot = remote.get("contributorSnapshot")
@@ -1593,6 +1602,11 @@ def contributor_identities(remote):
             if actor_id is None:
                 raise Refusal("Incomplete or malformed PR contributor identity")
             result.add(actor_id)
+    try:
+        if snapshot.get("commitsSha256") != contributor_inventory_digest(commits):
+            raise Refusal("PR contributor inventory differs from captured evidence")
+    except (TypeError, ValueError) as exc:
+        raise Refusal("Malformed saved contributor inventory") from exc
     return result
 
 
@@ -1686,7 +1700,8 @@ def contributor_snapshot(repository, remote, run=command):
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise Refusal("Malformed or incomplete PR contributor response") from exc
     snapshot = {"complete": True, "repository": repository, "identity": identity,
-                "commitCount": count, "commits": commits}
+                "commitCount": count, "commits": commits,
+                "commitsSha256": contributor_inventory_digest(commits)}
     contributor_identities(dict(remote, contributorSnapshot=snapshot))
     return snapshot
 

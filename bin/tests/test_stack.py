@@ -117,6 +117,8 @@ def fixture_contributors(remote, logins=("author",)):
         "identity": {field: remote[field] for field in
                      ("number", "headRefName", "headRefOid", "baseRefName", "baseRefOid")},
         "commitCount": 1, "commits": {remote["headRefOid"]: [fixture_user(login) for login in logins]}}
+    remote["contributorSnapshot"]["commitsSha256"] = stack.contributor_inventory_digest(
+        remote["contributorSnapshot"]["commits"])
     return fixture_check_evidence(fixture_review_evidence(remote))
 
 
@@ -1389,6 +1391,30 @@ class ContributorGateTests(unittest.TestCase):
         with self.assertRaises(stack.Refusal):
             self.validate_both(remote)
 
+    def test_captured_contributor_actor_inventory_cannot_be_removed_or_substituted(self):
+        node = contributor_node(self.head, ("author", "reviewer"), "committer")
+        snapshot, _ = self.capture([contributor_page(self.remote, [node])])
+        captured = dict(self.remote, contributorSnapshot=snapshot)
+        with self.assertRaisesRegex(stack.Refusal, "noncontributor"):
+            self.validate_both(captured)
+        def remove_reviewer(proof):
+            proof["commits"][self.head] = [actor for actor in proof["commits"][self.head]
+                                         if actor["login"] != "reviewer"]
+        def replace_reviewer(proof):
+            actors = proof["commits"][self.head]
+            actors[actors.index(fixture_user("reviewer"))] = fixture_user("someone-else")
+        self.assertEqual(snapshot["commitsSha256"], stack.contributor_inventory_digest(snapshot["commits"]))
+        for change in (remove_reviewer, replace_reviewer,
+                       lambda proof: proof.pop("commitsSha256"),
+                       lambda proof: proof.update(commitsSha256="0" * 64)):
+            remote = json.loads(json.dumps(captured))
+            change(remote["contributorSnapshot"])
+            with self.subTest(change=change):
+                for gate in (lambda: stack.validate_merge_gate(remote, self.head, self.base),
+                             lambda: stack.require_fresh_context(remote, "2026-12-26T12:00:00Z")):
+                    with self.assertRaises(stack.Refusal):
+                        gate()
+
     def test_stable_account_id_excludes_renamed_contributor_or_opener(self):
         node = contributor_node(self.head, ("old-login",), "committer")
         node["commit"]["authors"]["nodes"][0]["user"]["id"] = "user-reviewer"
@@ -2645,6 +2671,30 @@ class StagedSelectionTests(unittest.TestCase):
             with self.subTest(mutate=mutate):
                 self.setUp()
                 self.exercise(True, interrupt_child=102, corrupt=mutate)
+
+    def test_completed_initial_child_requires_its_captured_merge_gate_evidence(self):
+        def selected_remote(child):
+            return next(p for p in child["plan"]["remote_snapshot"]
+                        if p["number"] == child["plan"]["selected"][0])
+        for field in ("reviewSnapshot", "checkSnapshot", "contributorSnapshot"):
+            with self.subTest(field=field):
+                self.setUp()
+                self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path:
+                              selected_remote(child).pop(field))
+        with self.subTest(field="hold"):
+            self.setUp()
+            self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path:
+                          selected_remote(child).update(body_hold=True))
+
+    def test_completed_child_rejects_modified_contributor_projection(self):
+        def change_actor(parent, child, path):
+            remote = next(p for p in child["plan"]["remote_snapshot"]
+                          if p["number"] == child["plan"]["selected"][0])
+            remote["contributorSnapshot"]["commits"][remote["headRefOid"]] = [fixture_user("other")]
+        for number in (101, 102):
+            with self.subTest(number=number):
+                self.setUp()
+                self.exercise(True, interrupt_child=number, corrupt=change_actor)
 
     def test_invalid_child_or_parent_checkpoint_never_authorizes_resume(self):
         mutations = {
