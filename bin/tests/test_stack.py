@@ -2079,8 +2079,45 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_changed_context_check_drift_at_final_merge_refuses_write(self):
         self.exercise(104, "squash", late_gate_drift="after_revalidate")
 
+    def test_final_verification_refuses_stale_pr_and_native_ref_metadata(self):
+        self.exercise(104, "squash", after_relink_drift="named_ref")
+
+    def test_final_verification_refuses_inconsistent_survivor_membership(self):
+        self.exercise(104, "squash", after_relink_drift="survivor_membership")
+
+    def test_final_verification_refuses_selected_member_still_grouped(self):
+        self.exercise(104, "squash", after_relink_drift="selected_membership")
+
+    def test_final_verification_refuses_new_survivor_hold(self):
+        self.exercise(104, "squash", after_relink_drift="hold")
+
+    def test_terminal_stage_without_survivors_verifies_retained_head_and_target(self):
+        # The last layer is ungrouped; no surviving PR can supply the merge
+        # target identity. Its captured head and actual merge SHA still matter.
+        head, merged = "1" * 40, "2" * 40
+        refs = {"feature/104": head, "main": merged}
+        adapter = stack.SingleExtractionAdapter(".", "example/repo", "fixture",
+            run=lambda *args: json.dumps({"number": 104, "state": "MERGED",
+                                          "headRefOid": head, "mergeCommit": {"oid": merged}}))
+        adapter.selected = {"number": 104, "headRefName": "feature/104", "headRefOid": head,
+                            "baseRefName": "main"}
+        adapter.merge_sha = merged
+        adapter.relinked = {"relinked": False}
+        plan = {"after": [], "default_branch": "main"}
+        with patch.object(stack, "open_pr_inventory", return_value=[]), \
+                patch.object(stack, "stack_memberships", return_value=()), \
+                patch.object(stack, "read_named_commit", side_effect=lambda repo, name, run: refs[name]):
+            for name in refs:
+                with self.subTest(branch=name):
+                    expected = refs[name]
+                    refs[name] = "3" * 40
+                    with self.assertRaisesRegex(stack.Refusal, "Named branch changed"):
+                        adapter.verify(plan)
+                    refs[name] = expected
+            self.assertEqual(adapter.verify(plan)["branch_ref_verification"], refs)
+
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
-                 before_unstack_drift=None, late_gate_drift=None):
+                 before_unstack_drift=None, late_gate_drift=None, after_relink_drift=None):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -2314,6 +2351,49 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.assertEqual(initial, {n: (remote_head(p["branch"]), remote_head(p["base"]))
                                                for n, p in branches.items()})
                     return
+                if after_relink_drift:
+                    relink = adapter.relink
+                    def relink_then_drift(plan):
+                        outcome = relink(plan)
+                        # Model lagging PR/native snapshots while the independently
+                        # read named ref or per-member stack listing has changed.
+                        if after_relink_drift == "named_ref":
+                            cached_prs = {n: host.pr(n) for n in branches}
+                            cached_native = host.native()
+                            host.pr = lambda n: cached_prs[n]
+                            host.native = lambda: cached_native
+                            # Actual ref change on the disposable bare remote, not
+                            # merely a mocked ref value. The merge remains published.
+                            target = branches[selected]["base"]
+                            git("update-ref", "refs/heads/" + target,
+                                initial[selected][0], cwd=origin)
+                            self.assertNotEqual(remote_head(target), adapter.merge_sha)
+                        elif after_relink_drift in {"survivor_membership", "selected_membership"}:
+                            cached_native = host.native()
+                            host.native = lambda: cached_native
+                            if after_relink_drift == "survivor_membership":
+                                host.members.remove(105)
+                            else:
+                                host.members.append(selected)
+                        elif after_relink_drift == "hold":
+                            host.body_held.add(105)
+                        else:
+                            self.fail("Unknown final-verification fixture")
+                        return outcome
+                    with patch.object(adapter, "relink", side_effect=relink_then_drift):
+                        with self.assertRaises(stack.Interrupted):
+                            stack.run_transaction(plan, adapter, root / "receipt.json",
+                                                  authorized=True, repair_authorized=True)
+                    journal = json.loads((root / "receipt.json").read_text())
+                    self.assertEqual(journal["state"], "interrupted")
+                    self.assertEqual(journal["merged"], [selected])
+                    self.assertNotIn("completed_at", journal)
+                    self.assertNotIn("verification", journal)
+                    self.assertFalse(any(e["event"] == "verified" for e in journal["events"]))
+                    self.assertEqual([p for p in host.writes if p[1].endswith("/merge")],
+                                     [("PUT", f"repos/example/repo/pulls/{selected}/merge")])
+                    self.assertEqual(host.writes[-1], ("POST", "repos/example/repo/stacks"))
+                    return
                 if interrupt_before_merge:
                     revalidate = adapter.revalidate
                     def gate_drift_after_dissolution(number, plan):
@@ -2376,6 +2456,11 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                              f"layer {selected}")
             self.assertEqual(len(receipt["backup_refs"]), 10)
             self.assertTrue(receipt["verification"]["fresh_review_required_on_changed_heads"])
+            self.assertEqual(receipt["verification"]["branch_ref_verification"],
+                             {name: remote_head(name) for name in ["main"] +
+                              [p["branch"] for p in branches.values()]})
+            self.assertTrue(all(p["queue"] == {"mergeQueueEntry": None, "autoMergeRequest": None}
+                                for p in receipt["verification"]["survivors"]))
             if selected < 110 and merge_method == "squash":
                 self.assertTrue(any(e["event"] == "repair_branch_verified" for e in receipt["events"]))
                 events = [e["event"] for e in receipt["events"]]
@@ -2526,10 +2611,15 @@ class StagedSelectionTests(unittest.TestCase):
             current_rows = stage["after"]
             base_sha = "a" * 40
             verified = []
+            selected_snapshot = next(p for p in stage["remote_snapshot"] if p["number"] == number)
+            verified_refs = {selected_snapshot["headRefName"]: selected_snapshot["headRefOid"],
+                             selected_snapshot["baseRefName"]: base_sha}
             for i, entry in enumerate(current_rows, 1):
                 head = chr(ord("a") + i) * 40
                 self.context[entry["number"]] = (entry["branch"], entry["base"], head, base_sha)
-                verified.append({"number": entry["number"], "head": head, "base": base_sha})
+                verified.append({"number": entry["number"], "head": head, "base": base_sha,
+                                 "queue": {"mergeQueueEntry": None, "autoMergeRequest": None}})
+                verified_refs.update({entry["branch"]: head, entry["base"]: base_sha})
                 base_sha = head
             self.stack_number += 1
             self.fresh = fresh
@@ -2541,7 +2631,7 @@ class StagedSelectionTests(unittest.TestCase):
                                  {"event": "verified", "at": "2026-12-24T22:00:01Z"}],
                       "relink_result": {"relinked": True, "stack_number": self.stack_number},
                       "verification": {"selected": [number], "merge_sha": "a" * 40,
-                                       "survivors": verified}}
+                                       "survivors": verified, "branch_ref_verification": verified_refs}}
             stack.save_receipt(receipt_path, result, create=True)
             if interrupt_child == number:
                 interrupt_child = None
@@ -2729,6 +2819,12 @@ class StagedSelectionTests(unittest.TestCase):
             "wrong merge sha": lambda parent, child, path: child["verification"].update(merge_sha="f" * 40),
             "wrong target tip": lambda parent, child, path: child["verification"]["survivors"][0].update(base="f" * 40),
             "invalid survivor chain": lambda parent, child, path: child["verification"]["survivors"][1].update(base="f" * 40),
+            "missing final ref evidence": lambda parent, child, path: child["verification"].pop("branch_ref_verification"),
+            "altered retained head": lambda parent, child, path: child["verification"]["branch_ref_verification"].update(
+                {"feature/101": "f" * 40}),
+            "missing final survivor queue": lambda parent, child, path: child["verification"]["survivors"][0].pop("queue"),
+            "active final survivor queue": lambda parent, child, path: child["verification"]["survivors"][0]["queue"].update(
+                autoMergeRequest={"enabledAt": "2026-12-24T22:00:00Z"}),
             "incomplete grouping": lambda parent, child, path: child["relink_result"].update(relinked=False),
             "no time zone": lambda parent, child, path: child.update(completed_at="2026-12-24T22:00:01"),
             "false early completion": lambda parent, child, path: child.update(completed_at="2026-12-24T21:00:00Z"),

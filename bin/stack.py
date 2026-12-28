@@ -285,6 +285,21 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
             raise Refusal("Verified trunk base differs from the selected merge")
     elif not any(context[0] == target and context[2] == sha for context in updated.values()):
         raise Refusal("Verified interior base differs from the selected merge")
+    # A terminal child must contain the independent final ref/queue evidence.
+    # Older receipts or inconsistent saved observations require manual
+    # inspection rather than advancing the parent to another mutation.
+    ref_pairs = [(expected[number][0], expected[number][2]), (target, sha)]
+    for branch, base, head, base_sha in updated.values():
+        ref_pairs.extend([(branch, head), (base, base_sha)])
+    final_refs = {}
+    for name, tip in ref_pairs:
+        if name in final_refs and final_refs[name] != tip:
+            raise Refusal("Completed stage contains conflicting final branch identities")
+        final_refs[name] = tip
+    if (verification.get("branch_ref_verification") != final_refs
+            or any(row.get("queue") != {"mergeQueueEntry": None, "autoMergeRequest": None}
+                   for row in verification["survivors"])):
+        raise Refusal("Completed stage lacks consistent final ref and queue verification")
     relink = result["relink_result"]
     next_stack = relink.get("stack_number")
     if (len(updated) > 1 and (relink.get("relinked") is not True
@@ -2267,26 +2282,44 @@ class SingleExtractionAdapter:
                 or selected["headRefOid"] != self.selected["headRefOid"]
                 or (selected.get("mergeCommit") or {}).get("oid") != self.merge_sha):
             raise Refusal("Selected PR's published merge could not be verified")
+        self._check_inventory(plan["after"])
         verification = []
+        expected_refs = [(self.selected["headRefName"], self.selected["headRefOid"]),
+                         (self.selected["baseRefName"], self.merge_sha)]
         for entry in self.survivors:
             remote = remote_pr(self.repository, entry["number"], run=self.run)
-            validate_remote(remote, entry["branch"], entry["base"])
-            if remote["headRefOid"] != entry["head_sha"] or remote["baseRefOid"] != entry["base_sha"]:
-                raise Refusal("Surviving PR changed after repair or relink")
+            validate_pr_identity(remote, entry["number"], entry["branch"], entry["head_sha"],
+                                 entry["base"], entry["base_sha"])
             verification.append({"number": entry["number"], "head": entry["head_sha"],
                                  "base": entry["base_sha"], "review": remote["reviewDecision"],
-                                 "checks": remote["statusCheckRollup"]})
-        if self.relinked["relinked"]:
-            observed = discover_stack(self.repository, number=self.relinked["stack_number"], run=self.run)
-            actual = [(b["pr"]["number"], b["native_head"], b["native_base"]) for b in observed["branches"]]
-            expected = [(e["number"], e["head_sha"], e["base_sha"]) for e in self.survivors]
-            if actual != expected:
+                                 "checks": remote["statusCheckRollup"], "queue": remote["queue"]})
+            expected_refs.extend([(entry["branch"], entry["head_sha"]),
+                                  (entry["base"], entry["base_sha"])])
+        # A native stack's payload and per-PR listings are separate observations:
+        # both must establish the final group, excluding the merged selection.
+        group = verify_group_membership(self.repository, self.survivors, run=self.run)
+        if stack_memberships(self.repository, selected["number"], run=self.run):
+            raise Refusal("Selected merged PR remains grouped")
+        if len(self.survivors) > 1:
+            if (not self.relinked["relinked"] or group is None
+                    or group != self.relinked["stack_number"]):
+                raise Refusal("Verified native stack membership differs from surviving PRs")
+            observed = discover_stack(self.repository, number=group, run=self.run)
+            actual = [(b["pr"]["number"], b["name"], b["base"], b["native_head"], b["native_base"])
+                      for b in observed["branches"]]
+            expected = [(e["number"], e["branch"], e["base"], e["head_sha"], e["base_sha"])
+                        for e in self.survivors]
+            if observed["trunk"] != plan["default_branch"] or actual != expected:
                 raise Refusal("Verified native stack differs from surviving PRs")
-        elif self.survivors:
-            entry = self.survivors[0]
-            ungrouped_snapshot(self.repository, entry["number"], plan["default_branch"], run=self.run)
+        elif self.relinked["relinked"] or group is not None:
+            raise Refusal("Expected zero or one ungrouped survivor")
+        # PR/native OIDs can lag named refs. Independently verify the selected
+        # branch (retained for recovery), actual merge target and every survivor
+        # before declaring completion, including the final zero-survivor stage.
+        require_named_refs(self.repository, expected_refs, run=self.run)
         return {"selected": [selected["number"]], "merge_sha": self.merge_sha,
-                "survivors": verification, "fresh_review_required_on_changed_heads": True}
+                "survivors": verification, "branch_ref_verification": dict(expected_refs),
+                "fresh_review_required_on_changed_heads": True}
 
 
 
