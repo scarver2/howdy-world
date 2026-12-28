@@ -28,6 +28,9 @@ def fixture_review_evidence(remote):
     remote.setdefault("title", "")
     remote.setdefault("labels", [])
     remote.setdefault("body_hold", False)
+    remote.setdefault("isCrossRepository", False)
+    remote.setdefault("isDraft", False)
+    remote.setdefault("queue", {"mergeQueueEntry": None, "autoMergeRequest": None})
     reviews = remote.get("reviews", [])
     remote["reviews"] = [
         dict(review, node_id=f"fixture-review-{review['id']}",
@@ -207,7 +210,7 @@ class PlannerTests(unittest.TestCase):
 
     def test_remote_identity_and_sha(self):
         remote = dict(number=104, headRefName="feature/104", baseRefName="feature/103",
-                      headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN")
+                      headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN", isCrossRepository=False)
         stack.validate_remote(remote, "feature/104", "feature/103")
         for change in ({"headRefOid": "abc"}, {"baseRefName": "main"},
                        {"isCrossRepository": True}, {"state": "CLOSED"}):
@@ -241,6 +244,29 @@ class PlannerTests(unittest.TestCase):
                        {"statusCheckRollup": []}, {"statusCheckRollup": [{"__typename": "StatusContext", "state": "PENDING"}]}):
             with self.assertRaises(stack.Refusal):
                 stack.validate_merge_gate(dict(remote, **change), "a" * 40, "b" * 40)
+
+    def test_merge_gate_refuses_incomplete_readiness_and_queue_evidence(self):
+        remote = fixture_contributors(dict(number=104, headRefName="feature/104", baseRefName="main",
+                      headRefOid="a" * 40, baseRefOid="b" * 40, state="OPEN",
+                      reviewDecision="APPROVED", mergeStateStatus="CLEAN", mergeable="MERGEABLE",
+                      statusCheckRollup=[{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                      author=fixture_user("author"), reviews=[{"id": 1, "user": fixture_user("reviewer"),
+                      "state": "APPROVED", "commit_id": "a" * 40, "author_association": "MEMBER"}]))
+        stack.validate_merge_gate(remote, "a" * 40, "b" * 40)
+        for field in ("isCrossRepository", "isDraft", "queue"):
+            with self.subTest(missing=field):
+                incomplete = dict(remote)
+                incomplete.pop(field)
+                with self.assertRaises(stack.Refusal):
+                    stack.validate_merge_gate(incomplete, "a" * 40, "b" * 40)
+        for field, value in (
+                ("isCrossRepository", None), ("isCrossRepository", 0), ("isCrossRepository", True),
+                ("isDraft", None), ("isDraft", 0),
+                ("queue", None), ("queue", {}), ("queue", {"mergeQueueEntry": None}),
+                ("queue", {"mergeQueueEntry": {"id": "queued"}, "autoMergeRequest": None}),
+                ("queue", {"mergeQueueEntry": None, "autoMergeRequest": {"enabledAt": "2026-12-26T12:00:00Z"}})):
+            with self.subTest(field=field, value=value), self.assertRaises(stack.Refusal):
+                stack.validate_merge_gate(dict(remote, **{field: value}), "a" * 40, "b" * 40)
 
     def test_merge_gate_requires_typed_completed_successful_checks(self):
         remote = fixture_contributors(dict(number=104, headRefName="feature/104", baseRefName="main",
@@ -1953,6 +1979,42 @@ class GuardedMergeTests(unittest.TestCase):
                         self.merge()
                 self.assertEqual(self.writes, [])
 
+    def test_guarded_merge_refuses_omitted_or_malformed_ready_identity(self):
+        for field in ("isCrossRepository", "isDraft"):
+            for value in ("missing", None, 0):
+                with self.subTest(field=field, value=value):
+                    self.writes.clear()
+                    self.remote = self.captured.copy()
+                    if value == "missing":
+                        self.remote.pop(field)
+                    else:
+                        self.remote[field] = value
+                    with self.assertRaises(stack.Refusal):
+                        self.merge()
+                    self.assertEqual(self.writes, [])
+
+    def test_final_identity_read_refuses_unknown_or_changed_ready_identity(self):
+        original = self.fake
+        for field in ("isCrossRepository", "isDraft"):
+            for value in ("missing", None, 0, True):
+                self.pr_reads = 0
+                with self.subTest(field=field, value=value):
+                    self.writes.clear()
+                    def changed_final_read(*args):
+                        result = original(*args)
+                        if args[:3] == ("gh", "pr", "view") and self.pr_reads > 1:
+                            changed = json.loads(result)
+                            if value == "missing":
+                                changed.pop(field)
+                            else:
+                                changed[field] = value
+                            return json.dumps(changed)
+                        return result
+                    with patch.object(self, "fake", side_effect=changed_final_read):
+                        with self.assertRaises(stack.Refusal):
+                            self.merge()
+                    self.assertEqual(self.writes, [])
+
     def test_remote_read_retains_boolean_hold_not_body(self):
         self.remote["body"] = "**Merge hold: private fixture text.**"
         projected = stack.remote_pr("example/repo", 104, run=self.fake)
@@ -2909,7 +2971,7 @@ class StagedSelectionTests(unittest.TestCase):
             return next(p for p in child["plan"]["remote_snapshot"]
                         if p["number"] == child["plan"]["selected"][0])
         for field in ("reviewSnapshot", "checkSnapshot", "contributorSnapshot",
-                      "labels", "title", "body_hold"):
+                      "labels", "title", "body_hold", "isCrossRepository", "isDraft", "queue"):
             with self.subTest(field=field):
                 self.setUp()
                 self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path:
@@ -2918,6 +2980,14 @@ class StagedSelectionTests(unittest.TestCase):
             self.setUp()
             self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path:
                           selected_remote(child).update(body_hold=True))
+        for changes in ({"isCrossRepository": True}, {"isDraft": None},
+                        {"queue": {"mergeQueueEntry": {"id": "queued"}, "autoMergeRequest": None}},
+                        {"queue": {"mergeQueueEntry": None, "autoMergeRequest": {"enabledAt": "now"}}}):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path:
+                              selected_remote(child).update(changes))
+
 
     def test_completed_child_rejects_modified_contributor_projection(self):
         def change_actor(parent, child, path):
@@ -2977,7 +3047,8 @@ class SnapshotRefFreshnessTests(unittest.TestCase):
             {"name": feature_name, "base": "main", "pr": {"number": 101, "state": "open"},
              "native_head": feature, "native_base": trunk}]}
         remote = {"number": 101, "headRefName": feature_name, "baseRefName": "main",
-                  "headRefOid": feature, "baseRefOid": trunk, "state": "OPEN"}
+                  "headRefOid": feature, "baseRefOid": trunk, "state": "OPEN",
+                  "isCrossRepository": False}
         calls = []
         def run(*args):
             calls.append(args)

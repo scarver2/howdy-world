@@ -903,8 +903,8 @@ def verify_surviving_patch(old_base, old_head, new_base, new_head, cwd=None):
 def validate_remote(remote, branch, base):
     """Validate the remote identity before accepting a planning snapshot."""
     number = remote.get("number")
-    if remote.get("isCrossRepository"):
-        raise Refusal(f"PR #{number} comes from another repository")
+    if remote.get("isCrossRepository") is not False:
+        raise Refusal(f"PR #{number} comes from another repository or lacks explicit same-repository evidence")
     if remote.get("headRefName") != branch or remote.get("baseRefName") != base:
         raise Refusal(f"PR #{number} differs from local stack metadata")
     for field in ("headRefOid", "baseRefOid"):
@@ -1072,9 +1072,13 @@ def validate_merge_gate(remote, expected_head, expected_base):
     """Check snapshot freshness and explicit approval before any merge adapter runs."""
     if remote.get("headRefOid") != expected_head or remote.get("baseRefOid") != expected_base:
         raise Refusal("Remote head or base changed")
-    if (remote.get("isDraft") or remote.get("state") != "OPEN"
+    if remote.get("isCrossRepository") is not False:
+        raise Refusal("PR lacks explicit same-repository evidence")
+    if (remote.get("isDraft") is not False or remote.get("state") != "OPEN"
             or remote.get("reviewDecision") != "APPROVED"):
         raise Refusal("PR is not open, ready and approved")
+    if remote.get("queue") != {"mergeQueueEntry": None, "autoMergeRequest": None}:
+        raise Refusal("PR queue or auto-merge state is active or unknown")
     validate_review_evidence(remote)
     if not latest_exact_approval(remote.get("reviews") or [],
                                  remote.get("author"),
@@ -1468,7 +1472,7 @@ def validate_review_evidence(remote):
             or snapshot.get("decision") != "APPROVED"
             or snapshot.get("state") != remote.get("state")
             or snapshot.get("state") != "OPEN"
-            or snapshot.get("isDraft") is not remote.get("isDraft", False)
+            or snapshot.get("isDraft") is not remote.get("isDraft")
             or type(snapshot.get("isDraft")) is not bool
             or user_identity(snapshot.get("opener")) is None
             or user_identity(snapshot.get("opener")) != user_identity(remote.get("author"))):
@@ -1535,7 +1539,7 @@ def review_snapshot(repository, remote, run=command):
                     or any(pr.get(field) != identity[field] for field in CONTRIBUTOR_IDENTITY_FIELDS)
                     or pr["reviewDecision"] != remote.get("reviewDecision")
                     or pr["state"] != remote.get("state")
-                    or pr["isDraft"] is not remote.get("isDraft", False)
+                    or pr["isDraft"] is not remote.get("isDraft")
                     or user_identity(pr["author"]) != opener):
                 raise Refusal("PR identity or review state changed during review inspection")
             connection = pr["reviews"]
@@ -1580,7 +1584,7 @@ def review_snapshot(repository, remote, run=command):
         raise Refusal("PR review inventory pagination omitted reviews")
     proof = {"complete": True, "repository": repository, "identity": identity,
              "decision": remote.get("reviewDecision"), "state": remote.get("state"),
-             "isDraft": remote.get("isDraft", False), "opener": {"login": opener[0], "id": opener[1]},
+             "isDraft": remote.get("isDraft"), "opener": {"login": opener[0], "id": opener[1]},
              "reviewCount": count, "reviewsSha256": review_inventory_digest(reviews)}
     validate_review_evidence(dict(remote, repository=repository, reviews=reviews, reviewSnapshot=proof))
     return reviews, proof
@@ -1981,13 +1985,15 @@ def validate_merge_method(settings, method):
 def read_pr_identity(repository, number, run=command):
     return capture_body_hold(json.loads(run("gh", "pr", "view", str(number), "--repo", repository,
                                            "--json", "number,headRefName,headRefOid,baseRefName,baseRefOid,"
-                                           "state,isCrossRepository,labels,title,body")))
+                                           "state,isDraft,isCrossRepository,labels,title,body")))
 
 
-def validate_pr_identity(remote, number, branch, head, base, base_sha):
+def validate_pr_identity(remote, number, branch, head, base, base_sha, require_ready=False):
     validate_remote(remote, branch, base)
     if remote.get("number") != number or remote["headRefOid"] != head or remote["baseRefOid"] != base_sha:
         raise Refusal("PR head or configured base changed at publication boundary")
+    if require_ready and remote.get("isDraft") is not False:
+        raise Refusal("PR readiness changed or is unknown at publication boundary")
     if has_hold(remote):
         raise Refusal(f"PR #{number} has an explicit hold marker at publication boundary")
 
@@ -2021,7 +2027,7 @@ def guarded_merge(repository, captured, method, authorized=False, run=command, f
     validate_stage_gate(remote, captured, fresh_since)
     validate_pr_identity(read_pr_identity(repository, number, run=run), number,
                          captured["headRefName"], captured["headRefOid"],
-                         captured["baseRefName"], captured["baseRefOid"])
+                         captured["baseRefName"], captured["baseRefOid"], require_ready=True)
     require_named_refs(repository, [(captured["headRefName"], captured["headRefOid"]),
                                     (captured["baseRefName"], captured["baseRefOid"])], run=run)
     require_publication_fence(fence, repository)
