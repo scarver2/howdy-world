@@ -11,7 +11,8 @@ compose() {
 use_local_root_compose() {
   source "$ROOT_DIR/bin/functions/local_docker.sh"
   require_command docker
-  ROOT_LOCAL_DOCKER_ENDPOINT="$(ci_local_docker_endpoint)" || abort "Select a local Unix Docker context using HOWDY_CI_DOCKER_CONTEXT; remote daemons are refused."
+  require_explicit_compose_project "$COMPOSE_FILE"
+  ROOT_LOCAL_DOCKER_ENDPOINT="$(local_lifecycle_docker_endpoint)" || abort "Select a local Unix Docker context using HOWDY_CI_DOCKER_CONTEXT; remote daemons are refused."
   compose() {
     ci_local_docker "$ROOT_LOCAL_DOCKER_ENDPOINT" compose -f "$COMPOSE_FILE" "$@"
   }

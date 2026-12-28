@@ -18,7 +18,8 @@ printf '%s|%s|%s|%s\n' "${DOCKER_CONTEXT:-}" "${DOCKER_HOST:-}" "${COMPOSE_FILE:
 F='--format {{.Endpoints.docker.Host}}'
 case "$*" in
   "context inspect atlantis $F") printf '%s\n' "${MOCK_ENDPOINT:-ssh://atlantis-docker}" ;;
-  "context inspect $F") printf '%s\n' "${MOCK_CURRENT:-unix:///var/run/docker.sock}" ;;
+  "context inspect $F"|"context inspect saved $F") printf '%s\n' "${MOCK_CURRENT:-unix:///var/run/docker.sock}" ;;
+  'context show') printf '%s\n' saved ;;
   "context inspect local $F") echo unix:///var/run/docker.sock ;;
   "context inspect alias $F") echo ssh://atlantis-docker ;;
   "context inspect remote $F") echo tcp://build.example:2376 ;;
@@ -307,7 +308,7 @@ doctor_fails 'unrelated 2xx page'           'not the Howdy World dashboard (HTTP
 
 # The local bin/doctor resolves the daemon Docker would use and refuses anything
 # that is not local, before any daemon or HTTP check.
-local_doctor() { : > "$CALLS"; env -u DOCKER_HOST -u DOCKER_CONTEXT "$@" "$ROOT_DIR/bin/doctor" > "$TMP/out" 2>&1; }
+local_doctor() { : > "$CALLS"; env -u HOWDY_CI_DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_CONTEXT "$@" "$ROOT_DIR/bin/doctor" > "$TMP/out" 2>&1; }
 local_refused() {
   local want="$1"; shift
   if local_doctor "$@"; then fail "bin/doctor ran with: $*"; fi
@@ -316,33 +317,44 @@ local_refused() {
   # A rejected endpoint is never echoed: it can carry a password.
   if grep -Eq 'SYNTH(USER|PASS)|build\.example|example:2375' "$TMP/out"; then cat "$TMP/out" >&2; fail "bin/doctor printed the rejected endpoint with: $*"; fi
 }
-local_refused 'bin/atlantis doctor' MOCK_CURRENT=ssh://atlantis-docker
-local_refused 'bin/atlantis doctor' DOCKER_CONTEXT=atlantis
-local_refused 'bin/atlantis doctor' DOCKER_CONTEXT=alias
-local_refused 'daemon is not local' DOCKER_CONTEXT=remote
-local_refused 'could not resolve the Docker context missing' DOCKER_CONTEXT=missing
-local_refused 'bin/atlantis doctor' DOCKER_HOST=ssh://atlantis-docker
-local_refused 'daemon is not local' DOCKER_HOST=tcp://example:2375
+local_refused 'remote daemons are refused' MOCK_CURRENT=ssh://atlantis-docker
+local_refused 'remote daemons are refused' DOCKER_CONTEXT=atlantis
+local_refused 'remote daemons are refused' DOCKER_CONTEXT=alias
+local_refused 'remote daemons are refused' DOCKER_CONTEXT=remote
+local_refused 'remote daemons are refused' DOCKER_CONTEXT=missing
+local_refused 'remote daemons are refused' DOCKER_HOST=ssh://atlantis-docker
+local_refused 'remote daemons are refused' DOCKER_HOST=tcp://example:2375
 # Both set: refused either way round, whichever one points at Atlantis.
-local_refused 'both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=tcp://example:2375 DOCKER_CONTEXT=atlantis
-local_refused 'both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=ssh://atlantis-docker DOCKER_CONTEXT=local
+local_refused 'Both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=tcp://example:2375 DOCKER_CONTEXT=atlantis
+local_refused 'Both DOCKER_HOST and DOCKER_CONTEXT' DOCKER_HOST=ssh://atlantis-docker DOCKER_CONTEXT=local
 # Positive controls: a local daemon gets past the guard to the daemon check.
 local_doctor DOCKER_CONTEXT=local || true
-grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local context'; }
+grep -q '|--host unix:///var/run/docker.sock info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local context'; }
 local_doctor DOCKER_HOST=unix:///var/run/docker.sock || true
-grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local DOCKER_HOST'; }
-# TCP on loopback is local; a lookalike host name is not.
-for h in tcp://localhost:2375 tcp://127.0.0.1:2375 'tcp://[::1]:2375'; do
-  local_doctor DOCKER_HOST="$h" || true
-  grep -q '|info' "$CALLS" || { cat "$TMP/out" >&2; fail "bin/doctor refused loopback $h"; }
+grep -q '|--host unix:///var/run/docker.sock info' "$CALLS" || { cat "$TMP/out" >&2; fail 'bin/doctor refused a local DOCKER_HOST'; }
+# Lifecycle commands require a Unix socket, so doctor may not suggest
+# loopback TCP or named pipes are a supported preflight target.
+for h in tcp://localhost:2375 tcp://127.0.0.1:2375 'tcp://[::1]:2375' npipe:////./pipe/docker_engine; do
+  local_refused 'remote daemons are refused' DOCKER_HOST="$h"
 done
-local_refused 'daemon is not local' DOCKER_HOST=tcp://localhost.example:2375
-local_refused 'daemon is not local' DOCKER_HOST=tcp://127.0.0.1.example:2375
+local_doctor DOCKER_HOST=ssh://atlantis-docker DOCKER_CONTEXT=alias HOWDY_CI_DOCKER_CONTEXT=local || true
+grep -q '|--host unix:///var/run/docker.sock info' "$CALLS" || fail 'bin/doctor ignored explicit local override'
+# The complete root preflight uses the same pinned target for every Docker
+# query, even with a conflicting remote environment and saved context.
+local_doctor DOCKER_HOST=ssh://atlantis-docker DOCKER_CONTEXT=alias \
+  HOWDY_CI_DOCKER_CONTEXT=local COMPOSE_FILE=compose.yml || { cat "$TMP/out" >&2; fail 'pinned local doctor failed'; }
+for args in info 'compose -f compose.yml version' 'compose -f compose.yml config --services' 'compose -f compose.yml ps --status running --quiet'; do
+  grep -Fq -- "|--host unix:///var/run/docker.sock $args" "$CALLS" || fail "local doctor did not pin: $args"
+done
+if grep -Eq '\|(info|compose)( |$)' "$CALLS"; then fail 'local doctor used an unpinned daemon'; fi
+
+local_refused 'remote daemons are refused' DOCKER_HOST=tcp://localhost.example:2375
+local_refused 'remote daemons are refused' DOCKER_HOST=tcp://127.0.0.1.example:2375
 # Userinfo hides the real destination, which Docker connects to.
-local_refused 'daemon is not local' DOCKER_HOST=tcp://localhost:SYNTHPASS@build.example:2375
-local_refused 'daemon is not local' DOCKER_HOST=tcp://SYNTHUSER:SYNTHPASS@127.0.0.1:2375
-local_refused 'daemon is not local' DOCKER_HOST=tcp://127.0.0.1:2375@build.example:2375
-local_refused 'daemon is not local' 'DOCKER_HOST=tcp://[::1]:2375/x@build.example'
+local_refused 'remote daemons are refused' DOCKER_HOST=tcp://localhost:SYNTHPASS@build.example:2375
+local_refused 'remote daemons are refused' DOCKER_HOST=tcp://SYNTHUSER:SYNTHPASS@127.0.0.1:2375
+local_refused 'remote daemons are refused' DOCKER_HOST=tcp://127.0.0.1:2375@build.example:2375
+local_refused 'remote daemons are refused' 'DOCKER_HOST=tcp://[::1]:2375/x@build.example'
 
 # The Compose plugin must understand the overlay's !override (v2.24.4+) before
 # any operation, down included; an unreadable version is refused too.

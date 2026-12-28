@@ -15,14 +15,19 @@ open http://howdy.localhost
 The page will open with a list of endpoints of the currently supported languages, each clickable to demonstrate NGINX' reverse proxy functionality.
 
 The root lifecycle commands (`bin/build`, `bin/up`, `bin/down`, and `bin/logs`,
-including start/stop/restart aliases) use only a local Unix Docker socket.
-They resolve the saved Docker context (or the explicit
-`HOWDY_CI_DOCKER_CONTEXT` override) and refuse non-Unix targets before daemon
-operations. Ambient Docker host/context and Buildx overrides are not used;
-builds use disposable local builder state and do not load Compose dotenv files
-that could change build routing. This is protection against accidental
-remote use, not an access boundary. For example, select a known local context
-with `HOWDY_CI_DOCKER_CONTEXT=default bin/up`.
+including start/stop/restart aliases) and `bin/doctor` use only a local Unix
+Docker socket. Explicit `HOWDY_CI_DOCKER_CONTEXT` takes priority; otherwise
+a single ambient `DOCKER_HOST` or `DOCKER_CONTEXT` is honored only when it
+resolves to a local Unix socket. Without either, the saved context is used.
+Ambiguous or non-Unix targets are refused before daemon operations.
+Builds use disposable local builder state; logs and teardown do not depend on
+allocating that state. Compose dotenv loading is disabled to prevent hidden
+build routing. If a dotenv file may have selected your existing project's
+name, export the intended `COMPOSE_PROJECT_NAME` explicitly (not a guessed
+default) before running any lifecycle command. For example, select a known
+local context and project with
+`HOWDY_CI_DOCKER_CONTEXT=default COMPOSE_PROJECT_NAME=howdy-world bin/up`.
+This is protection against accidental remote use, not an access boundary.
 
 ### Use Atlantis instead of local Docker
 
@@ -51,7 +56,7 @@ UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes
 - that nginx container is the one publishing the port;
 - `http://atlantis.local:<port>/`, sent to the SSH route's host, serves the Howdy World dashboard, with the transfer completing.
 
-Each check needs its command to succeed as well as its output to match. curl runs with `-q`, so no curl config file can redirect the request. A 2xx from some other workload on that port fails the check. The dashboard is recognised by its page title, a light marker that it is Howdy World, not proof of which revision is running. The HTTP check is sent to the `atlantis-docker` SSH route's configured host name, which doctor reads with `ssh -G`. That evaluates your SSH config (including any `Match exec`) without connecting to the host. The check goes there with curl's `--connect-to`, keeping `atlantis.local` as the name, so an unrelated host answering for `atlantis.local` can't pass it. This binds the check to the configured name, not to an authenticated SSH peer or IP address: if DNS for that name changes, the check follows it. doctor fails on a route whose jump host or proxy command is anything other than `none`, checking each record on its own. A rejected endpoint is never printed, because it could carry a password. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` works out which daemon Docker would use and refuses anything that isn't local, Atlantis included: a Unix socket, a named pipe, or TCP on loopback (`localhost`, `127.0.0.1` or `[::1]`). It also refuses when both `DOCKER_HOST` and `DOCKER_CONTEXT` are set.
+Each check needs its command to succeed as well as its output to match. curl runs with `-q`, so no curl config file can redirect the request. A 2xx from some other workload on that port fails the check. The dashboard is recognised by its page title, a light marker that it is Howdy World, not proof of which revision is running. The HTTP check is sent to the `atlantis-docker` SSH route's configured host name, which doctor reads with `ssh -G`. That evaluates your SSH config (including any `Match exec`) without connecting to the host. The check goes there with curl's `--connect-to`, keeping `atlantis.local` as the name, so an unrelated host answering for `atlantis.local` can't pass it. This binds the check to the configured name, not to an authenticated SSH peer or IP address: if DNS for that name changes, the check follows it. doctor fails on a route whose jump host or proxy command is anything other than `none`, checking each record on its own. A rejected endpoint is never printed, because it could carry a password. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` uses the same selection and explicit-project rules as the local lifecycle commands; non-Unix sockets, including loopback TCP and named pipes, are not a supported lifecycle target.
 
 Rather than typing Atlantis's address, add a DNS CNAME such as `howdy.<lan-domain>` that points at Atlantis, then open:
 

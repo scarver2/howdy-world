@@ -19,6 +19,7 @@ require_node() {
 local_compose() {
   require_command docker
   local endpoint
-  endpoint="$(ci_local_docker_endpoint)" || abort "Select a local Unix Docker context using HOWDY_CI_DOCKER_CONTEXT; remote daemons are refused."
+  require_explicit_compose_project "${2:-compose.yml}"
+  endpoint="$(local_lifecycle_docker_endpoint)" || abort "Select a local Unix Docker context using HOWDY_CI_DOCKER_CONTEXT; remote daemons are refused."
   ci_local_docker "$endpoint" compose "$@"
 }

@@ -29,22 +29,31 @@ case "$*" in
   'context inspect '*)
     case "$3" in
       local) printf '%s\n' 'unix:///tmp/docker.sock' ;;
+      alternate) printf '%s\n' 'unix:///tmp/alternate.sock' ;;
       atlantis) printf '%s\n' 'ssh://atlantis-docker' ;;
       tcp) printf '%s\n' 'tcp://example:2375' ;;
       *) exit 1 ;;
     esac ;;
-  '--host unix:///tmp/docker.sock '*)
+  '--host unix:///tmp/docker.sock '*|'--host unix:///tmp/alternate.sock '*)
     if [[ -z "${BUILDX_CONFIG:-}" ]]; then
       case "$*" in
         '--host unix:///tmp/docker.sock image inspect '*)
           exit "${MOCK_IMAGE_EXIT:-0}" ;;
         '--host unix:///tmp/docker.sock run --pull never '*)
-          [[ "$*" == *' nginx -t' ]] || exit 15
+          [[ "$*" == *' nginx -t'* ]] || exit 15
           if [[ "${MOCK_NGINX_EXIT:-0}" != 0 ]]; then
             echo '[emerg] 1#1: invalid fixture config' >&2
             exit "$MOCK_NGINX_EXIT"
           fi
           exit 0 ;;
+        *' compose -f '*)
+          [[ -z "${TMPDIR+x}" && "${COMPOSE_BAKE:-}" == false && "${COMPOSE_DISABLE_ENV_FILE:-}" == 1 && -z "${COMPOSE_ENV_FILES:-}${BUILDX_BAKE_FILE:-}${BUILDX_BAKE_FILE_SEPARATOR:-}" ]] || exit 17
+          case "$*" in
+            *' config --services') printf '%s\n' javascript-node infrastructure_proxy_nginx dashboard ;;
+            *' down '*|*' down'|*' logs '*|*' logs'|*' ps '*|*' version') ;;
+            *) exit 14 ;;
+          esac
+          exit "${MOCK_DOCKER_EXIT:-0}" ;;
         *) exit 14 ;;
       esac
     fi
@@ -146,6 +155,16 @@ TMPDIR="$TMP/no-such-directory" contract_run
 grep -Fq 'configuration is valid' "$TMP/info"
 grep -Fq -- '--host unix:///tmp/docker.sock image inspect nginx:test' "$CALLS"
 grep -Fq -- '--host unix:///tmp/docker.sock run --pull never --rm --network none' "$CALLS"
+# Reject pull flags before the image, not literal container command args.
+count="$(wc -l < "$CALLS")"
+if ci_local_docker_probe "$endpoint" run --rm --pull always nginx:test nginx -t; then
+  echo 'Accepted pull override' >&2; exit 1
+fi
+if ci_local_docker_probe "$endpoint" run --rm --pull=always nginx:test nginx -t; then
+  echo 'Accepted equals-form pull override' >&2; exit 1
+fi
+[[ "$(wc -l < "$CALLS")" == "$count" ]]
+ci_local_docker_probe "$endpoint" run --rm --network none nginx:test nginx -t --pull=always
 # A genuinely absent image remains a skip, and nginx failure is reported.
 : > "$CALLS"
 : > "$TMP/info"
@@ -165,7 +184,7 @@ if grep -Eq -- '(^--host|^run |^image )' "$CALLS"; then
 fi
 # Pin root fixtures against caller overrides; the mock uses these exact
 # Compose and log arguments. Do not change the caller shell environment.
-export COMPOSE_FILE=compose.yml TAIL_LINES=200
+export COMPOSE_FILE=compose.yml TAIL_LINES=200 COMPOSE_PROJECT_NAME=howdy-local-fixture
 # Actual root entrypoints must not take the ordinary compose path when a
 # remote context is selected. Aliases and restart inherit the same guard.
 for context in atlantis tcp missing; do
@@ -182,7 +201,7 @@ for context in atlantis tcp missing; do
 done
 : > "$CALLS"
 unset HOWDY_CI_DOCKER_CONTEXT
-if out="$(MOCK_CONTEXT=atlantis "$ROOT/bin/up" 2>&1)"; then
+if out="$(env -u DOCKER_HOST -u DOCKER_CONTEXT MOCK_CONTEXT=atlantis "$ROOT/bin/up" 2>&1)"; then
   echo 'Root up accepted saved remote context' >&2; exit 1
 fi
 [[ "$out" == *'remote daemons are refused'* ]]
@@ -198,15 +217,45 @@ for expected in 'up -d' 'down --remove-orphans' 'logs --tail=200' 'config --serv
   grep -Fxq -- "--host unix:///tmp/docker.sock compose -f compose.yml $expected" "$CALLS"
 done
 if grep -Eq '^compose |^--host (ssh|tcp):' "$CALLS"; then exit 1; fi
+# Honor the intended alternate local daemon instead of silently using the
+# saved one, while refusing remote or ambiguous ambient selections.
+: > "$CALLS"
+env -u DOCKER_HOST DOCKER_CONTEXT=alternate "$ROOT/bin/down" >/dev/null
+env -u DOCKER_CONTEXT DOCKER_HOST=unix:///tmp/alternate.sock "$ROOT/bin/logs" >/dev/null
+grep -Fxq -- '--host unix:///tmp/alternate.sock compose -f compose.yml down --remove-orphans' "$CALLS"
+grep -Fxq -- '--host unix:///tmp/alternate.sock compose -f compose.yml logs --tail=200' "$CALLS"
+if grep -Fq -- '--host unix:///tmp/docker.sock' "$CALLS"; then
+  echo 'Lifecycle used the saved daemon instead of the explicit local one' >&2; exit 1
+fi
+: > "$CALLS"
+if env -u DOCKER_HOST DOCKER_CONTEXT=atlantis "$ROOT/bin/down" >/dev/null 2>&1 ||
+   env -u DOCKER_CONTEXT DOCKER_HOST=ssh://atlantis-docker "$ROOT/bin/down" >/dev/null 2>&1 ||
+   DOCKER_CONTEXT=alternate DOCKER_HOST=unix:///tmp/docker.sock "$ROOT/bin/down" >/dev/null 2>&1; then
+  echo 'Accepted a remote or ambiguous ambient target' >&2; exit 1
+fi
+if grep -Fq -- '--host ' "$CALLS"; then exit 1; fi
+# An explicitly exported project name is required when any implicit dotenv
+# selection may have supplied it. Do not parse or source that file.
+: > "$CALLS"
+if out="$(env -u COMPOSE_PROJECT_NAME HOWDY_CI_DOCKER_CONTEXT=local "$ROOT/bin/down" 2>&1)"; then
+  echo 'Accepted ambiguous project from COMPOSE_ENV_FILES' >&2; exit 1
+fi
+[[ "$out" == *'COMPOSE_PROJECT_NAME explicitly'* && ! -s "$CALLS" ]]
+mkdir -p "$TMP/dotenv"
+printf 'COMPOSE_PROJECT_NAME=other\n' > "$TMP/dotenv/.env"
+if (cd "$TMP/dotenv"; unset COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES; require_explicit_compose_project compose.yml); then
+  echo 'Accepted ambiguous project from .env' >&2; exit 1
+fi
+(cd "$TMP/dotenv"; require_explicit_compose_project compose.yml)
 # Teardown and logs must still reach local Docker if TMPDIR is invalid;
-# the fallback must retain isolated builder state and clean it on exit.
+# these non-building operations require no builder state.
 : > "$CALLS"
 before="$(wc -l < "$BUILDER_CONFIGS")"
 for entry in down logs; do
   HOWDY_CI_DOCKER_CONTEXT=local TMPDIR="$TMP/no-such-directory" \
     MOCK_REQUIRE_DEFAULT_TMPDIR=1 "$ROOT/bin/$entry" >/dev/null
 done
-[[ "$(wc -l < "$BUILDER_CONFIGS")" == "$((before + 2))" ]]
+[[ "$(wc -l < "$BUILDER_CONFIGS")" == "$before" ]]
 while IFS= read -r path; do [[ ! -e "$path" ]]; done < "$BUILDER_CONFIGS"
 [[ -f "$INHERITED_BUILDER_CONFIG/selected-remote" ]]
 grep -Fxq -- '--host unix:///tmp/docker.sock compose -f compose.yml down --remove-orphans' "$CALLS"
@@ -222,10 +271,17 @@ MOCK
 chmod +x "$TMP/failed-temp/mktemp"
 : > "$CALLS"
 if out="$(PATH="$TMP/failed-temp:$PATH" TMPDIR="$TMP/no-such-directory" \
-  ci_local_docker "$endpoint" compose -f compose.yml down 2>&1)"; then
+  ci_local_docker "$endpoint" compose -f compose.yml build 2>&1)"; then
   echo 'Accepted failed temporary state allocation' >&2; exit 1
 fi
 [[ "$out" == *'Unable to create disposable Buildx state.'* ]]
 [[ "$(wc -l < "$CALLS")" == 2 ]]
 [[ "$(sort -u "$CALLS")" == 'mktemp failure' ]]
+# Recovery still reaches Docker when both temp allocations would fail.
+: > "$CALLS"
+PATH="$TMP/failed-temp:$PATH" TMPDIR="$TMP/no-such-directory" HOWDY_CI_DOCKER_CONTEXT=local "$ROOT/bin/down" >/dev/null
+PATH="$TMP/failed-temp:$PATH" TMPDIR="$TMP/no-such-directory" HOWDY_CI_DOCKER_CONTEXT=local "$ROOT/bin/logs" >/dev/null
+if grep -Fq 'mktemp failure' "$CALLS"; then exit 1; fi
+grep -Fxq -- '--host unix:///tmp/docker.sock compose -f compose.yml down --remove-orphans' "$CALLS"
+grep -Fxq -- '--host unix:///tmp/docker.sock compose -f compose.yml logs --tail=200' "$CALLS"
 echo "PASS  local Docker and root lifecycle targeting (mock CLI)"

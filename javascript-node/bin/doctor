@@ -8,7 +8,8 @@ banner
 require_node
 printf "Node.js %s and npm %s are available.\n" "$(node --version)" "$(npm --version)"
 if command -v docker >/dev/null 2>&1; then
-  ci_local_docker_endpoint >/dev/null || abort "Docker is not configured for a local Unix context."
+  require_explicit_compose_project compose.yml
+  local_lifecycle_docker_endpoint >/dev/null || abort "Docker is not configured for a local Unix context."
 else
   echo "Docker is unavailable; native checks can run, container checks cannot."
 fi

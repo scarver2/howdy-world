@@ -135,13 +135,26 @@ jobs:
           mkdir -p "$RUNNER_TEMP/howdy-tools" "$RUNNER_TEMP/howdy-node-bench"
           GOBIN="$RUNNER_TEMP/howdy-tools" go install github.com/rakyll/hey@v0.1.5
           git archive HEAD bin javascript-node | tar -x -C "$RUNNER_TEMP/howdy-node-bench"
+          # Require each query to succeed and return nonempty provenance
+          # before tee/printf can mask its exit status.
+          tested_commit="$(git rev-parse HEAD)"
+          runner_arch="$(uname -m)"
+          image_id="$(docker compose -p howdy-node-root images -q javascript-node)"
+          node_version="$(docker compose -p howdy-node-root exec -T javascript-node node --version)"
+          go_version="$(go version)"
+          for value in "$PR_HEAD_SHA" "$tested_commit" "$runner_arch" "$image_id" "$node_version" "$go_version"; do
+            if [[ -z "$value" || "$value" == *$'\n'* || ! "$value" =~ [^[:space:]] ]]; then
+              echo 'Missing or ambiguous benchmark provenance' >&2
+              exit 1
+            fi
+          done
           {
             printf 'PR head: %s\n' "$PR_HEAD_SHA"
-            printf 'Tested commit: %s\n' "$(git rev-parse HEAD)"
-            printf 'Runner architecture: %s\n' "$(uname -m)"
-            printf 'Image ID: %s\n' "$(docker compose -p howdy-node-root images -q javascript-node)"
-            printf 'Node.js: %s\n' "$(docker compose -p howdy-node-root exec -T javascript-node node --version)"
-            printf 'hey: v0.1.5 (%s)\n' "$(go version)"
+            printf 'Tested commit: %s\n' "$tested_commit"
+            printf 'Runner architecture: %s\n' "$runner_arch"
+            printf 'Image ID: %s\n' "$image_id"
+            printf 'Node.js: %s\n' "$node_version"
+            printf 'hey: v0.1.5 (%s)\n' "$go_version"
             PATH="$RUNNER_TEMP/howdy-tools:$PATH" BASE_URL=http://127.0.0.1 CONCURRENCY=20 DURATION=5s REQUESTS=0 \
               "$RUNNER_TEMP/howdy-node-bench/bin/benchmark"
           } | tee "$RUNNER_TEMP/benchmark.txt"
@@ -173,7 +186,8 @@ jobs:
           TAIL_LINES=1 bin/logs
           bin/down
           unset TMPDIR
-          test -z "$(docker --context default ps -aq --filter label=com.docker.compose.project=howdy-node-root)"
+          remaining="$(docker --context default ps -aq --filter label=com.docker.compose.project=howdy-node-root)"
+          test -z "$remaining"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
