@@ -2064,6 +2064,12 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def test_new_body_hold_after_backup_refuses_before_unstack(self):
         self.exercise(104, "squash", before_unstack_drift="body_hold")
 
+    def test_initial_review_revoked_after_backup_refuses_before_unstack(self):
+        self.exercise(104, "squash", before_unstack_drift="initial_review")
+
+    def test_initial_check_failure_after_backup_refuses_before_unstack(self):
+        self.exercise(101, "merge", before_unstack_drift="initial_checks")
+
     def test_changed_context_check_drift_after_backup_refuses_before_unstack(self):
         self.exercise(104, "squash", before_unstack_drift="fresh_checks")
 
@@ -2120,6 +2126,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     self.interrupt_relink = interrupt_relink
                     self.trunk_protected = False
                     self.check_started = "2026-12-26T12:30:00Z"
+                    self.review_revoked = False
+                    self.check_failed = False
                     self.extra_inventory = []
                     self.held = set()
                     self.body_held = set()
@@ -2131,11 +2139,11 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     return {"number": number, "headRefName": p["branch"], "headRefOid": head,
                             "baseRefName": p["base"], "baseRefOid": base_sha,
                             "state": p["state"], "isDraft": False, "isCrossRepository": False,
-                            "reviewDecision": "APPROVED" if unchanged else "REVIEW_REQUIRED",
+                            "reviewDecision": "APPROVED" if unchanged and not (number == selected and self.review_revoked) else "REVIEW_REQUIRED",
                             "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
                             "labels": [{"name": "hold"}] if number in self.held else [], "author": fixture_user("author"),
                             "title": "", "body": "**Merge hold: no live publication.**" if number in self.body_held else "",
-                            "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED" if unchanged else "QUEUED", "conclusion": "SUCCESS" if unchanged else "",
+                            "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED" if unchanged else "QUEUED", "conclusion": ("FAILURE" if number == selected and self.check_failed else "SUCCESS") if unchanged else "",
                                                    "startedAt": self.check_started,
                                                    "completedAt": "2026-12-26T12:30:00Z"}],
                             "mergeCommit": {"oid": p["merge"]} if "merge" in p else None}
@@ -2264,6 +2272,10 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             host.body_held.add(105)
                         elif before_unstack_drift == "fresh_checks":
                             host.check_started = "2026-12-26T11:59:59Z"
+                        elif before_unstack_drift == "initial_review":
+                            host.review_revoked = True
+                        elif before_unstack_drift == "initial_checks":
+                            host.check_failed = True
                         else:
                             host.held.add(105)
                         return refs
@@ -2303,7 +2315,12 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                                for n, p in branches.items()})
                     return
                 if interrupt_before_merge:
-                    with patch.object(adapter, "revalidate", side_effect=stack.Refusal("Simulated gate drift")):
+                    revalidate = adapter.revalidate
+                    def gate_drift_after_dissolution(number, plan):
+                        if not host.members:
+                            raise stack.Refusal("Simulated gate drift")
+                        return revalidate(number, plan)
+                    with patch.object(adapter, "revalidate", side_effect=gate_drift_after_dissolution):
                         with self.assertRaises(stack.Refusal):
                             stack.run_transaction(plan, adapter, root / "receipt.json",
                                                   authorized=True, repair_authorized=True)

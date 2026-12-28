@@ -2143,9 +2143,9 @@ class SingleExtractionAdapter:
         self._check_policy(plan)
         self._check_survivor_holds(plan)
         # Backups and other reads can outlast a check or review refresh.
-        # Revalidate before even dissolving grouping in a later stage.
-        if plan.get("fresh_context_since") is not None:
-            self.revalidate(self.selected["number"], plan)
+        # Revalidate every selected stage before even dissolving grouping,
+        # with the freshness boundary applied additionally when present.
+        self.revalidate(self.selected["number"], plan)
         if self.native["number"] is not None:
             require_publication_fence(self.fence, self.repository)
             unstack_native(self.repository, self.native, authorized=True, run=self.run, fence=self.fence)
