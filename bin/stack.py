@@ -1032,22 +1032,36 @@ def body_has_hold(body):
     return False
 
 
+def validate_hold_metadata(remote):
+    """Never infer an absent or malformed hold field to mean no hold."""
+    labels = remote.get("labels")
+    if (not isinstance(remote.get("title"), str)
+            or not isinstance(labels, list)
+            or any(not isinstance(label, dict)
+                   or not isinstance(label.get("name"), str)
+                   or not label["name"].strip() for label in labels)
+            or type(remote.get("body_hold")) is not bool):
+        raise Refusal("Incomplete PR hold metadata; unable to establish hold state")
+
+
 def capture_body_hold(remote):
     """Retain only the hold decision, never raw PR prose in plans or receipts."""
     body = remote.pop("body", None)
     if not isinstance(body, str):
         raise Refusal("Unable to establish PR body hold state")
     remote["body_hold"] = body_has_hold(body)
+    validate_hold_metadata(remote)
     return remote
 
 
 def has_hold(remote):
+    validate_hold_metadata(remote)
     labels = {label["name"].casefold().replace("_", "-").replace(" ", "-")
-              for label in remote.get("labels") or []}
-    title = (remote.get("title") or "").casefold()
+              for label in remote["labels"]}
+    title = remote["title"].casefold()
     words = title.replace("-", " ").replace("_", " ")
     # A leading "HOLD:" or "[held]" is a marker; "Hold the scroll position" is not.
-    return (remote.get("body_hold") is True
+    return (remote["body_hold"] is True
             or bool(labels & {"hold", "held", "on-hold", "do-not-merge", "blocked", "merge-hold"})
             or "do not merge" in words
             or re.search(r"\bon hold\b", words) is not None

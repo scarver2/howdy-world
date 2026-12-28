@@ -24,6 +24,10 @@ def fixture_user(login):
 
 
 def fixture_review_evidence(remote):
+    # Explicit no-hold metadata for synthetic, already-projected PR snapshots.
+    remote.setdefault("title", "")
+    remote.setdefault("labels", [])
+    remote.setdefault("body_hold", False)
     reviews = remote.get("reviews", [])
     remote["reviews"] = [
         dict(review, node_id=f"fixture-review-{review['id']}",
@@ -830,7 +834,7 @@ class SnapshotTests(unittest.TestCase):
         self.stack["branches"][4]["remote"]["title"] = "Review canary (do not merge)"
         held = stack.validate_snapshot(self.stack, repository, [104], inventory)
         self.assertIn("held survivor", held["refusals"][0])
-        del self.stack["branches"][4]["remote"]["title"]
+        self.stack["branches"][4]["remote"]["title"] = ""
         with self.assertRaises(stack.Refusal):
             stack.validate_snapshot(self.stack, repository, [104],
                                     inventory + [inventory_entry(999, "outside", "feature/104")])
@@ -1208,12 +1212,12 @@ class NativeStackTests(unittest.TestCase):
 
     def test_hold_markers(self):
         for label in ("on-hold", "On Hold", "on_hold", "hold", "held", "blocked", "do not merge", "merge-hold"):
-            self.assertTrue(stack.has_hold({"labels": [{"name": label}], "title": "Add endpoint"}), label)
+            self.assertTrue(stack.has_hold({"labels": [{"name": label}], "title": "Add endpoint", "body_hold": False}), label)
         for title in ("HOLD: wait for owner", "[HOLD] Add endpoint", "[held] Add endpoint", "Hold - wait",
                       "HOLD", "Add endpoint (on hold)", "On-hold: add endpoint", "chore: canary (do not merge)"):
-            self.assertTrue(stack.has_hold({"labels": [], "title": title}), title)
-        for title in ("Hold the scroll position", "Raise the threshold: 5", "Add household endpoint", "", None):
-            self.assertFalse(stack.has_hold({"labels": [{"name": "ruby"}], "title": title}), title)
+            self.assertTrue(stack.has_hold({"labels": [], "title": title, "body_hold": False}), title)
+        for title in ("Hold the scroll position", "Raise the threshold: 5", "Add household endpoint", ""):
+            self.assertFalse(stack.has_hold({"labels": [{"name": "ruby"}], "title": title, "body_hold": False}), title)
 
     def test_explicit_body_markers_are_detected_and_redacted(self):
         for body in ("**Merge hold: live publication safety is not qualified.**",
@@ -1229,12 +1233,28 @@ class NativeStackTests(unittest.TestCase):
                      "Hold the scroll position", "> HOLD: cited text",
                      "```text\nHOLD: example\n```", "    HOLD: code", ""):
             with self.subTest(body=body):
-                remote = stack.capture_body_hold({"body": body})
+                remote = stack.capture_body_hold({"body": body, "labels": [], "title": "Add endpoint"})
                 self.assertFalse(stack.has_hold(remote))
                 self.assertNotIn("body", remote)
         for remote in ({}, {"body": None}, {"body": []}):
             with self.assertRaisesRegex(stack.Refusal, "body hold state"):
                 stack.capture_body_hold(remote)
+
+    def test_hold_metadata_is_not_inferred_from_omitted_or_malformed_fields(self):
+        complete = {"title": "Add endpoint", "labels": [], "body_hold": False}
+        self.assertFalse(stack.has_hold(complete))
+        for field, invalid in (("title", None), ("labels", None), ("labels", ""),
+                               ("labels", [{}]), ("labels", [{"name": None}]),
+                               ("body_hold", None), ("body_hold", "false"), ("body_hold", 0)):
+            with self.subTest(field=field, invalid=invalid):
+                with self.assertRaises(stack.Refusal):
+                    stack.has_hold(dict(complete, **{field: invalid}))
+        for field in complete:
+            with self.subTest(missing=field):
+                incomplete = dict(complete)
+                incomplete.pop(field)
+                with self.assertRaises(stack.Refusal):
+                    stack.has_hold(incomplete)
 
     def test_code_fences_do_not_hide_a_visible_body_hold(self):
         for body, held in (("```cmd``` is new\n\n**Merge hold:** wait", True),
@@ -1259,7 +1279,7 @@ class NativeStackTests(unittest.TestCase):
                      "Hold.", "HELD!",
                      "> [!WARNING]\n> Do not merge", "> [!CAUTION]\n> **Merge hold:** wait"):
             with self.subTest(body=body):
-                remote = stack.capture_body_hold({"body": body})
+                remote = stack.capture_body_hold({"body": body, "labels": [], "title": "Add endpoint"})
                 self.assertTrue(stack.has_hold(remote))
                 self.assertNotIn("body", remote)
 
@@ -1901,6 +1921,36 @@ class GuardedMergeTests(unittest.TestCase):
                 self.commit_actors, self.commit_committer = actors, committer
                 with self.assertRaisesRegex(stack.Refusal, "noncontributor approval|unresolved contributor"):
                     self.merge()
+                self.assertEqual(self.writes, [])
+
+    def test_guarded_merge_refuses_omitted_or_null_hold_metadata(self):
+        for field in ("labels", "title"):
+            for missing in (True, False):
+                with self.subTest(field=field, missing=missing):
+                    self.remote = self.captured.copy()
+                    if missing:
+                        self.remote.pop(field)
+                    else:
+                        self.remote[field] = None
+                    with self.assertRaises(stack.Refusal):
+                        self.merge()
+                    self.assertEqual(self.writes, [])
+
+    def test_final_identity_read_refuses_omitted_hold_metadata_after_green_gate(self):
+        original = self.fake
+        for field in ("labels", "title"):
+            self.pr_reads = 0
+            with self.subTest(field=field):
+                def incomplete_final_read(*args):
+                    result = original(*args)
+                    if args[:3] == ("gh", "pr", "view") and self.pr_reads > 1:
+                        incomplete = json.loads(result)
+                        incomplete.pop(field)
+                        return json.dumps(incomplete)
+                    return result
+                with patch.object(self, "fake", side_effect=incomplete_final_read):
+                    with self.assertRaises(stack.Refusal):
+                        self.merge()
                 self.assertEqual(self.writes, [])
 
     def test_remote_read_retains_boolean_hold_not_body(self):
@@ -2858,7 +2908,8 @@ class StagedSelectionTests(unittest.TestCase):
         def selected_remote(child):
             return next(p for p in child["plan"]["remote_snapshot"]
                         if p["number"] == child["plan"]["selected"][0])
-        for field in ("reviewSnapshot", "checkSnapshot", "contributorSnapshot"):
+        for field in ("reviewSnapshot", "checkSnapshot", "contributorSnapshot",
+                      "labels", "title", "body_hold"):
             with self.subTest(field=field):
                 self.setUp()
                 self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path:

@@ -18,6 +18,7 @@ HTML
 
 WEBrick::HTTPServer.new(Port: PORT).tap { |srv|
   srv.mount_proc('/') do |request, response|
+    response['content-type'] = 'text/html; charset=utf-8'
     response.body = WEBPAGE
   end
 }.start
