@@ -295,6 +295,30 @@ def confirmed_merge_journal(events, number):
     return events[merges[0]]["sha"], stamps, repairs[0]
 
 
+def validate_recorded_merge_gate(plan, selected, events):
+    """Revalidate the durable final gate, not just the earlier preflight projection."""
+    number = selected["number"]
+    intents = [i for i, e in enumerate(events) if e["event"] == "merge_intent"]
+    gates = [i for i, e in enumerate(events) if e["event"] == "merge_gate"]
+    merges = [i for i, e in enumerate(events) if e["event"] == "merged"]
+    if (len(intents) != 1 or len(gates) != 1 or len(merges) != 1
+            or not intents[0] < gates[0] < merges[0]):
+        raise Refusal("Receipt lacks a unique final merge gate before confirmation")
+    event = events[gates[0]]
+    evidence = event.get("evidence")
+    freshness = plan.get("fresh_context_since")
+    if (type(event.get("number")) is not int or event["number"] != number
+            or "fresh_context_since" not in event or event["fresh_context_since"] != freshness
+            or not isinstance(evidence, dict) or evidence.get("repository") != plan["repository"]):
+        raise Refusal("Recorded final merge gate differs from the authorized context")
+    validate_pr_identity(evidence, number, selected["headRefName"], selected["headRefOid"],
+                         selected["baseRefName"], selected["baseRefOid"], require_ready=True)
+    validate_stage_gate(selected, selected, freshness)
+    validate_stage_gate(evidence, selected, freshness)
+    validate_gate_times(selected, events[intents[0]]["at"])
+    validate_gate_times(evidence, event["at"])
+
+
 def completed_stage_context(plan, stage, result, expected, stack_number, fresh_since=None):
     """Check terminal child evidence before advancing any parent checkpoint."""
     number = stage["number"]
@@ -319,6 +343,7 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
         require_fresh_context(selected, fresh_since)
     events = result["events"]
     merge_sha, stamps, repairs_index = confirmed_merge_journal(events, number)
+    validate_recorded_merge_gate(actual_plan, selected, events)
     verification = result["verification"]
     sha = verification.get("merge_sha")
     terminal = [i for i, e in enumerate(events) if e["event"] in {"verified", "recovery_verified"}]
@@ -847,7 +872,9 @@ def recovery_plan(receipt, receipt_path=None):
     if can_relink:
         try:
             confirmed_merge_journal(events, merged[0])
-        except Refusal:
+            selected = next(pr for pr in plan["remote_snapshot"] if pr["number"] == merged[0])
+            validate_recorded_merge_gate(plan, selected, events)
+        except (Refusal, KeyError, TypeError, StopIteration):
             can_relink = False
     commands = []
     evidence = []
@@ -1202,6 +1229,28 @@ def require_fresh_context(remote, boundary):
         if (check.get("__typename") != "CheckRun"
                 or not strictly_after(started, boundary) or not at_or_after(completed, started)):
             raise Refusal("Fresh checks must start and complete after stage context changed")
+
+
+def validate_gate_times(remote, observed_at):
+    """Successful recorded evidence must already have existed at its observed gate."""
+    cutoff = review_time(observed_at)
+    if cutoff is None:
+        raise Refusal("Merge gate timestamp is missing or invalid")
+    for review in remote["reviews"]:
+        submitted = review.get("submitted_at")
+        if review["state"] == "PENDING" and submitted is None:
+            continue
+        stamp = review_time(submitted)
+        if stamp is None or stamp > cutoff:
+            raise Refusal("Review timestamp is not proven at or before the merge gate")
+    for check in remote["statusCheckRollup"]:
+        started = review_time(check.get("startedAt"))
+        if check["__typename"] == "CheckRun":
+            completed = review_time(check.get("completedAt"))
+            if started is None or completed is None or not started <= completed <= cutoff:
+                raise CheckFailure("Check timing is not proven completed before the merge gate")
+        elif started is None or started > cutoff:
+            raise CheckFailure("Status publication is not proven at or before the merge gate")
 
 
 def validate_stage_gate(remote, captured, fresh_since=None):
@@ -2062,7 +2111,7 @@ def validate_pr_identity(remote, number, branch, head, base, base_sha, require_r
 
 
 def guarded_merge(repository, captured, method, authorized=False, run=command, fence=None, trunk=None,
-                  fresh_since=None):
+                  fresh_since=None, record_gate=None):
     """Merge one approved head after fresh identity, queue, rules and review checks."""
     if not authorized:
         raise Refusal("Explicit merge authorization required")
@@ -2093,6 +2142,13 @@ def guarded_merge(repository, captured, method, authorized=False, run=command, f
                          captured["baseRefName"], captured["baseRefOid"], require_ready=True)
     require_named_refs(repository, [(captured["headRefName"], captured["headRefOid"]),
                                     (captured["baseRefName"], captured["baseRefOid"])], run=run)
+    require_publication_fence(fence, repository)
+    if not callable(record_gate):
+        raise Refusal("Durable final merge gate recorder required")
+    validate_gate_times(remote, datetime.now(timezone.utc).isoformat())
+    record_gate(remote)
+    # Receipt persistence may fail or the publication fence may expire. In
+    # either case no merge request may be issued from this admission attempt.
     require_publication_fence(fence, repository)
     response = json.loads(run("gh", "api", "--method", "PUT",
                               f"repos/{repository}/pulls/{number}/merge",
@@ -2284,9 +2340,12 @@ class SingleExtractionAdapter:
         for remote in plan["remote_snapshot"]:
             if stack_memberships(self.repository, remote["number"], run=self.run):
                 raise Refusal("Stack member regrouped before merge")
+        def record_gate(evidence):
+            self.record("merge_gate", number=number, fresh_context_since=plan.get("fresh_context_since"),
+                        evidence=evidence)
         result = guarded_merge(self.repository, self.selected, plan["merge_method"],
                                authorized=True, run=self.run, fence=self.fence, trunk=plan["default_branch"],
-                               fresh_since=plan.get("fresh_context_since"))
+                               fresh_since=plan.get("fresh_context_since"), record_gate=record_gate)
         self.merge_sha = result["sha"]
         return result
 
@@ -2539,7 +2598,9 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
     check_origin(repository_path, repository)
     original = {p["number"]: p for p in plan["remote_snapshot"]}
     selected = original[plan["selected"][0]]
-    merge_sha, _, _ = confirmed_merge_journal(receipt.get("events", []), selected["number"])
+    events = receipt.get("events", [])
+    merge_sha, _, _ = confirmed_merge_journal(events, selected["number"])
+    validate_recorded_merge_gate(plan, selected, events)
     def verify_selection():
         verify_published_selection(repository, selected, merge_sha, run=run)
     verify_selection()

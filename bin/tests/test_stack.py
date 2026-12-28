@@ -1744,7 +1744,8 @@ class GuardedMergeTests(unittest.TestCase):
                        "baseRefOid": "b" * 40, "isDraft": False, "state": "OPEN",
                        "isCrossRepository": False, "reviewDecision": "APPROVED",
                        "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
-                       "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                       "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS",
+                                               "startedAt": "2026-12-26T12:15:00Z", "completedAt": "2026-12-26T12:30:00Z"}],
                        "author": fixture_user("author"), "labels": [], "title": "", "body": ""}
         self.captured = dict(self.remote)
         self.settings = {"nameWithOwner": "example/repo", "deleteBranchOnMerge": False,
@@ -1801,10 +1802,55 @@ class GuardedMergeTests(unittest.TestCase):
             return json.dumps(self.response)
         raise AssertionError("Unexpected command")
 
-    def merge(self, authorized=True, fresh_since=None):
+    def merge(self, authorized=True, fresh_since=None, record_gate=lambda evidence: None):
         return stack.guarded_merge("example/repo", self.captured, "squash",
                                    authorized=authorized, run=self.fake, fence=self.fence,
-                                   fresh_since=fresh_since)
+                                   fresh_since=fresh_since, record_gate=record_gate)
+
+    def test_final_gate_must_be_recorded_before_merge_and_fence_rechecked(self):
+        with self.assertRaisesRegex(stack.Refusal, "recorder required"):
+            self.merge(record_gate=None)
+        self.assertEqual(self.writes, [])
+        def failing(evidence):
+            self.assertEqual(self.writes, [])
+            self.assertEqual(evidence["headRefOid"], self.captured["headRefOid"])
+            raise OSError("receipt write failure")
+        with self.assertRaises(OSError):
+            self.merge(record_gate=failing)
+        self.assertEqual(self.writes, [])
+        def expired(evidence):
+            self.fence.held = False
+        with self.assertRaisesRegex(stack.Refusal, "publication fence"):
+            self.merge(record_gate=expired)
+        self.assertEqual(self.writes, [])
+        self.fence.held = True
+        records = []
+        def persisted(evidence):
+            self.assertFalse(self.writes)
+            records.append(evidence)
+        self.merge(record_gate=persisted)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(self.writes), 1)
+        stack.validate_merge_gate(records[0], self.captured["headRefOid"], self.captured["baseRefOid"])
+
+    def test_final_merge_refuses_impossible_observation_times_before_write(self):
+        for field in ("review", "check_start", "check_complete", "reversed_check", "missing_check"):
+            with self.subTest(field=field):
+                self.setUp()
+                check = self.remote["statusCheckRollup"][0]
+                if field == "review":
+                    self.review["submitted_at"] = "2099-01-01T00:00:00Z"
+                elif field == "check_start":
+                    check.update(startedAt="2099-01-01T00:00:00Z", completedAt="2099-01-01T00:00:01Z")
+                elif field == "check_complete":
+                    check["completedAt"] = "2099-01-01T00:00:00Z"
+                elif field == "reversed_check":
+                    check.update(startedAt="2026-12-26T12:30:00Z", completedAt="2026-12-26T12:29:00Z")
+                else:
+                    check["completedAt"] = None
+                with self.assertRaises(stack.Refusal):
+                    self.merge()
+                self.assertEqual(self.writes, [])
 
     def test_final_merge_refuses_incomplete_review_even_with_green_gate(self):
         self.independent_review_page = review_page(self.remote, [review_node(self.review)], total=2)
@@ -2194,6 +2240,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
 
     def test_postmerge_recovery_refuses_reversed_journal_timestamp(self):
         self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="reversed_timestamp")
+
+    def test_postmerge_recovery_refuses_missing_durable_final_merge_gate(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="missing_gate")
 
     def test_restore_original_group_after_premerge_interruption(self):
         self.exercise(104, "squash", interrupt_before_merge=True)
@@ -2687,13 +2736,16 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                         elif postmerge_recovery_drift == "missing_repair_event":
                             interrupted["events"] = [e for e in interrupted["events"] if e["event"] != "repairs_complete"]
                             stack.save_receipt(path, interrupted)
+                        elif postmerge_recovery_drift == "missing_gate":
+                            interrupted["events"] = [e for e in interrupted["events"] if e["event"] != "merge_gate"]
+                            stack.save_receipt(path, interrupted)
                         elif postmerge_recovery_drift == "reversed_timestamp":
                             intent = next(e for e in interrupted["events"] if e["event"] == "merge_intent")
                             intent["at"] = "2099-01-01T00:00:00Z"
                             stack.save_receipt(path, interrupted)
                         else:
                             self.fail("Unknown recovery fixture drift")
-                        if postmerge_recovery_drift in {"missing_repair_event", "reversed_timestamp"}:
+                        if postmerge_recovery_drift in {"missing_repair_event", "reversed_timestamp", "missing_gate"}:
                             self.assertFalse(stack.recovery_plan(interrupted, path)["recovery_candidates"])
                         before_writes = list(host.writes)
                         before_receipt = path.read_bytes()
@@ -2917,13 +2969,19 @@ class StagedSelectionTests(unittest.TestCase):
                 base_sha = head
             self.stack_number += 1
             self.fresh = fresh
+            intent_at = "2026-12-24T22:00:00Z" if number == 101 else "2026-12-24T22:00:03Z"
+            complete_at = "2026-12-24T22:00:01Z" if number == 101 else "2026-12-24T22:00:04Z"
+            verified_at = terminal_at if number == 101 else complete_at
             result = {"schema_version": 1, "state": "complete", "merged": [number], "pending": [],
-                      "plan": stage, "completed_at": "2026-12-24T22:00:01+00:00",
-                      "events": [{"event": "merge_intent", "number": number, "at": "2026-12-24T22:00:00Z"},
+                      "plan": stage, "completed_at": complete_at,
+                      "events": [{"event": "merge_intent", "number": number, "at": intent_at},
+                                 {"event": "merge_gate", "number": number, "at": intent_at,
+                                  "fresh_context_since": stage.get("fresh_context_since"),
+                                  "evidence": json.loads(json.dumps(selected_snapshot))},
                                  {"event": "merged", "number": number, "sha": "a" * 40,
-                                  "at": "2026-12-24T22:00:00Z"},
-                                 {"event": "repairs_complete", "at": "2026-12-24T22:00:00Z"},
-                                 {"event": "verified", "at": terminal_at}],
+                                  "at": intent_at},
+                                 {"event": "repairs_complete", "at": intent_at},
+                                 {"event": "verified", "at": verified_at}],
                       "repair_result": patch_proofs,
                       "relink_result": {"relinked": True, "stack_number": self.stack_number},
                       "verification": {"selected": [number], "merge_sha": "a" * 40,
@@ -3072,14 +3130,49 @@ class StagedSelectionTests(unittest.TestCase):
 
     def test_completed_child_rejects_impossible_journal_chronology(self):
         mutations = {
-            "merge intent after merge": lambda c: c["events"].insert(1, c["events"].pop(0)),
+            "merge intent after merge": lambda c: c["events"].insert(2, c["events"].pop(0)),
             "late merge intent timestamp": lambda c: c["events"][0].update(at="2026-12-24T22:00:00.1Z"),
-            "late repair timestamp": lambda c: c["events"][2].update(at="2026-12-24T22:00:01.5Z"),
-            "missing repair timestamp": lambda c: c["events"][2].pop("at"),
-            "naive repair timestamp": lambda c: c["events"][2].update(at="2026-12-24T22:00:00"),
+            "late repair timestamp": lambda c: c["events"][3].update(at="2026-12-24T22:00:01.5Z"),
+            "missing repair timestamp": lambda c: c["events"][3].pop("at"),
+            "naive repair timestamp": lambda c: c["events"][3].update(at="2026-12-24T22:00:00"),
             "duplicate terminal verification": lambda c: c["events"].append(dict(c["events"][-1])),
             "completion before recorded relink": lambda c: c["events"].insert(
-                3, {"event": "relinked", "at": "2026-12-24T22:00:01.5Z"}),
+                4, {"event": "relinked", "at": "2026-12-24T22:00:01.5Z"}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path: mutate(child))
+
+    def test_completed_child_requires_exact_recorded_final_gate(self):
+        def event(child):
+            return next(e for e in child["events"] if e["event"] == "merge_gate")
+        def future_review(child):
+            gate = event(child)["evidence"]
+            gate["reviews"][0]["submitted_at"] = "2099-01-01T00:00:00Z"
+            fixture_review_evidence(gate)
+        def future_check(child):
+            gate = event(child)["evidence"]
+            gate["statusCheckRollup"][0]["completedAt"] = "2099-01-01T00:00:00Z"
+            fixture_check_evidence(gate)
+        def future_preflight_review(child):
+            selected = child["plan"]["remote_snapshot"][0]
+            selected["reviews"][0]["submitted_at"] = "2099-01-01T00:00:00Z"
+            fixture_review_evidence(selected)
+        mutations = {
+            "missing gate": lambda c: c["events"].pop(1),
+            "duplicate gate": lambda c: c["events"].insert(1, dict(event(c))),
+            "gate after confirmed merge": lambda c: c["events"].insert(2, c["events"].pop(1)),
+            "wrong gate number": lambda c: event(c).update(number=999),
+            "wrong repository": lambda c: event(c)["evidence"].update(repository="other/repo"),
+            "wrong SHA": lambda c: event(c)["evidence"].update(headRefOid="f" * 40),
+            "missing check evidence": lambda c: event(c)["evidence"].pop("checkSnapshot"),
+            "missing review evidence": lambda c: event(c)["evidence"].pop("reviewSnapshot"),
+            "missing freshness boundary": lambda c: event(c).pop("fresh_context_since"),
+            "wrong freshness boundary": lambda c: event(c).update(fresh_context_since="2026-12-24T21:00:00Z"),
+            "future approval": future_review,
+            "future check": future_check,
+            "future preflight approval": future_preflight_review,
         }
         for name, mutate in mutations.items():
             with self.subTest(name=name):
@@ -3166,8 +3259,8 @@ class StagedSelectionTests(unittest.TestCase):
             "malformed matching digest": lambda child: child["repair_result"][0].update(before="garbage", after="garbage"),
             "unknown proof algorithm": lambda child: child["repair_result"][0].update(proof="unknown"),
             "false parent exception": lambda child: child["repair_result"][0].update(kind="parent receives selected patch"),
-            "missing repair event": lambda child: child["events"].pop(2),
-            "misordered repair event": lambda child: child["events"].insert(0, child["events"].pop(2)),
+            "missing repair event": lambda child: child["events"].pop(3),
+            "misordered repair event": lambda child: child["events"].insert(0, child["events"].pop(3)),
         }
         for name, mutate in mutations.items():
             with self.subTest(name=name):
@@ -3188,7 +3281,7 @@ class StagedSelectionTests(unittest.TestCase):
             "duplicate identity": lambda parent, child, path: child["plan"]["remote_snapshot"].append(
                 child["plan"]["remote_snapshot"][0]),
             "missing terminal event": lambda parent, child, path: child["events"].pop(),
-            "unconfirmed merge": lambda parent, child, path: child["events"].pop(1),
+            "unconfirmed merge": lambda parent, child, path: child["events"].pop(2),
             "wrong merge sha": lambda parent, child, path: child["verification"].update(merge_sha="f" * 40),
             "wrong target tip": lambda parent, child, path: child["verification"]["survivors"][0].update(base="f" * 40),
             "invalid survivor chain": lambda parent, child, path: child["verification"]["survivors"][1].update(base="f" * 40),
