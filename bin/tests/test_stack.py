@@ -1851,6 +1851,25 @@ class GuardedMergeTests(unittest.TestCase):
         self.assertTrue(self.merge(fresh_since=boundary)["merged"])
         self.assertEqual(len(self.writes), 1)
 
+    def test_final_merge_requires_strictly_later_review_and_check_start(self):
+        boundary = "2026-12-26T12:00:00Z"
+        equal = "2026-12-26T06:00:00-06:00"
+        later = "2026-12-26T12:30:00Z"
+        for field in ("review", "check"):
+            with self.subTest(field=field):
+                self.setUp()
+                self.review["submitted_at"] = equal if field == "review" else later
+                self.remote["statusCheckRollup"] = [{
+                    "__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "startedAt": equal if field == "check" else later, "completedAt": later}]
+                with self.assertRaisesRegex(stack.Refusal, "Fresh"):
+                    self.merge(fresh_since=boundary)
+                self.assertEqual(self.writes, [])
+                self.review["submitted_at"] = later
+                self.remote["statusCheckRollup"][0]["startedAt"] = later
+                self.assertTrue(self.merge(fresh_since=boundary)["merged"])
+                self.assertEqual(len(self.writes), 1)
+
     def test_missing_fence_and_final_base_drift_refuse(self):
         self.fence.held = False
         with self.assertRaisesRegex(stack.Refusal, "publication fence"):
@@ -2172,6 +2191,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
 
     def test_postmerge_recovery_refuses_missing_completed_repair_event(self):
         self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="missing_repair_event")
+
+    def test_postmerge_recovery_refuses_reversed_journal_timestamp(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="reversed_timestamp")
 
     def test_restore_original_group_after_premerge_interruption(self):
         self.exercise(104, "squash", interrupt_before_merge=True)
@@ -2665,8 +2687,14 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                         elif postmerge_recovery_drift == "missing_repair_event":
                             interrupted["events"] = [e for e in interrupted["events"] if e["event"] != "repairs_complete"]
                             stack.save_receipt(path, interrupted)
+                        elif postmerge_recovery_drift == "reversed_timestamp":
+                            intent = next(e for e in interrupted["events"] if e["event"] == "merge_intent")
+                            intent["at"] = "2099-01-01T00:00:00Z"
+                            stack.save_receipt(path, interrupted)
                         else:
                             self.fail("Unknown recovery fixture drift")
+                        if postmerge_recovery_drift in {"missing_repair_event", "reversed_timestamp"}:
+                            self.assertFalse(stack.recovery_plan(interrupted, path)["recovery_candidates"])
                         before_writes = list(host.writes)
                         before_receipt = path.read_bytes()
                         with self.assertRaises(stack.Refusal):
@@ -2847,7 +2875,8 @@ class StagedSelectionTests(unittest.TestCase):
         self.assertEqual([s["configured_base"] for s in only["stages"]], ["feature/101", "feature/103"])
         self.assertEqual([e["number"] for e in only["stages"][-1]["after"]], [101, 103])
 
-    def exercise(self, fresh, interrupt_idle=False, interrupt_child=None, corrupt=None):
+    def exercise(self, fresh, interrupt_idle=False, interrupt_child=None, corrupt=None,
+                 terminal_at="2026-12-24T22:00:01Z"):
         import json
         from unittest.mock import patch
         root_plan = self.make_plan([101, 102], self.rows)
@@ -2865,7 +2894,7 @@ class StagedSelectionTests(unittest.TestCase):
             nonlocal current_rows, interrupt_child
             number = stage["selected"][0]
             if number == 102:
-                self.assertEqual(stage["fresh_context_since"], "2026-12-24T22:00:01+00:00")
+                self.assertEqual(stage["fresh_context_since"], stack.review_time(terminal_at).isoformat())
             else:
                 self.assertNotIn("fresh_context_since", stage)
             self.calls.append(number)
@@ -2894,7 +2923,7 @@ class StagedSelectionTests(unittest.TestCase):
                                  {"event": "merged", "number": number, "sha": "a" * 40,
                                   "at": "2026-12-24T22:00:00Z"},
                                  {"event": "repairs_complete", "at": "2026-12-24T22:00:00Z"},
-                                 {"event": "verified", "at": "2026-12-24T22:00:01Z"}],
+                                 {"event": "verified", "at": terminal_at}],
                       "repair_result": patch_proofs,
                       "relink_result": {"relinked": True, "stack_number": self.stack_number},
                       "verification": {"selected": [number], "merge_sha": "a" * 40,
@@ -3033,6 +3062,29 @@ class StagedSelectionTests(unittest.TestCase):
 
     def test_reconciled_child_does_not_make_next_stage_checks_fresh(self):
         self.exercise(False, interrupt_child=101)
+
+    def test_next_stage_uses_durable_terminal_verification_time_not_earlier_completed_at(self):
+        for interrupt_child in (None, 101):
+            with self.subTest(interrupt_child=interrupt_child):
+                self.setUp()
+                self.exercise(True, interrupt_child=interrupt_child,
+                              terminal_at="2026-12-24T22:00:01.999999Z")
+
+    def test_completed_child_rejects_impossible_journal_chronology(self):
+        mutations = {
+            "merge intent after merge": lambda c: c["events"].insert(1, c["events"].pop(0)),
+            "late merge intent timestamp": lambda c: c["events"][0].update(at="2026-12-24T22:00:00.1Z"),
+            "late repair timestamp": lambda c: c["events"][2].update(at="2026-12-24T22:00:01.5Z"),
+            "missing repair timestamp": lambda c: c["events"][2].pop("at"),
+            "naive repair timestamp": lambda c: c["events"][2].update(at="2026-12-24T22:00:00"),
+            "duplicate terminal verification": lambda c: c["events"].append(dict(c["events"][-1])),
+            "completion before recorded relink": lambda c: c["events"].insert(
+                3, {"event": "relinked", "at": "2026-12-24T22:00:01.5Z"}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path: mutate(child))
 
     def test_completed_second_stage_receipt_must_preserve_freshness_boundary_and_evidence(self):
         def stale_check(parent, child, path):

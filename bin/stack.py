@@ -274,6 +274,27 @@ def validate_completed_patch_evidence(stage, result, expected, updated, merge_sh
                 raise Refusal("Completed stage rewrote a survivor with unchanged base")
 
 
+def confirmed_merge_journal(events, number):
+    """Establish a unique, chronological merge and completed-repair journal."""
+    if (not isinstance(events, list) or not events
+            or any(not isinstance(event, dict) or not isinstance(event.get("event"), str)
+                   for event in events)):
+        raise Refusal("Malformed transaction journal")
+    stamps = [review_time(event.get("at")) for event in events]
+    if any(stamp is None for stamp in stamps) or any(a > b for a, b in zip(stamps, stamps[1:])):
+        raise Refusal("Transaction journal lacks chronological timezone-aware events")
+    intents = [i for i, e in enumerate(events) if e["event"] == "merge_intent"]
+    merges = [i for i, e in enumerate(events) if e["event"] == "merged"]
+    repairs = [i for i, e in enumerate(events) if e["event"] == "repairs_complete"]
+    if (len(intents) != 1 or len(merges) != 1 or len(repairs) != 1
+            or not intents[0] < merges[0] < repairs[0]
+            or any(type(events[i].get("number")) is not int or events[i]["number"] != number
+                   for i in (intents[0], merges[0]))
+            or not full_sha(events[merges[0]].get("sha"))):
+        raise Refusal("Receipt lacks a unique confirmed merge and completed repairs")
+    return events[merges[0]]["sha"], stamps, repairs[0]
+
+
 def completed_stage_context(plan, stage, result, expected, stack_number, fresh_since=None):
     """Check terminal child evidence before advancing any parent checkpoint."""
     number = stage["number"]
@@ -297,21 +318,19 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
     else:
         require_fresh_context(selected, fresh_since)
     events = result["events"]
-    intents = [e.get("number") for e in events if e.get("event") == "merge_intent"]
-    merges = [e for e in events if e.get("event") == "merged"]
-    repair_indexes = [i for i, e in enumerate(events) if e.get("event") == "repairs_complete"]
+    merge_sha, stamps, repairs_index = confirmed_merge_journal(events, number)
     verification = result["verification"]
     sha = verification.get("merge_sha")
-    if (not events or events[-1].get("event") not in {"verified", "recovery_verified"}
-            or intents != [number] or len(merges) != 1 or merges[0].get("number") != number
-            or len(repair_indexes) != 1 or not events.index(merges[0]) < repair_indexes[0] < len(events) - 1
-            or not full_sha(sha) or merges[0].get("sha") != sha
-            or verification.get("selected") != [number]):
+    terminal = [i for i, e in enumerate(events) if e["event"] in {"verified", "recovery_verified"}]
+    if (terminal != [len(events) - 1] or repairs_index >= terminal[0]
+            or sha != merge_sha or verification.get("selected") != [number]):
         raise Refusal("Completed stage lacks unique terminal merge verification")
-    stamp = datetime.fromisoformat(result["completed_at"].replace("Z", "+00:00"))
-    if (stamp.tzinfo is None or not at_or_after(result["completed_at"], merges[0].get("at"))
-            or not at_or_after(events[-1].get("at"), result["completed_at"])):
+    completed = review_time(result.get("completed_at"))
+    if completed is None or not stamps[-2] <= completed <= stamps[-1]:
         raise Refusal("Completed stage lacks a consistent time boundary for fresh checks")
+    # The terminal verification event is sampled after completed_at by the
+    # ordinary writer. A check/review in that gap is not proven fresh.
+    boundary = stamps[-1].astimezone(timezone.utc).isoformat()
     updated = verified_context(stage, result)
     validate_completed_patch_evidence(stage, result, expected, updated, sha)
     # The selected merge must be reflected in the configured target's resulting
@@ -343,7 +362,7 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
                               or type(next_stack) is not int or next_stack < 1)
             or len(updated) <= 1 and (relink.get("relinked") is not False or next_stack is not None)):
         raise Refusal("Completed stage lacks verified final grouping")
-    return updated, next_stack
+    return updated, next_stack, boundary
 
 
 def staged_resume_checkpoint(plan, stages, receipt_path, observed_receipt=None):
@@ -407,12 +426,12 @@ def staged_resume_checkpoint(plan, stages, receipt_path, observed_receipt=None):
         try:
             with stage_path.open(encoding="utf-8") as stream:
                 result = json.load(stream)
-            updated, stack_number = completed_stage_context(plan, stage, result, expected, stack_number, fresh_since.get(number))
+            updated, stack_number, boundary = completed_stage_context(plan, stage, result, expected, stack_number, fresh_since.get(number))
         except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
             raise Refusal("Invalid completed stage journal; inspect before resuming") from exc
         for n, context in updated.items():
             if expected[n] != context:
-                fresh_since[n] = result["completed_at"]
+                fresh_since[n] = boundary
         expected = updated
         if orphan:
             # Copy only terminal, validated child evidence; never execute or
@@ -497,13 +516,13 @@ def run_staged_transaction(plan, capture_stage, adapter_factory, receipt_path,
                                      authorized=True, repair_authorized=repair_authorized)
             if result["merged"] != [number] or result["state"] != "complete":
                 raise Refusal("Stage did not complete exactly the selected merge")
-            updated, next_stack = completed_stage_context(plan, stage, result, expected, stack_number, fresh_since.get(number))
+            updated, next_stack, boundary = completed_stage_context(plan, stage, result, expected, stack_number, fresh_since.get(number))
             receipt["merged"].append(number)
             receipt["pending"].remove(number)
             checkpoint["state"] = "complete"
             for n, context in updated.items():
                 if expected[n] != context:
-                    fresh_since[n] = result["completed_at"]
+                    fresh_since[n] = boundary
             expected = updated
             stack_number = next_stack
             checkpoint["verified_survivors"] = result["verification"]["survivors"]
@@ -825,6 +844,11 @@ def recovery_plan(receipt, receipt_path=None):
     can_relink = (receipt.get("state") == "interrupted" and merged == plan.get("selected")
                   and bool(merged) and len(repair_results) == len(plan.get("after", []))
                   and all(p.get("verified") for p in repair_results))
+    if can_relink:
+        try:
+            confirmed_merge_journal(events, merged[0])
+        except Refusal:
+            can_relink = False
     commands = []
     evidence = []
     unknown = []
@@ -1154,17 +1178,19 @@ def validate_merge_gate(remote, expected_head, expected_base):
 
 
 def at_or_after(value, boundary):
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")) >= datetime.fromisoformat(
-            boundary.replace("Z", "+00:00"))
-    except (AttributeError, TypeError, ValueError):
-        return False
+    observed, cutoff = review_time(value), review_time(boundary)
+    return observed is not None and cutoff is not None and observed >= cutoff
+
+
+def strictly_after(value, boundary):
+    observed, cutoff = review_time(value), review_time(boundary)
+    return observed is not None and cutoff is not None and observed > cutoff
 
 
 def require_fresh_context(remote, boundary):
     """Require newly completed checks and approval after a changed base/head context."""
     validate_merge_gate(remote, remote["headRefOid"], remote["baseRefOid"])
-    reviews = [r for r in remote.get("reviews", []) if at_or_after(r.get("submitted_at"), boundary)]
+    reviews = [r for r in remote.get("reviews", []) if strictly_after(r.get("submitted_at"), boundary)]
     if not latest_exact_approval(reviews, remote.get("author"),
                                  remote["headRefOid"], contributor_identities(remote)):
         raise Refusal("Fresh independent noncontributor approval required after stage context changed")
@@ -1174,7 +1200,7 @@ def require_fresh_context(remote, boundary):
         # publication timestamp and cannot prove when its underlying job began.
         started, completed = check.get("startedAt"), check.get("completedAt")
         if (check.get("__typename") != "CheckRun"
-                or not at_or_after(started, boundary) or not at_or_after(completed, started)):
+                or not strictly_after(started, boundary) or not at_or_after(completed, started)):
             raise Refusal("Fresh checks must start and complete after stage context changed")
 
 
@@ -2513,16 +2539,7 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
     check_origin(repository_path, repository)
     original = {p["number"]: p for p in plan["remote_snapshot"]}
     selected = original[plan["selected"][0]]
-    events = receipt.get("events", [])
-    intents = [i for i, e in enumerate(events) if e.get("event") == "merge_intent"]
-    merges = [i for i, e in enumerate(events) if e.get("event") == "merged"]
-    repairs = [i for i, e in enumerate(events) if e.get("event") == "repairs_complete"]
-    if (len(intents) != 1 or len(merges) != 1 or len(repairs) != 1
-            or not intents[0] < merges[0] < repairs[0]
-            or events[intents[0]].get("number") != selected["number"]
-            or events[merges[0]].get("number") != selected["number"]):
-        raise Refusal("Receipt lacks a unique confirmed merge and completed repairs")
-    merge_sha = events[merges[0]].get("sha")
+    merge_sha, _, _ = confirmed_merge_journal(receipt.get("events", []), selected["number"])
     def verify_selection():
         verify_published_selection(repository, selected, merge_sha, run=run)
     verify_selection()
