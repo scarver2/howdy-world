@@ -2667,6 +2667,19 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                       "stages": [{"number": selected, "state": "executing", "receipt": str(child_path)}]}
             stack.save_receipt(parent_path, parent, create=True)
             expected_writes = list(host.writes)
+            if selected == 104 and merge_method == "squash" and not interrupt_relink:
+                valid_child = child_path.read_bytes()
+                damaged_child = json.loads(valid_child)
+                parent_proof = next(p for p in damaged_child["repair_result"]
+                                    if p["branch"] == f"feature/{selected - 1}")
+                self.assertEqual(parent_proof["kind"], "parent receives selected patch")
+                parent_proof.pop("kind")
+                stack.save_receipt(child_path, damaged_child)
+                rejected = stack.recovery_plan(parent, parent_path)
+                self.assertEqual(rejected["parent_checkpoint_reconciliation"], [])
+                self.assertFalse(any("--resume" in cmd for cmd in rejected["recovery_candidates"]))
+                self.assertEqual(host.writes, expected_writes)
+                child_path.write_bytes(valid_child)
             report = stack.recovery_plan(parent, parent_path)
             self.assertEqual(report["parent_checkpoint_reconciliation"], [selected])
             self.assertTrue(any("--resume" in cmd for cmd in report["recovery_candidates"]))
@@ -2798,6 +2811,7 @@ class StagedSelectionTests(unittest.TestCase):
             current_rows = stage["after"]
             base_sha = "a" * 40
             verified = []
+            patch_proofs = []
             selected_snapshot = next(p for p in stage["remote_snapshot"] if p["number"] == number)
             verified_refs = {selected_snapshot["headRefName"]: selected_snapshot["headRefOid"],
                              selected_snapshot["baseRefName"]: base_sha}
@@ -2807,6 +2821,9 @@ class StagedSelectionTests(unittest.TestCase):
                 verified.append({"number": entry["number"], "head": head, "base": base_sha,
                                  "queue": {"mergeQueueEntry": None, "autoMergeRequest": None}})
                 verified_refs.update({entry["branch"]: head, entry["base"]: base_sha})
+                patch_proofs.append({**entry, "head": head, "base_sha": base_sha, "verified": True,
+                                     "proof": "exact-tree-delta-sha256-v1",
+                                     "before": "1" * 64, "after": "1" * 64})
                 base_sha = head
             self.stack_number += 1
             self.fresh = fresh
@@ -2815,7 +2832,9 @@ class StagedSelectionTests(unittest.TestCase):
                       "events": [{"event": "merge_intent", "number": number, "at": "2026-12-24T22:00:00Z"},
                                  {"event": "merged", "number": number, "sha": "a" * 40,
                                   "at": "2026-12-24T22:00:00Z"},
+                                 {"event": "repairs_complete", "at": "2026-12-24T22:00:00Z"},
                                  {"event": "verified", "at": "2026-12-24T22:00:01Z"}],
+                      "repair_result": patch_proofs,
                       "relink_result": {"relinked": True, "stack_number": self.stack_number},
                       "verification": {"selected": [number], "merge_sha": "a" * 40,
                                        "survivors": verified, "branch_ref_verification": verified_refs}}
@@ -2998,6 +3017,51 @@ class StagedSelectionTests(unittest.TestCase):
             with self.subTest(number=number):
                 self.setUp()
                 self.exercise(True, interrupt_child=number, corrupt=change_actor)
+
+    def test_completed_patch_evidence_refuses_unrelated_rewrite_and_requires_explicit_empty_result(self):
+        entry = {"number": 101, "branch": "feature/101", "base": "main"}
+        stage = {"after": [entry], "configured_base": "feature/103"}
+        expected = {101: ("feature/101", "main", "1" * 40, "0" * 40)}
+        proof = {**entry, "head": "1" * 40, "base_sha": "0" * 40, "verified": True,
+                 "proof": "exact-tree-delta-sha256-v1", "before": "a" * 64, "after": "a" * 64}
+        result = {"repair_result": [proof]}
+        stack.validate_completed_patch_evidence(stage, result, expected, expected, "f" * 40)
+        changed = {101: ("feature/101", "main", "2" * 40, "0" * 40)}
+        proof["head"] = "2" * 40
+        with self.assertRaisesRegex(stack.Refusal, "unchanged base"):
+            stack.validate_completed_patch_evidence(stage, result, expected, changed, "f" * 40)
+        empty = {"after": [], "configured_base": "main"}
+        stack.validate_completed_patch_evidence(empty, {"repair_result": []}, {}, {}, "f" * 40)
+        with self.assertRaises(stack.Refusal):
+            stack.validate_completed_patch_evidence(empty, {}, {}, {}, "f" * 40)
+
+    def test_completed_child_requires_ordered_exact_survivor_patch_evidence(self):
+        mutations = {
+            "missing repair result": lambda child: child.pop("repair_result"),
+            "missing survivor": lambda child: child["repair_result"].pop(),
+            "reordered survivors": lambda child: child["repair_result"].reverse(),
+            "duplicate survivor": lambda child: child["repair_result"].append(child["repair_result"][0]),
+            "missing verified flag": lambda child: child["repair_result"][0].pop("verified"),
+            "false proof": lambda child: child["repair_result"][0].update(verified=False),
+            "numeric proof": lambda child: child["repair_result"][0].update(verified=1),
+            "wrong head": lambda child: child["repair_result"][0].update(head="f" * 40),
+            "wrong base SHA": lambda child: child["repair_result"][0].update(base_sha="f" * 40),
+            "wrong branch": lambda child: child["repair_result"][0].update(branch="other"),
+            "wrong configured base": lambda child: child["repair_result"][0].update(base="other"),
+            "missing digest": lambda child: child["repair_result"][0].pop("after"),
+            "mismatched digest": lambda child: child["repair_result"][0].update(after="f" * 64),
+            "malformed matching digest": lambda child: child["repair_result"][0].update(before="garbage", after="garbage"),
+            "unknown proof algorithm": lambda child: child["repair_result"][0].update(proof="unknown"),
+            "false parent exception": lambda child: child["repair_result"][0].update(kind="parent receives selected patch"),
+            "missing repair event": lambda child: child["events"].pop(2),
+            "misordered repair event": lambda child: child["events"].insert(0, child["events"].pop(2)),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.exercise(True, interrupt_child=101, corrupt=lambda parent, child, path: mutate(child))
+        self.setUp()
+        self.exercise(True, interrupt_child=102, corrupt=lambda parent, child, path: child.pop("repair_result"))
 
     def test_invalid_child_or_parent_checkpoint_never_authorizes_resume(self):
         mutations = {

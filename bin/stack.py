@@ -240,6 +240,40 @@ def full_sha(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
+def validate_completed_patch_evidence(stage, result, expected, updated, merge_sha):
+    """Require the recorded patch proof for each exact surviving context.
+
+    A saved digest is consistency evidence, not authentication of a journal.
+    Actual tree deltas are checked by the adapter before publication or relink.
+    """
+    proofs = result.get("repair_result")
+    if not isinstance(proofs, list) or len(proofs) != len(stage["after"]):
+        raise Refusal("Completed stage lacks patch verification for every survivor")
+    target = stage["configured_base"]
+    for entry, proof in zip(stage["after"], proofs):
+        number = entry["number"]
+        branch, base, head, base_sha = updated[number]
+        if (not isinstance(proof, dict) or type(proof.get("number")) is not int
+                or proof.get("number") != number or proof.get("branch") != branch
+                or proof.get("base") != base or proof.get("head") != head
+                or proof.get("base_sha") != base_sha or proof.get("verified") is not True):
+            raise Refusal("Completed stage patch evidence differs from verified survivor context")
+        if branch == target:
+            # The surviving configured parent receives the selected patch, not
+            # a rebase of its original delta. No other survivor gets this exception.
+            if proof.get("kind") != "parent receives selected patch" or head != merge_sha:
+                raise Refusal("Completed stage lacks the verified merged-parent result")
+        else:
+            before, after = proof.get("before"), proof.get("after")
+            if ("kind" in proof or proof.get("proof") != "exact-tree-delta-sha256-v1"
+                    or not isinstance(before, str) or re.fullmatch(r"[0-9a-f]{64}", before) is None
+                    or after != before):
+                raise Refusal("Completed stage lacks matching exact-tree patch digests")
+            # The adapter never rewrites an unrelated branch with an unchanged base.
+            if base_sha == expected[number][3] and head != expected[number][2]:
+                raise Refusal("Completed stage rewrote a survivor with unchanged base")
+
+
 def completed_stage_context(plan, stage, result, expected, stack_number, fresh_since=None):
     """Check terminal child evidence before advancing any parent checkpoint."""
     number = stage["number"]
@@ -265,10 +299,12 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
     events = result["events"]
     intents = [e.get("number") for e in events if e.get("event") == "merge_intent"]
     merges = [e for e in events if e.get("event") == "merged"]
+    repair_indexes = [i for i, e in enumerate(events) if e.get("event") == "repairs_complete"]
     verification = result["verification"]
     sha = verification.get("merge_sha")
     if (not events or events[-1].get("event") not in {"verified", "recovery_verified"}
             or intents != [number] or len(merges) != 1 or merges[0].get("number") != number
+            or len(repair_indexes) != 1 or not events.index(merges[0]) < repair_indexes[0] < len(events) - 1
             or not full_sha(sha) or merges[0].get("sha") != sha
             or verification.get("selected") != [number]):
         raise Refusal("Completed stage lacks unique terminal merge verification")
@@ -277,6 +313,7 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
             or not at_or_after(events[-1].get("at"), result["completed_at"])):
         raise Refusal("Completed stage lacks a consistent time boundary for fresh checks")
     updated = verified_context(stage, result)
+    validate_completed_patch_evidence(stage, result, expected, updated, sha)
     # The selected merge must be reflected in the configured target's resulting
     # ref, even when the target is an interior survivor rather than the trunk.
     target = stage["configured_base"]
