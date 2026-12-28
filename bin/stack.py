@@ -274,6 +274,80 @@ def validate_completed_patch_evidence(stage, result, expected, updated, merge_sh
                 raise Refusal("Completed stage rewrote a survivor with unchanged base")
 
 
+def validate_merge_history_proof(proof, selected, method, merge_sha):
+    """Check the exact-context shape of the recorded first-parent history."""
+    base, head = selected["baseRefOid"], selected["headRefOid"]
+    if (not isinstance(proof, dict) or proof.get("method") != method
+            or proof.get("base") != base or proof.get("head") != head
+            or proof.get("merge") != merge_sha or not full_sha(proof.get("tree"))
+            or not all(full_sha(sha) for sha in (base, head, merge_sha))
+            or merge_sha == base or base == head):
+        raise Refusal("Merge history evidence differs from captured merge context")
+    rows = proof.get("first_parent_history")
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, list) or not row or not all(full_sha(sha) for sha in row)
+                   for row in rows)
+            or rows[0][0] != merge_sha or len({row[0] for row in rows}) != len(rows)
+            or any(row[0] == base for row in rows)):
+        raise Refusal("Merge history lacks a complete first-parent chain")
+    if method == "merge":
+        valid = rows == [[merge_sha, base, head]] and merge_sha != head
+    elif method == "squash":
+        valid = rows == [[merge_sha, base]]
+    elif method == "rebase":
+        # A GitHub rebase is a nonempty linear sequence on the captured base.
+        # The final tree must also match; intermediate commit contents are not
+        # claimed to be individually equivalent by this topology check.
+        valid = all(row == [row[0], following]
+                    for row, following in zip(rows, [r[0] for r in rows[1:]] + [base]))
+    else:
+        valid = False
+    if not valid:
+        raise Refusal("Merged result history does not preserve the captured base and requested merge method")
+
+
+def verify_merge_history(repository_path, selected, method, merge_sha):
+    """Prove real Git tree and merge ancestry, not merely equal snapshots."""
+    base, head = selected["baseRefOid"], selected["headRefOid"]
+    if not all(full_sha(sha) for sha in (base, head, merge_sha)):
+        raise Refusal("Merge history requires exact commit SHAs")
+    tree = git_at(repository_path, "rev-parse", merge_sha + "^{tree}")
+    if tree != git_at(repository_path, "rev-parse", head + "^{tree}"):
+        raise Refusal("Merged result tree differs from the selected head")
+    git_at(repository_path, "merge-base", "--is-ancestor", base, head)
+    # Read only the first-parent delta and its original parents. A same-tree
+    # commit that cut the old target out of history must not be accepted.
+    history = [line.split() for line in git_at(
+        repository_path, "rev-list", "--first-parent", "--parents", base + ".." + merge_sha
+    ).splitlines()]
+    proof = {"method": method, "base": base, "head": head, "merge": merge_sha,
+             "tree": tree, "first_parent_history": history}
+    validate_merge_history_proof(proof, selected, method, merge_sha)
+    # Revision traversal can be affected by local graft/shallow metadata.
+    # Independently compare the parent list with the actual commit headers.
+    # Do not retain author information or commit messages in the journal.
+    for row in history:
+        result = subprocess.run(["git", "--no-replace-objects", "-C", str(repository_path),
+                                 "cat-file", "commit", row[0]], capture_output=True, check=False)
+        if result.returncode:
+            raise Refusal("Cannot inspect original merge history commit object")
+        header = result.stdout.partition(b"\n\n")[0]
+        parents = [line[7:] for line in header.splitlines() if line.startswith(b"parent ")]
+        if parents != [sha.encode("ascii") for sha in row[1:]]:
+            raise Refusal("Merge history traversal differs from original commit parents")
+    return proof
+
+
+def recorded_merge_history(plan, selected, events, merge_sha, repairs_index):
+    verified = [i for i, e in enumerate(events) if e["event"] == "merge_history_verified"]
+    merged = next(i for i, e in enumerate(events) if e["event"] == "merged")
+    if len(verified) != 1 or not merged < verified[0] < repairs_index:
+        raise Refusal("Receipt lacks unique merge history verification before completed repairs")
+    proof = events[verified[0]].get("proof")
+    validate_merge_history_proof(proof, selected, plan["merge_method"], merge_sha)
+    return proof
+
+
 def confirmed_merge_journal(events, number):
     """Establish a unique, chronological merge and completed-repair journal."""
     if (not isinstance(events, list) or not events
@@ -344,6 +418,7 @@ def completed_stage_context(plan, stage, result, expected, stack_number, fresh_s
     events = result["events"]
     merge_sha, stamps, repairs_index = confirmed_merge_journal(events, number)
     validate_recorded_merge_gate(actual_plan, selected, events)
+    recorded_merge_history(actual_plan, selected, events, merge_sha, repairs_index)
     verification = result["verification"]
     sha = verification.get("merge_sha")
     terminal = [i for i, e in enumerate(events) if e["event"] in {"verified", "recovery_verified"}]
@@ -871,9 +946,10 @@ def recovery_plan(receipt, receipt_path=None):
                   and all(p.get("verified") for p in repair_results))
     if can_relink:
         try:
-            confirmed_merge_journal(events, merged[0])
+            merge_sha, _, repairs_index = confirmed_merge_journal(events, merged[0])
             selected = next(pr for pr in plan["remote_snapshot"] if pr["number"] == merged[0])
             validate_recorded_merge_gate(plan, selected, events)
+            recorded_merge_history(plan, selected, events, merge_sha, repairs_index)
         except (Refusal, KeyError, TypeError, StopIteration):
             can_relink = False
     commands = []
@@ -980,6 +1056,14 @@ def exact_tree_delta(base, head, cwd=None):
 
 
 def verify_surviving_patch(old_base, old_head, new_base, new_head, cwd=None):
+    if not all(full_sha(sha) for sha in (old_base, old_head, new_base, new_head)):
+        raise Refusal("Patch comparison requires full commit SHAs")
+    repository = cwd if cwd is not None else Path.cwd()
+    for base, head in ((old_base, old_head), (new_base, new_head)):
+        try:
+            git_at(repository, "merge-base", "--is-ancestor", base, head)
+        except Refusal as exc:
+            raise Refusal("Surviving patch lacks verified base ancestry") from exc
     before = exact_tree_delta(old_base, old_head, cwd)
     after = exact_tree_delta(new_base, new_head, cwd)
     if before != after:
@@ -2357,11 +2441,10 @@ class SingleExtractionAdapter:
             raise Refusal("Explicit repair authorization required")
         parent = old["baseRefName"]
         fetch_exact(self.path, parent, self.merge_sha)
-        # Captured base was an ancestor of the selected head. The merge must have exactly that tree.
-        if git_at(self.path, "rev-parse", self.merge_sha + "^{tree}") != git_at(
-            self.path, "rev-parse", old["headRefOid"] + "^{tree}"
-        ):
-            raise Refusal("Merged result tree differs from the selected head")
+        # Tree equality alone does not prove the captured target's history
+        # survived. Journal the actual merge history before any survivor write.
+        proof = verify_merge_history(self.path, old, plan["merge_method"], self.merge_sha)
+        self.record("merge_history_verified", proof=proof)
         if remote_branch_head(self.path, old["headRefName"]) != old["headRefOid"]:
             raise Refusal("Selected branch changed or was removed")
         heads = {plan["default_branch"]: plan["remote_snapshot"][0]["baseRefOid"]}
@@ -2599,17 +2682,16 @@ def recover_relink(receipt, receipt_path, repository_path, authorized=False, run
     original = {p["number"]: p for p in plan["remote_snapshot"]}
     selected = original[plan["selected"][0]]
     events = receipt.get("events", [])
-    merge_sha, _, _ = confirmed_merge_journal(events, selected["number"])
+    merge_sha, _, repairs_index = confirmed_merge_journal(events, selected["number"])
     validate_recorded_merge_gate(plan, selected, events)
+    saved_history = recorded_merge_history(plan, selected, events, merge_sha, repairs_index)
     def verify_selection():
         verify_published_selection(repository, selected, merge_sha, run=run)
     verify_selection()
     fetch_exact(repository_path, selected["headRefName"], selected["headRefOid"])
     fetch_exact(repository_path, selected["baseRefName"], merge_sha)
-    if git_at(repository_path, "rev-parse", merge_sha + "^{tree}") != git_at(
-        repository_path, "rev-parse", selected["headRefOid"] + "^{tree}"
-    ):
-        raise Refusal("Merged result tree differs from receipt")
+    if verify_merge_history(repository_path, selected, plan["merge_method"], merge_sha) != saved_history:
+        raise Refusal("Recorded merge history differs from recomputed Git evidence")
     survivors = []
     for entry, proof in zip(plan["after"], result):
         if any(proof.get(key) != entry[key] for key in ("number", "branch", "base")):

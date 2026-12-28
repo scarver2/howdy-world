@@ -627,6 +627,43 @@ class ReviewInventoryTests(unittest.TestCase):
 
 
 class PatchTests(unittest.TestCase):
+    def test_merge_history_methods_prove_actual_parents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            git("commit", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            pathlib.Path(directory, "feature").write_text("first")
+            git("add", "feature")
+            git("commit", "-m", "first")
+            first = git("rev-parse", "HEAD")
+            pathlib.Path(directory, "feature").write_text("second")
+            git("commit", "-am", "second")
+            head = git("rev-parse", "HEAD")
+            tree = git("rev-parse", head + "^{tree}")
+            first_tree = git("rev-parse", first + "^{tree}")
+            selected = {"baseRefOid": base, "headRefOid": head}
+            merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
+            squash = git("commit-tree", tree, "-p", base, "-m", "squash")
+            rebased_first = git("commit-tree", first_tree, "-p", base, "-m", "rebased first")
+            rebase = git("commit-tree", tree, "-p", rebased_first, "-m", "rebased second")
+            for method, result, expected in (
+                    ("merge", merge, [[merge, base, head]]),
+                    ("squash", squash, [[squash, base]]),
+                    ("rebase", rebase, [[rebase, rebased_first], [rebased_first, base]])):
+                proof = stack.verify_merge_history(directory, selected, method, result)
+                self.assertEqual(proof["first_parent_history"], expected)
+                self.assertEqual(proof["tree"], tree)
+            reversed_merge = git("commit-tree", tree, "-p", head, "-p", base, "-m", "reversed")
+            for method, result in (("merge", squash), ("merge", reversed_merge),
+                                   ("squash", merge), ("squash", rebase), ("rebase", merge)):
+                with self.subTest(method=method, result=result), self.assertRaises(stack.Refusal):
+                    stack.verify_merge_history(directory, selected, method, result)
+
     def test_rebased_patch_and_changed_patch(self):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
@@ -650,6 +687,28 @@ class PatchTests(unittest.TestCase):
             changed = commit("feature", "changed")
             with self.assertRaises(stack.Refusal):
                 stack.verify_surviving_patch(base, head, new_base, changed, directory)
+
+    def test_same_tree_delta_with_disconnected_head_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            git("commit", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            pathlib.Path(directory, "feature").write_text("feature")
+            git("add", "feature")
+            git("commit", "-m", "feature")
+            head = git("rev-parse", "HEAD")
+            unrelated = git("commit-tree", git("rev-parse", head + "^{tree}"), "-m", "orphan")
+            self.assertEqual(stack.exact_tree_delta(base, head, directory),
+                             stack.exact_tree_delta(base, unrelated, directory))
+            with self.assertRaises(stack.Refusal):
+                stack.verify_surviving_patch(base, head, base, unrelated, directory)
+            with self.assertRaises(stack.Refusal):
+                stack.verify_surviving_patch(base, unrelated, base, head, directory)
 
     def test_identical_hunk_at_wrong_occurrence_does_not_verify(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2231,6 +2290,11 @@ class SingleExtractionAdapterTests(unittest.TestCase):
         selection = stack.select([101, 102, 103], through=103)
         self.exercise(101, "squash", staged_selection=selection, layers=3)
 
+    def test_same_tree_wrong_merge_history_stops_before_relink(self):
+        # An inconsistent simulated host reports a same-tree merge result
+        # that lost the captured target history. No more remote writes follow.
+        self.exercise(110, "squash", invalid_merge_history=True)
+
     def test_recovery_relinks_after_interruption(self):
         self.exercise(104, "squash", interrupt_relink=True)
 
@@ -2251,6 +2315,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
 
     def test_postmerge_recovery_refuses_reversed_journal_timestamp(self):
         self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="reversed_timestamp")
+
+    def test_postmerge_recovery_recomputes_recorded_merge_history(self):
+        self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="history_tree")
 
     def test_postmerge_recovery_refuses_missing_durable_final_merge_gate(self):
         self.exercise(104, "squash", interrupt_relink=True, postmerge_recovery_drift="missing_gate")
@@ -2340,7 +2407,7 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
                  before_unstack_drift=None, late_gate_drift=None, after_relink_drift=None,
                  recovery_drift=None, postmerge_recovery_drift=None,
-                 staged_selection=None, layers=10, staged_orphan=False):
+                 staged_selection=None, layers=10, staged_orphan=False, invalid_merge_history=False):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -2487,6 +2554,19 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             self.assert_expected_head(args, number)
                             head = remote_head(p["branch"])
                             self.merge_requests.append((number, head, p["base"], remote_head(p["base"])))
+                            if invalid_merge_history:
+                                # Both commits exist in the disposable bare repo.
+                                # The tree is exactly the proposed selected tree,
+                                # but the target history is deliberately missing.
+                                target = p["base"]
+                                captured_base = remote_head(target)
+                                wrong_parent = git("rev-parse", captured_base + "^", cwd=origin)
+                                tree = git("rev-parse", head + "^{tree}", cwd=origin)
+                                sha = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                          "commit-tree", tree, "-p", wrong_parent, "-m", "bad hosted result", cwd=origin)
+                                git("update-ref", "refs/heads/" + target, sha, captured_base, cwd=origin)
+                                p["state"], p["merge"] = "MERGED", sha
+                                return json.dumps({"merged": True, "sha": sha})
                             with tempfile.TemporaryDirectory() as tmp:
                                 worktree = pathlib.Path(tmp) / "merge"
                                 git("worktree", "add", "--detach", str(worktree), remote_head(p["base"]))
@@ -2681,6 +2761,29 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake, fence=fence)
             # The fixture's origin is a temporary bare repository, never a live GitHub remote.
             with patch.object(stack, "check_origin"):
+                if invalid_merge_history:
+                    with self.assertRaises(stack.Interrupted):
+                        stack.run_transaction(plan, adapter, root / "receipt.json",
+                                              authorized=True, repair_authorized=True)
+                    journal = json.loads((root / "receipt.json").read_text())
+                    self.assertEqual(journal["state"], "interrupted")
+                    self.assertEqual(journal["merged"], [selected])
+                    self.assertEqual(journal["pending"], [])
+                    self.assertNotIn("verification", journal)
+                    self.assertFalse(any(e["event"] == "repairs_complete" for e in journal["events"]))
+                    self.assertEqual(host.members, [])
+                    self.assertEqual(host.writes, [("POST", "repos/example/repo/stacks/42/unstack"),
+                                                  ("PUT", f"repos/example/repo/pulls/{selected}/merge")])
+                    target = branches[selected]["base"]
+                    result = remote_head(target)
+                    self.assertEqual(git("rev-parse", result + "^{tree}", cwd=origin),
+                                     git("rev-parse", initial[selected][0] + "^{tree}", cwd=origin))
+                    self.assertNotEqual(git("rev-parse", result + "^", cwd=origin), initial[selected][1])
+                    for n, row in branches.items():
+                        if row["branch"] != target:
+                            self.assertEqual(remote_head(row["branch"]), initial[n][0])
+                    self.assertFalse(stack.recovery_plan(journal, root / "receipt.json")["recovery_candidates"])
+                    return
                 if before_unstack_drift:
                     backup = adapter.backup
                     def backup_then_drift(plan):
@@ -2904,6 +3007,11 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             other_digest = "f" * 64 if old_digest != "f" * 64 else "0" * 64
                             proof.update(before=other_digest, after=other_digest)
                             stack.save_receipt(path, interrupted)
+                        elif postmerge_recovery_drift == "history_tree":
+                            event = next(e for e in interrupted["events"] if e["event"] == "merge_history_verified")
+                            original_tree = event["proof"]["tree"]
+                            event["proof"]["tree"] = "f" * 40 if original_tree != "f" * 40 else "e" * 40
+                            stack.save_receipt(path, interrupted)
                         elif postmerge_recovery_drift == "missing_repair_event":
                             interrupted["events"] = [e for e in interrupted["events"] if e["event"] != "repairs_complete"]
                             stack.save_receipt(path, interrupted)
@@ -3122,7 +3230,8 @@ class StagedSelectionTests(unittest.TestCase):
                 self.assertNotIn("fresh_context_since", stage)
             self.calls.append(number)
             current_rows = stage["after"]
-            base_sha = "a" * 40
+            merge_sha = ("a" if number == 101 else "e") * 40
+            base_sha = merge_sha
             verified = []
             patch_proofs = []
             selected_snapshot = next(p for p in stage["remote_snapshot"] if p["number"] == number)
@@ -3149,13 +3258,18 @@ class StagedSelectionTests(unittest.TestCase):
                                  {"event": "merge_gate", "number": number, "at": intent_at,
                                   "fresh_context_since": stage.get("fresh_context_since"),
                                   "evidence": json.loads(json.dumps(selected_snapshot))},
-                                 {"event": "merged", "number": number, "sha": "a" * 40,
+                                 {"event": "merged", "number": number, "sha": merge_sha,
                                   "at": intent_at},
+                                 {"event": "merge_history_verified", "at": intent_at,
+                                  "proof": {"method": "squash", "base": selected_snapshot["baseRefOid"],
+                                            "head": selected_snapshot["headRefOid"], "merge": merge_sha,
+                                            "tree": "f" * 40,
+                                            "first_parent_history": [[merge_sha, selected_snapshot["baseRefOid"]]]}},
                                  {"event": "repairs_complete", "at": intent_at},
                                  {"event": "verified", "at": verified_at}],
                       "repair_result": patch_proofs,
                       "relink_result": {"relinked": True, "stack_number": self.stack_number},
-                      "verification": {"selected": [number], "merge_sha": "a" * 40,
+                      "verification": {"selected": [number], "merge_sha": merge_sha,
                                        "survivors": verified, "branch_ref_verification": verified_refs}}
             stack.save_receipt(receipt_path, result, create=True)
             if interrupt_child == number:
@@ -3303,9 +3417,9 @@ class StagedSelectionTests(unittest.TestCase):
         mutations = {
             "merge intent after merge": lambda c: c["events"].insert(2, c["events"].pop(0)),
             "late merge intent timestamp": lambda c: c["events"][0].update(at="2026-12-24T22:00:00.1Z"),
-            "late repair timestamp": lambda c: c["events"][3].update(at="2026-12-24T22:00:01.5Z"),
-            "missing repair timestamp": lambda c: c["events"][3].pop("at"),
-            "naive repair timestamp": lambda c: c["events"][3].update(at="2026-12-24T22:00:00"),
+            "late repair timestamp": lambda c: c["events"][4].update(at="2026-12-24T22:00:01.5Z"),
+            "missing repair timestamp": lambda c: c["events"][4].pop("at"),
+            "naive repair timestamp": lambda c: c["events"][4].update(at="2026-12-24T22:00:00"),
             "duplicate terminal verification": lambda c: c["events"].append(dict(c["events"][-1])),
             "completion before recorded relink": lambda c: c["events"].insert(
                 4, {"event": "relinked", "at": "2026-12-24T22:00:01.5Z"}),
@@ -3430,8 +3544,17 @@ class StagedSelectionTests(unittest.TestCase):
             "malformed matching digest": lambda child: child["repair_result"][0].update(before="garbage", after="garbage"),
             "unknown proof algorithm": lambda child: child["repair_result"][0].update(proof="unknown"),
             "false parent exception": lambda child: child["repair_result"][0].update(kind="parent receives selected patch"),
-            "missing repair event": lambda child: child["events"].pop(3),
-            "misordered repair event": lambda child: child["events"].insert(0, child["events"].pop(3)),
+            "missing merge history": lambda child: child["events"].pop(3),
+            "duplicate merge history": lambda child: child["events"].insert(4, dict(child["events"][3])),
+            "merge history before confirmation": lambda child: child["events"].insert(2, child["events"].pop(3)),
+            "merge history wrong method": lambda child: child["events"][3]["proof"].update(method="rebase"),
+            "merge history wrong head": lambda child: child["events"][3]["proof"].update(head="f" * 40),
+            "merge history wrong base": lambda child: child["events"][3]["proof"].update(base="f" * 40),
+            "merge history wrong result": lambda child: child["events"][3]["proof"].update(merge="f" * 40),
+            "merge history missing tree": lambda child: child["events"][3]["proof"].pop("tree"),
+            "merge history disconnected": lambda child: child["events"][3]["proof"]["first_parent_history"][0].__setitem__(1, "f" * 40),
+            "missing repair event": lambda child: child["events"].pop(4),
+            "misordered repair event": lambda child: child["events"].insert(0, child["events"].pop(4)),
         }
         for name, mutate in mutations.items():
             with self.subTest(name=name):
@@ -3626,13 +3749,13 @@ class PublicationBoundaryRegressionTests(unittest.TestCase):
     def test_merge_tree_mismatch_stops_before_survivor_repair(self):
         from unittest.mock import patch
         adapter = stack.SingleExtractionAdapter("/unused", "example/repo", "test")
-        adapter.selected = {"baseRefName": "main", "headRefOid": "a" * 40}
+        adapter.selected = {"baseRefName": "main", "baseRefOid": "0" * 40, "headRefOid": "a" * 40}
         adapter.merge_sha = "b" * 40
         with patch.object(stack, "fetch_exact") as fetch, patch.object(
             stack, "git_at", side_effect=["tree-one", "tree-two"]
         ), patch.object(stack, "remote_branch_head") as remote:
             with self.assertRaisesRegex(stack.Refusal, "Merged result tree differs"):
-                adapter.repair_and_retarget({"repairs": []}, authorized=True)
+                adapter.repair_and_retarget({"repairs": [], "merge_method": "squash"}, authorized=True)
             fetch.assert_called_once_with("/unused", "main", "b" * 40)
             remote.assert_not_called()
 
