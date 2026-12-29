@@ -245,8 +245,8 @@ if [[ -f "$NGINX_TEMPLATE" ]]; then
 
   rm "$tmp"
 
-  echo "🔁 Removing nginx container so it rebuilds with the new config on next \`bin/up\`..."
-  docker rm -f infrastructure_proxy_nginx 2>/dev/null || true
+  echo "NGINX configuration written; no running containers were changed."
+  echo "Rebuild the intended local stack explicitly after reviewing the changes."
 fi
 
 echo
