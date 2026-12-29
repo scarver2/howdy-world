@@ -274,6 +274,17 @@ def validate_completed_patch_evidence(stage, result, expected, updated, merge_sh
                 raise Refusal("Completed stage rewrote a survivor with unchanged base")
 
 
+def linear_history(rows, tip, base):
+    """A nonempty exact first-parent chain from tip back to the captured base."""
+    return (isinstance(rows, list) and bool(rows)
+            and all(isinstance(row, list) and len(row) == 2
+                    and all(full_sha(sha) for sha in row) for row in rows)
+            and rows[0][0] == tip and len({row[0] for row in rows}) == len(rows)
+            and all(row[0] != base for row in rows)
+            and all(row[1] == following for row, following in
+                    zip(rows, [row[0] for row in rows[1:]] + [base])))
+
+
 def validate_merge_history_proof(proof, selected, method, merge_sha):
     """Check the exact-context shape of the recorded first-parent history."""
     base, head = selected["baseRefOid"], selected["headRefOid"]
@@ -295,37 +306,27 @@ def validate_merge_history_proof(proof, selected, method, merge_sha):
     elif method == "squash":
         valid = rows == [[merge_sha, base]]
     elif method == "rebase":
-        # A GitHub rebase is a nonempty linear sequence on the captured base.
-        # The final tree must also match; intermediate commit contents are not
-        # claimed to be individually equivalent by this topology check.
-        valid = all(row == [row[0], following]
-                    for row, following in zip(rows, [r[0] for r in rows[1:]] + [base]))
+        valid = linear_history(rows, merge_sha, base)
     else:
         valid = False
     if not valid:
         raise Refusal("Merged result history does not preserve the captured base and requested merge method")
+    if method == "rebase":
+        source = proof.get("source_first_parent_history")
+        pairs = proof.get("rebase_tree_pairs")
+        if (not linear_history(source, head, base) or len(source) != len(rows)
+                or not isinstance(pairs, list) or len(pairs) != len(rows)
+                or any(not isinstance(pair, list) or len(pair) != 3
+                       or pair[:2] != [old[0], new[0]] or not full_sha(pair[2])
+                       for old, new, pair in zip(source, rows, pairs))
+                or pairs[0][2] != proof["tree"]
+                or any(a[2] == b[2] for a, b in zip(pairs, pairs[1:]))):
+            raise Refusal("Rebase history lacks ordered per-commit tree equivalence evidence")
 
 
-def verify_merge_history(repository_path, selected, method, merge_sha):
-    """Prove real Git tree and merge ancestry, not merely equal snapshots."""
-    base, head = selected["baseRefOid"], selected["headRefOid"]
-    if not all(full_sha(sha) for sha in (base, head, merge_sha)):
-        raise Refusal("Merge history requires exact commit SHAs")
-    tree = git_at(repository_path, "rev-parse", merge_sha + "^{tree}")
-    if tree != git_at(repository_path, "rev-parse", head + "^{tree}"):
-        raise Refusal("Merged result tree differs from the selected head")
-    git_at(repository_path, "merge-base", "--is-ancestor", base, head)
-    # Read only the first-parent delta and its original parents. A same-tree
-    # commit that cut the old target out of history must not be accepted.
-    history = [line.split() for line in git_at(
-        repository_path, "rev-list", "--first-parent", "--parents", base + ".." + merge_sha
-    ).splitlines()]
-    proof = {"method": method, "base": base, "head": head, "merge": merge_sha,
-             "tree": tree, "first_parent_history": history}
-    validate_merge_history_proof(proof, selected, method, merge_sha)
-    # Revision traversal can be affected by local graft/shallow metadata.
-    # Independently compare the parent list with the actual commit headers.
-    # Do not retain author information or commit messages in the journal.
+def original_history_trees(repository_path, history):
+    """Read original commit headers independently of revision traversal metadata."""
+    trees = []
     for row in history:
         result = subprocess.run(["git", "--no-replace-objects", "-C", str(repository_path),
                                  "cat-file", "commit", row[0]], capture_output=True, check=False)
@@ -335,6 +336,65 @@ def verify_merge_history(repository_path, selected, method, merge_sha):
         parents = [line[7:] for line in header.splitlines() if line.startswith(b"parent ")]
         if parents != [sha.encode("ascii") for sha in row[1:]]:
             raise Refusal("Merge history traversal differs from original commit parents")
+        tree_headers = [line[5:] for line in header.splitlines() if line.startswith(b"tree ")]
+        if len(tree_headers) != 1 or re.fullmatch(rb"[0-9a-f]{40}", tree_headers[0]) is None:
+            raise Refusal("Cannot prove original commit tree")
+        trees.append(tree_headers[0].decode("ascii"))
+    return trees
+
+
+def first_parent_history(repository_path, base, head):
+    return [line.split() for line in git_at(
+        repository_path, "rev-list", "--first-parent", "--parents", base + ".." + head
+    ).splitlines()]
+
+
+def rebase_source_history(repository_path, base, head):
+    """Qualify only a linear, nonempty-change source sequence before publication."""
+    if not all(full_sha(sha) for sha in (base, head)):
+        raise Refusal("Rebase source requires exact commit SHAs")
+    source = first_parent_history(repository_path, base, head)
+    if not linear_history(source, head, base):
+        raise Refusal("Rebase source is not a linear sequence on the captured base")
+    trees = original_history_trees(repository_path, source)
+    base_tree = git_at(repository_path, "rev-parse", base + "^{tree}")
+    # A provider may drop empty commits during rebase; this implementation
+    # cannot safely promise one-to-one preservation of that source sequence.
+    if any(a == b for a, b in zip(trees, trees[1:] + [base_tree])):
+        raise Refusal("Rebase source contains an empty commit; choose a supported method")
+    return source, trees
+
+
+def verify_merge_history(repository_path, selected, method, merge_sha):
+    """Prove real Git tree and merge ancestry, including ordered rebase content."""
+    base, head = selected["baseRefOid"], selected["headRefOid"]
+    if not all(full_sha(sha) for sha in (base, head, merge_sha)):
+        raise Refusal("Merge history requires exact commit SHAs")
+    tree = git_at(repository_path, "rev-parse", merge_sha + "^{tree}")
+    if tree != git_at(repository_path, "rev-parse", head + "^{tree}"):
+        raise Refusal("Merged result tree differs from the selected head")
+    git_at(repository_path, "merge-base", "--is-ancestor", base, head)
+    history = first_parent_history(repository_path, base, merge_sha)
+    proof = {"method": method, "base": base, "head": head, "merge": merge_sha,
+             "tree": tree, "first_parent_history": history}
+    if method == "rebase":
+        source, source_trees = rebase_source_history(repository_path, base, head)
+        if not linear_history(history, merge_sha, base):
+            raise Refusal("Rebase result is not a linear sequence on the captured base")
+        result_trees = original_history_trees(repository_path, history)
+        # Both sequences start at the same exact base. Equal ordered complete
+        # trees establish the exact content of every individual commit delta.
+        if source_trees != result_trees:
+            raise Refusal("Rebase changed, dropped, inserted or reordered commit trees")
+        proof.update(source_first_parent_history=source,
+                     rebase_tree_pairs=[[old[0], new[0], commit_tree]
+                                        for old, new, commit_tree in zip(source, history, source_trees)])
+    validate_merge_history_proof(proof, selected, method, merge_sha)
+    # Revision traversal can be affected by local graft/shallow metadata.
+    # Do not retain author information or commit messages in the journal.
+    actual_trees = result_trees if method == "rebase" else original_history_trees(repository_path, history)
+    if actual_trees[0] != tree:
+        raise Refusal("Merge history traversal differs from original commit tree")
     return proof
 
 
@@ -2383,6 +2443,10 @@ class SingleExtractionAdapter:
             fetch_exact(self.path, remote["headRefName"], remote["headRefOid"])
             fetch_exact(self.path, remote["baseRefName"], remote["baseRefOid"])
             git_at(self.path, "merge-base", "--is-ancestor", remote["baseRefOid"], remote["headRefOid"])
+            if plan["merge_method"] == "rebase" and number == self.selected["number"]:
+                # Before changing native grouping, refuse source histories for
+                # which an exact per-commit rebase proof cannot be established.
+                rebase_source_history(self.path, remote["baseRefOid"], remote["headRefOid"])
             ref = self._backup_name(number)
             self.record("backup_intent", number=number, ref=ref, sha=remote["headRefOid"])
             ensure_backup_ref(self.path, ref, remote["headRefOid"])

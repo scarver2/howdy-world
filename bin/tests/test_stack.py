@@ -664,6 +664,56 @@ class PatchTests(unittest.TestCase):
                 with self.subTest(method=method, result=result), self.assertRaises(stack.Refusal):
                     stack.verify_merge_history(directory, selected, method, result)
 
+    def test_rebase_requires_ordered_per_commit_tree_equivalence(self):
+        # Same final tree and a valid linear base chain alone are insufficient.
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            git("commit", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            path = pathlib.Path(directory, "feature")
+            path.write_text("first")
+            git("add", "feature")
+            git("commit", "-m", "first")
+            first = git("rev-parse", "HEAD")
+            path.write_text("second")
+            git("commit", "-am", "second")
+            head = git("rev-parse", "HEAD")
+            tree = git("rev-parse", head + "^{tree}")
+            first_tree = git("rev-parse", first + "^{tree}")
+            selected = {"baseRefOid": base, "headRefOid": head}
+            # Correct final tree with only one commit (a squash), or two
+            # commits whose intermediate tree is not the captured first tree.
+            collapsed = git("commit-tree", tree, "-p", base, "-m", "collapsed")
+            bad_first = git("commit-tree", tree, "-p", base, "-m", "wrong first")
+            bad_final = git("commit-tree", tree, "-p", bad_first, "-m", "wrong second")
+            extra = git("commit-tree", tree, "-p", bad_final, "-m", "extra")
+            for result in (collapsed, bad_final, extra):
+                with self.subTest(result=result), self.assertRaises(stack.Refusal):
+                    stack.verify_merge_history(directory, selected, "rebase", result)
+            correct_first = git("commit-tree", first_tree, "-p", base, "-m", "rebased first")
+            correct_final = git("commit-tree", tree, "-p", correct_first, "-m", "rebased second")
+            proof = stack.verify_merge_history(directory, selected, "rebase", correct_final)
+            self.assertEqual(proof["source_first_parent_history"], [[head, first], [first, base]])
+            self.assertEqual(proof["rebase_tree_pairs"], [
+                [head, correct_final, tree], [first, correct_first, first_tree]])
+            # Saved proof must bind every pair to the exact source/result chain.
+            for corrupt in (
+                    lambda p: p.pop("rebase_tree_pairs"),
+                    lambda p: p["rebase_tree_pairs"].pop(),
+                    lambda p: p["rebase_tree_pairs"].reverse(),
+                    lambda p: p["rebase_tree_pairs"][0].__setitem__(2, first_tree),
+                    lambda p: p["source_first_parent_history"][0].__setitem__(1, base),
+                    lambda p: p["rebase_tree_pairs"][1].__setitem__(0, head)):
+                changed = json.loads(json.dumps(proof))
+                corrupt(changed)
+                with self.assertRaises(stack.Refusal):
+                    stack.validate_merge_history_proof(changed, selected, "rebase", correct_final)
+
     def test_rebased_patch_and_changed_patch(self):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
@@ -2295,6 +2345,22 @@ class SingleExtractionAdapterTests(unittest.TestCase):
         # that lost the captured target history. No more remote writes follow.
         self.exercise(110, "squash", invalid_merge_history=True)
 
+    def test_rebase_wrong_intermediate_tree_stops_before_relink(self):
+        self.exercise(110, "rebase", invalid_merge_history="rebase", multi_commit_rebase=True)
+
+    def test_rebase_multiple_commits_preserve_ordered_trees(self):
+        self.exercise(110, "rebase", multi_commit_rebase=True)
+
+    def test_non_linear_rebase_source_refused_before_unstack(self):
+        self.exercise(110, "rebase", multi_commit_rebase=True, non_linear_rebase=True)
+
+    def test_empty_rebase_source_commit_refused_before_unstack(self):
+        self.exercise(110, "rebase", multi_commit_rebase=True, empty_rebase=True)
+
+    def test_rebase_receipt_intermediate_tree_recomputed_before_relink(self):
+        self.exercise(110, "rebase", multi_commit_rebase=True, interrupt_relink=True,
+                      postmerge_recovery_drift="rebase_intermediate_tree")
+
     def test_recovery_relinks_after_interruption(self):
         self.exercise(104, "squash", interrupt_relink=True)
 
@@ -2407,7 +2473,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
     def exercise(self, selected, merge_method, interrupt_relink=False, interrupt_before_merge=False,
                  before_unstack_drift=None, late_gate_drift=None, after_relink_drift=None,
                  recovery_drift=None, postmerge_recovery_drift=None,
-                 staged_selection=None, layers=10, staged_orphan=False, invalid_merge_history=False):
+                 staged_selection=None, layers=10, staged_orphan=False, invalid_merge_history=False,
+                 multi_commit_rebase=False, non_linear_rebase=False, empty_rebase=False):
         import json
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
@@ -2434,6 +2501,17 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                 (repo / f"layer-{number}").write_text(f"layer {number}\n")
                 git("add", f"layer-{number}")
                 git("commit", "-m", f"layer {number}")
+                if number == selected and multi_commit_rebase:
+                    (repo / f"extra-{number}").write_text(f"extra {number}\n")
+                    git("add", f"extra-{number}")
+                    git("commit", "-m", f"extra {number}")
+                    if empty_rebase:
+                        git("commit", "--allow-empty", "-m", "empty source commit")
+                    if non_linear_rebase:
+                        head = git("rev-parse", "HEAD")
+                        merge = git("commit-tree", git("rev-parse", head + "^{tree}"),
+                                    "-p", head, "-p", git("rev-parse", base), "-m", "nonlinear source")
+                        git("reset", "--hard", merge)
                 branches[number] = {"branch": branch, "base": base, "state": "OPEN",
                                     "head": git("rev-parse", "HEAD")}
                 base = branch
@@ -2561,6 +2639,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                 target = p["base"]
                                 captured_base = remote_head(target)
                                 wrong_parent = git("rev-parse", captured_base + "^", cwd=origin)
+                                if invalid_merge_history == "rebase":
+                                    wrong_parent = git("commit-tree", git("rev-parse", head + "^{tree}", cwd=origin),
+                                                       "-p", captured_base, "-m", "wrong intermediate", cwd=origin)
                                 tree = git("rev-parse", head + "^{tree}", cwd=origin)
                                 sha = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                                           "commit-tree", tree, "-p", wrong_parent, "-m", "bad hosted result", cwd=origin)
@@ -2574,8 +2655,9 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                     if merge_method == "merge":
                                         git("merge", "--no-ff", "-m", f"merge {number}", head, cwd=worktree)
                                     elif merge_method == "rebase":
-                                        git("cherry-pick", "--no-commit", head, cwd=worktree)
-                                        git("commit", "-m", f"rebased {number}", cwd=worktree)
+                                        for commit in git("rev-list", "--reverse", remote_head(p["base"]) + ".." + head).splitlines():
+                                            git("cherry-pick", "--no-commit", commit, cwd=worktree)
+                                            git("commit", "-m", f"rebased {number} {commit[:7]}", cwd=worktree)
                                     else:
                                         git("merge", "--squash", head, cwd=worktree)
                                         git("commit", "-m", f"squash {number}", cwd=worktree)
@@ -2761,6 +2843,17 @@ class SingleExtractionAdapterTests(unittest.TestCase):
             adapter = stack.SingleExtractionAdapter(repo, "example/repo", "fixture-transaction", host.fake, fence=fence)
             # The fixture's origin is a temporary bare repository, never a live GitHub remote.
             with patch.object(stack, "check_origin"):
+                if non_linear_rebase or empty_rebase:
+                    with self.assertRaises(stack.Interrupted):
+                        stack.run_transaction(plan, adapter, root / "receipt.json",
+                                              authorized=True, repair_authorized=True)
+                    journal = json.loads((root / "receipt.json").read_text())
+                    self.assertEqual(journal["merged"], [])
+                    self.assertEqual(host.writes, [])
+                    self.assertEqual(host.members, list(branches))
+                    self.assertEqual(initial, {n: (remote_head(p["branch"]), remote_head(p["base"]))
+                                               for n, p in branches.items()})
+                    return
                 if invalid_merge_history:
                     with self.assertRaises(stack.Interrupted):
                         stack.run_transaction(plan, adapter, root / "receipt.json",
@@ -2778,7 +2871,14 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                     result = remote_head(target)
                     self.assertEqual(git("rev-parse", result + "^{tree}", cwd=origin),
                                      git("rev-parse", initial[selected][0] + "^{tree}", cwd=origin))
-                    self.assertNotEqual(git("rev-parse", result + "^", cwd=origin), initial[selected][1])
+                    if invalid_merge_history == "rebase":
+                        self.assertEqual(git("rev-parse", result + "^^", cwd=origin), initial[selected][1])
+                        self.assertEqual(git("rev-parse", result + "~2^{tree}", cwd=origin),
+                                         git("rev-parse", initial[selected][1] + "^{tree}", cwd=origin))
+                        self.assertNotEqual(git("rev-parse", result + "^" + "^{tree}", cwd=origin),
+                                            git("rev-parse", initial[selected][0] + "^" + "^{tree}", cwd=origin))
+                    else:
+                        self.assertNotEqual(git("rev-parse", result + "^", cwd=origin), initial[selected][1])
                     for n, row in branches.items():
                         if row["branch"] != target:
                             self.assertEqual(remote_head(row["branch"]), initial[n][0])
@@ -3012,6 +3112,10 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                             original_tree = event["proof"]["tree"]
                             event["proof"]["tree"] = "f" * 40 if original_tree != "f" * 40 else "e" * 40
                             stack.save_receipt(path, interrupted)
+                        elif postmerge_recovery_drift == "rebase_intermediate_tree":
+                            event = next(e for e in interrupted["events"] if e["event"] == "merge_history_verified")
+                            event["proof"]["rebase_tree_pairs"][1][2] = "f" * 40 if event["proof"]["rebase_tree_pairs"][1][2] != "f" * 40 else "e" * 40
+                            stack.save_receipt(path, interrupted)
                         elif postmerge_recovery_drift == "missing_repair_event":
                             interrupted["events"] = [e for e in interrupted["events"] if e["event"] != "repairs_complete"]
                             stack.save_receipt(path, interrupted)
@@ -3052,6 +3156,10 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                                     authorized=True, repair_authorized=True)
             self.assertEqual(receipt["merged"], [selected])
             self.assertEqual(receipt["state"], "complete")
+            if multi_commit_rebase:
+                proof = next(e["proof"] for e in receipt["events"] if e["event"] == "merge_history_verified")
+                self.assertEqual(len(proof["rebase_tree_pairs"]), 2)
+                self.assertEqual(proof, stack.verify_merge_history(repo, adapter.selected, "rebase", proof["merge"]))
             self.assertEqual(host.members, [n for n in range(101, 111) if n != selected])
             self.assertEqual([p for p in host.writes if p[1].endswith("/merge")],
                              [("PUT", f"repos/example/repo/pulls/{selected}/merge")])
