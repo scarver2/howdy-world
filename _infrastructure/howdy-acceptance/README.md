@@ -47,14 +47,21 @@ pointed at a socket that does not exist.
   variable changes either path. The approval names the route by its SHA-256,
   binds each slot to one commit, app hash and marker hash, and has a start and an
   end. All of that is checked before anything is reserved or sent. Both files are
-  read again before every request: if either changed or is gone, or the approval
-  has ended, the run stops, so removing the approval stops a run. The first run
-  that reserves with an approval uses it up, whatever happens next; that is kept
-  under the scope's `used-approvals/`. Every request carries `grant` (approval
+  read again, and the time checked, before every request is journaled and once
+  more right before SSH starts: if either changed or is gone, or the approval has
+  ended, the run stops, so removing the approval stops a run. A refusal at the
+  second check is journaled as an unknown outcome and keeps the reservation, since
+  the request was already recorded as sent. Removing the approval cannot recall a
+  request SSH has already started; the broker's own admission check covers that.
+  The first run that reserves with an approval uses it up, whatever happens next;
+  that is kept under the scope's `used-approvals/`. Every request carries `grant` (approval
   digest, route digest, run ID) so the broker can hold the approval to one run too.
 - **Route.** `route.json` is `{"v": 1, "host", "port", "user", "host_key",
   "identity_file"}`. SSH runs with no config file, agent, proxy, forwarding or
-  shared connection, and accepts only the pinned `ssh-ed25519` host key. The answer
+  shared connection, and accepts only the pinned `ssh-ed25519` host key. That key is
+  written to a new private file under `/tmp`, whatever `TMPDIR`, `TEMP` or `TMP`
+  say, and removed after the request. A path that SSH would split, expand or
+  unquote is refused (`bad_pin_path`). The answer
   must be exactly one JSON object on one line; anything else is an unknown outcome.
   The broker cannot see which host key was accepted, so that check is only here.
 - **Reservation.** Broker v1 has two fixed slots, so one reservation scope per

@@ -9,7 +9,9 @@ import hashlib
 import io
 import json
 import os
+import stat
 import subprocess
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -169,6 +171,40 @@ class ApprovedRunTests(ConnectionCase):
                 self.assertEqual(self.go(), 1)
                 self.assert_stopped_after_stage("approval_withdrawn")
 
+    def test_a_change_after_the_intent_is_journaled_still_stops_the_launch(self):
+        """The last check comes after everything else is ready, right before SSH would start."""
+        now = [time.time()]
+        other_route = json.dumps(dict(self.route, port=2223)).encode()
+        for name, change in {"approval removed": (self.dir / "approval.json").unlink, "approval replaced": self.install,
+                             "route changed": lambda: self.put("route.json", other_route),
+                             "approval expired": lambda: now.__setitem__(0, now[0] + 7200)}.items():
+            with self.subTest(name):
+                self.tearDown_state()
+                self.install()
+                self.argvs.clear()
+                now[0] = time.time()
+                calls, build = [], connection.ssh_argv
+
+                def build_then_change(*args):
+                    argv = build(*args)
+                    calls.append(argv)
+                    if len(calls) == 2:  # w1's stage
+                        change()
+                    return argv
+                conn = connection.Connection(self.dir, uid=os.getuid(), top=self.top, runner=self.runner,
+                                             clock=lambda: now[0])
+                with mock.patch.object(connection, "ssh_argv", build_then_change):
+                    self.assertEqual(bc.run(conn, self.ledger(), self.sources, sleep=lambda _: None, out=self.out), 1)
+                self.assertEqual([r["verb"] for r in self.broker.sent], ["inventory"])
+                self.assertEqual(len(self.argvs), 1, "SSH started only for the inventory")
+                # The intent was already durable, so the outcome stays unknown and the reservation stays held.
+                journal = self.journal()
+                self.assertEqual([(e["event"], e.get("verb")) for e in journal[-3:]],
+                                 [("sent", "stage"), ("unknown", "stage"), ("stopped", None)])
+                self.assertEqual(journal[-1]["code"], "unknown_outcome")
+                self.assertTrue((self.scope / "reservation").exists())
+                bc.validate_journal(journal, journal[0]["run_id"])
+
     def test_broker_approval_refusals_stop_the_run_without_cleanup(self):
         for code, exit_code in (("approval_used", 3), ("route_mismatch", 3), ("approval_expired", 4)):
             with self.subTest(code):
@@ -268,8 +304,8 @@ class OperatorFileTests(ConnectionCase):
 
 
 class SshTests(ConnectionCase):
-    def settings(self, **env):
-        argv = connection.ssh_argv(self.connect().route, "/nonexistent/known_hosts")
+    def settings(self, argv=None, **env):
+        argv = argv or connection.ssh_argv(self.connect().route, "/nonexistent/known_hosts")
         out = subprocess.run([argv[0], "-G", *argv[1:]], env=dict({"PATH": "/usr/bin:/bin"}, **env), check=True,
                              stdin=subprocess.DEVNULL, capture_output=True, timeout=10, text=True).stdout
         found = {}
@@ -296,6 +332,45 @@ class SshTests(ConnectionCase):
             self.assertNotIn(key, got)
         for key in ("proxycommand", "controlpath"):  # some versions print "none", others leave it out
             self.assertIn(got.get(key, ["none"]), (["none"],))
+
+    def test_the_pin_is_one_private_file_whatever_the_temporary_directory_says(self):
+        hostile = Path(self.top) / "a %h ~ $" / "b"
+        hostile.mkdir(parents=True)
+        seen = []
+
+        def look(argv, payload):
+            path = next(a.partition("=")[2] for a in argv if a.startswith("UserKnownHostsFile="))
+            seen.append(path)
+            self.assertNotIn(self.top, path)
+            self.assertEqual(path, os.path.realpath(path))
+            self.assertEqual(Path(path).read_text(), f"howdy-broker {HOST_KEY}\n")
+            for name, kind, mode in ((path, stat.S_ISREG, 0o600), (os.path.dirname(path), stat.S_ISDIR, 0o700)):
+                info = os.lstat(name)
+                self.assertTrue(kind(info.st_mode))
+                self.assertEqual((stat.S_IMODE(info.st_mode), info.st_uid), (mode, os.getuid()))
+            if os.path.exists(connection.SSH):
+                self.assertEqual(self.settings(argv)["userknownhostsfile"], [path])
+            return 0, b"{}"
+
+        conn = connection.Connection(self.dir, uid=os.getuid(), top=self.top, runner=look)
+        # tempfile remembers its first answer, so clear that too: this is a fresh process with a hostile setting.
+        with mock.patch.dict(os.environ, {k: str(hostile) for k in ("TMPDIR", "TEMP", "TMP")}), \
+                mock.patch.object(tempfile, "tempdir", None):
+            umask = os.umask(0)
+            try:
+                conn(b"request")
+            finally:
+                os.umask(umask)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(os.path.exists(os.path.dirname(seen[0])), "the pin is removed afterwards")
+
+    def test_a_pin_path_ssh_would_not_take_literally_is_refused(self):
+        for path in ("/a b/pin", "/a\tb", "/a\n", "/a/%h", "/a%%b", "~/pin", "/a/~b", "/${HOME}/pin", "/$HOME", '/"a"',
+                     "/'a'", "/a\\b", "/a#b", "/a=b", "/é", "relative", "none", "", None):
+            with self.subTest(path=path):
+                with self.assertRaises(bc.Stop) as caught:
+                    connection.ssh_argv(self.route, path)
+                self.assertEqual(caught.exception.code, "bad_pin_path")
 
     def stand_in(self, body):
         """A local program in place of SSH, so the real process call is tested."""

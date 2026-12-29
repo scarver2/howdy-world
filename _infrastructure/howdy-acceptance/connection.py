@@ -12,10 +12,14 @@ repository says where the broker is. Without both files there is no connection.
 - The approval names the route by its SHA-256, so an approval for one route is
   useless with another. It also binds each slot to one commit, app and marker,
   and has a start and an end.
-- Both files are read again before every request. If either changed, is gone, or
-  the approval has ended, nothing more is sent: removing the approval stops a run.
+- Both files are read again before every request is journaled, and once more right
+  before SSH starts. If either changed, is gone, or the approval has ended,
+  nothing more is sent: removing the approval stops a run. A refusal at the
+  second check is recorded as an unknown outcome, because the request was already
+  journaled as sent. A request already on its way is the broker's to admit or refuse.
 - SSH ignores every SSH config file, agent, proxy, forwarding and shared
-  connection, and accepts only the pinned host key.
+  connection, and accepts only the pinned host key. That key is in a private file
+  under a fixed folder, never under TMPDIR, at a path SSH can only read literally.
 - Every request carries `grant` (approval digest, route digest, run ID), so the
   broker can hold the approval to one run. The broker cannot see which host key
   was accepted here; that check is this module's.
@@ -37,6 +41,7 @@ OPERATOR_DIR = Path("/etc/howdy-acceptance")
 OPERATOR_UID = 0
 SSH = "/usr/bin/ssh"
 SSH_TIMEOUT = 420
+PIN_BASE = "/tmp"  # fixed: the inherited TMPDIR, TEMP and TMP are never used
 MAX_FILE_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 APPROVAL_MAX_SECONDS = 24 * 3600
@@ -49,6 +54,8 @@ UUID4_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 HEX40_RE = re.compile(r"[0-9a-f]{40}")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 ISO_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+# Printable, and free of what ssh expands in a file name (~, % and $) or splits on (spaces and quotes).
+PLAIN_PATH_RE = re.compile(r"/[A-Za-z0-9._/@+-]{1,1000}")
 HOST_ALIAS = "howdy-broker"
 
 
@@ -195,8 +202,7 @@ def parse_route(raw):
         key = base64.b64decode(blob, validate=True)
         if kind != "ssh-ed25519" or len(key) != 51 or not key.startswith(b"\0\0\0\x0bssh-ed25519\0\0\0\x20"):
             raise ValueError("host_key is not one ssh-ed25519 public key")
-        # Printable, and free of what ssh expands in a file name (~ and %) or splits on (spaces and quotes).
-        if not _matches(re.compile(r"/[A-Za-z0-9._/@+-]{1,1000}"), route["identity_file"]):
+        if not _matches(PLAIN_PATH_RE, route["identity_file"]):
             raise ValueError("identity_file is not a plain absolute path")
     except (ValueError, binascii.Error) as exc:
         raise Stop("bad_route", f"the route is malformed: {exc}") from None
@@ -204,6 +210,8 @@ def parse_route(raw):
 
 
 def ssh_argv(route, known_hosts):
+    if not _matches(PLAIN_PATH_RE, known_hosts):  # ssh would read a list of files, or a different one
+        raise Stop("bad_pin_path", "the host key file is not at one plain absolute path")
     options = {
         # Nothing but the pinned server.
         "StrictHostKeyChecking": "yes", "UserKnownHostsFile": known_hosts, "GlobalKnownHostsFile": "/dev/null",
@@ -255,12 +263,12 @@ def run_ssh(argv, payload):
 class Connection:
     """The transport for one run: `connection(payload)` sends one request and returns (exit code, response).
 
-    `directory`, `uid`, `top` and `runner` exist for the tests. The CLI passes none of them."""
+    `directory`, `uid`, `top`, `runner` and `clock` exist for the tests. The CLI passes none of them."""
 
-    def __init__(self, directory=None, uid=None, top="/", runner=run_ssh):
+    def __init__(self, directory=None, uid=None, top="/", runner=run_ssh, clock=time.time):
         self.dir = Path(directory if directory is not None else OPERATOR_DIR)
         self.uid = OPERATOR_UID if uid is None else uid
-        self.top, self.runner = top, runner
+        self.top, self.runner, self.clock = top, runner, clock
         self.raw = self._read()
         route_raw, approval_raw = self.raw
         self.route = parse_route(route_raw)
@@ -283,9 +291,12 @@ class Connection:
         self.approval.check(now)
 
     def __call__(self, payload):
-        with tempfile.TemporaryDirectory(prefix="howdy-route-") as folder:
-            known_hosts = os.path.join(os.path.realpath(folder), "known_hosts")
-            with open(known_hosts, "x") as fh:
+        # A new folder only this user can enter. realpath: /tmp is a link on macOS.
+        with tempfile.TemporaryDirectory(prefix="howdy-route-", dir=os.path.realpath(PIN_BASE)) as folder:
+            known_hosts = os.path.join(folder, "known_hosts")
+            with os.fdopen(os.open(known_hosts, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
                 fh.write(f"{HOST_ALIAS} {self.route['host_key']}\n")
-            code, stdout = self.runner(ssh_argv(self.route, known_hosts), payload)
+            argv = ssh_argv(self.route, known_hosts)
+            self.check(self.clock())  # last, so nothing slow comes between this check and the launch
+            code, stdout = self.runner(argv, payload)
         return parse_response(code, stdout)

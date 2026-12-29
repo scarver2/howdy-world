@@ -13,8 +13,9 @@ an owner-opened G3 window is still needed for any live use.
 Fail closed:
 - Each slot's commit, app and marker must be the ones the owner approved for that
   slot. That, the route and the approval's dates are checked before anything is
-  reserved or sent, and the dates and files again before every request. An
-  approval is used up by the first run that reserves with it, whatever happens.
+  reserved or sent, and the dates and files again before every request is
+  journaled and right before SSH starts. An approval is used up by the first run
+  that reserves with it, whatever happens.
 - One run at a time against the broker's fixed slots. The reservation lives in
   one fixed scope per user (SCOPE_DIR), not in the caller's state directory, so
   a run with another state directory is refused too. A run holds the scope lock
