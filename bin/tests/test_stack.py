@@ -907,6 +907,7 @@ class RepairPlanTests(unittest.TestCase):
                                  "c" * 40, "b" * 40, "refs/howdy/backups/run/105")
         self.assertIn("--force-with-lease=refs/heads/feature/105:" + "b" * 40,
                       plan["push_command"])
+        self.assertEqual(plan["push_command"][-1], "<verified-repair-head>:refs/heads/feature/105")
         with self.assertRaises(stack.Refusal):
             stack.repair_plan("feature/105", "a" * 40, "b" * 40,
                               "c" * 40, "d" * 40, "refs/howdy/backups/run/105")
@@ -1167,6 +1168,122 @@ class WorktreeAndConflictTests(unittest.TestCase):
         if allow_local_origin:
             allow_fixture_origin(self, origin)
         return repo, old_base, old_head, new_base
+
+    def move_replacement_base(self, repo, new_base):
+        origin = repo.parent / "origin.git"
+        tree = stack.git_at(origin, "rev-parse", new_base + "^{tree}")
+        moved = stack.git_at(origin, "-c", "user.name=Fixture", "-c",
+                             "user.email=fixture@example.invalid", "commit-tree",
+                             tree, "-p", new_base, "-m", "concurrent base movement")
+        stack.git_at(origin, "update-ref", "refs/heads/main", moved, new_base)
+        return moved
+
+    def edit_detached_checkout(self, checkout):
+        stack.git_at(checkout, "commit", "--allow-empty", "-m", "unverified local commit")
+        return stack.git_at(checkout, "rev-parse", "HEAD")
+
+    def test_repair_refuses_moved_base_after_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            confirmed = []
+            ref = "refs/howdy/backups/test/base-intent"
+            with self.assertRaises(stack.Refusal):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True,
+                                    on_push_intent=lambda _: self.move_replacement_base(repo, new_base),
+                                    on_push_confirmed=confirmed.append, fence=FixtureFence(),
+                                    publication_repository="example/repo")
+            self.assertEqual(confirmed, [])
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
+
+    def test_repair_refuses_changed_detached_head_after_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            ref = "refs/howdy/backups/test/changed-head"
+            confirmed = []
+            def change_head(_):
+                checkout = next(w["path"] for w in stack.worktree_inventory(repo) if not w["current"])
+                self.edit_detached_checkout(checkout)
+            with self.assertRaises(stack.Refusal):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True, on_push_intent=change_head,
+                                    on_push_confirmed=confirmed.append, fence=FixtureFence(),
+                                    publication_repository="example/repo")
+            self.assertEqual(confirmed, [])
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
+
+    def test_repair_push_uses_verified_sha_even_if_head_changes_at_push(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            ref = "refs/howdy/backups/test/pinned-source"
+            intents, confirmed, pushes = [], [], []
+            real_git = stack.git_at
+            def git(repository, *args):
+                if args[0] == "push":
+                    self.edit_detached_checkout(repository)
+                    pushes.append(args[-1])
+                return real_git(repository, *args)
+            with patch.object(stack, "git_at", side_effect=git):
+                result = stack.repair_branch(
+                    repo, "feature", old_base, old_head, "main", new_base, ref,
+                    authorized=True, on_push_intent=intents.append,
+                    on_push_confirmed=confirmed.append, fence=FixtureFence(),
+                    publication_repository="example/repo")
+            self.assertEqual(intents, [result["head"]])
+            self.assertEqual(confirmed, intents)
+            self.assertEqual(pushes, [result["head"] + ":refs/heads/feature"])
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), result["head"])
+
+    def test_repair_reports_partial_push_if_base_moves_at_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            confirmed = []
+            ref = "refs/howdy/backups/test/base-confirmation"
+            def confirm(head):
+                confirmed.append(head)
+                self.move_replacement_base(repo, new_base)
+            with self.assertRaises(stack.Refusal):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True, on_push_confirmed=confirm,
+                                    fence=FixtureFence(), publication_repository="example/repo")
+            self.assertEqual(len(confirmed), 1)
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), confirmed[0])
+            self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
+
+    def test_repair_refuses_origin_redirect_at_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            ref = "refs/howdy/backups/test/redirect-confirmation"
+            origin = repo.parent / "origin.git"
+            other = repo.parent / "other.git"
+            confirmed = []
+            def confirm(head):
+                confirmed.append(head)
+                subprocess.run(["git", "clone", "--bare", str(origin), str(other)],
+                               check=True, capture_output=True)
+                stack.git_at(repo, "remote", "set-url", "origin", str(other))
+            with self.assertRaisesRegex(stack.Refusal, "destination outside"):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True, on_push_confirmed=confirm,
+                                    fence=FixtureFence(), publication_repository="example/repo")
+            self.assertEqual(len(confirmed), 1)
+            self.assertEqual(stack.git_at(origin, "rev-parse", "refs/heads/feature"), confirmed[0])
+            self.assertEqual(stack.git_at(repo, "rev-parse", ref), old_head)
+
+    def test_repair_refuses_new_dirty_affected_worktree_after_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, old_base, old_head, new_base = self.fixture(directory)
+            ref = "refs/howdy/backups/test/dirty-after-intent"
+            def dirty(_):
+                (repo / "uncommitted").write_text("preserve this work")
+            with self.assertRaises(stack.Refusal):
+                stack.repair_branch(repo, "feature", old_base, old_head, "main", new_base,
+                                    ref, authorized=True, on_push_intent=dirty,
+                                    fence=FixtureFence(), publication_repository="example/repo")
+            self.assertEqual(stack.remote_branch_head(repo, "feature"), old_head)
+            self.assertEqual((repo / "uncommitted").read_text(), "preserve this work")
 
     def test_inventory_and_dirty_linked_worktree_preflight(self):
         with tempfile.TemporaryDirectory() as directory:

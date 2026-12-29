@@ -733,7 +733,7 @@ def repair_plan(branch, old_base, old_head, new_base, remote_head, backup_ref):
         # Local Git settings must not move other branches or publish tags.
         "rebase_command": ["git", "rebase", "--no-update-refs", "--onto", new_base, old_base],
         "push_command": ["git", "push", "--no-follow-tags", "--force-with-lease=refs/heads/" + branch + ":" + old_head,
-                         "origin", "HEAD:refs/heads/" + branch],
+                         "origin", "<verified-repair-head>:refs/heads/" + branch],
         "requires": ["explicit repair authorization", "clean worktree",
                      "verify patch identity before push"],
     }
@@ -862,15 +862,32 @@ def repair_branch(repository, branch, old_base, old_head, new_base_branch, new_b
                 raise Refusal("Remote head or replacement base changed during repair")
             if on_push_intent is not None:
                 on_push_intent(result_head)
-            # An intent may take time to persist. Recheck the independently
-            # enforced fence and effective push destinations before publication.
+            # Journal persistence is a publication boundary, not a lock.
+            check_origin(worktree, publication_repository)
+            if (remote_branch_head(worktree, branch) != old_head
+                    or remote_branch_head(worktree, new_base_branch) != new_base):
+                raise Refusal("Remote head or replacement base changed after repair intent")
+            refusals = worktree_refusals(worktree_inventory(repository),
+                                         {branch, new_base_branch}, new_base_branch)
+            if refusals:
+                raise Refusal("; ".join(refusals))
+            if (not full_sha(result_head)
+                    or git_at(worktree, "rev-parse", "HEAD") != result_head
+                    or git_at(worktree, "--no-optional-locks", "status",
+                              "--porcelain=v1", "--untracked-files=all")):
+                raise Refusal("Verified detached repair checkout changed after intent")
+            # Never publish mutable HEAD, even if it moves during the push.
+            push = [*proposal["push_command"][1:-1],
+                    result_head + ":refs/heads/" + branch]
             check_origin(worktree, publication_repository)
             require_publication_fence(fence, publication_repository)
-            git_at(worktree, *proposal["push_command"][1:])
+            git_at(worktree, *push)
             if on_push_confirmed is not None:
                 on_push_confirmed(result_head)
-            if remote_branch_head(worktree, branch) != result_head:
-                raise Refusal("Remote branch differs after guarded push")
+            check_origin(worktree, publication_repository)
+            if (remote_branch_head(worktree, branch) != result_head
+                    or remote_branch_head(worktree, new_base_branch) != new_base):
+                raise Refusal("Remote branch or replacement base differs after guarded push")
             return {**verification, "backup_ref": backup_ref, "head": result_head}
         finally:
             # Remove only the disposable worktree created by this invocation.
