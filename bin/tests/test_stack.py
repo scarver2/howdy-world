@@ -2640,7 +2640,8 @@ class SingleExtractionAdapterTests(unittest.TestCase):
                                 captured_base = remote_head(target)
                                 wrong_parent = git("rev-parse", captured_base + "^", cwd=origin)
                                 if invalid_merge_history == "rebase":
-                                    wrong_parent = git("commit-tree", git("rev-parse", head + "^{tree}", cwd=origin),
+                                    wrong_parent = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                                       "commit-tree", git("rev-parse", head + "^{tree}", cwd=origin),
                                                        "-p", captured_base, "-m", "wrong intermediate", cwd=origin)
                                 tree = git("rev-parse", head + "^{tree}", cwd=origin)
                                 sha = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
