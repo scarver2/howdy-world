@@ -2059,6 +2059,83 @@ class GuardedMergeTests(unittest.TestCase):
         self.assertEqual(len(self.writes), 1)
         stack.validate_merge_gate(records[0], self.captured["headRefOid"], self.captured["baseRefOid"])
 
+    def test_final_merge_refuses_state_drift_while_gate_is_persisted(self):
+        # The provider's head-only expected SHA cannot guard a concurrent
+        # base move, nor can it establish that recorded gate evidence is current.
+        for field in ("named head", "named base", "retarget", "hold", "draft",
+                      "approval revoked", "check failed", "queue", "new review",
+                      "new green check", "new contributor", "merge method",
+                      "branch deletion", "queue rule", "trunk protection"):
+            with self.subTest(field=field):
+                self.setUp()
+                recorded = []
+                def persist(evidence):
+                    self.assertEqual(self.writes, [])
+                    recorded.append(evidence)
+                    if field == "named head":
+                        self.tips["feature/104"] = "e" * 40
+                    elif field == "named base":
+                        self.tips["feature/103"] = "e" * 40
+                    elif field == "retarget":
+                        self.remote["baseRefName"] = "main"
+                    elif field == "hold":
+                        self.remote["body"] = "**Do not merge**"
+                    elif field == "draft":
+                        self.remote["isDraft"] = True
+                    elif field == "approval revoked":
+                        self.review["state"] = "DISMISSED"
+                    elif field == "check failed":
+                        self.remote["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+                    elif field == "queue":
+                        self.queued = True
+                    elif field == "new review":
+                        self.review["id"] = 2
+                    elif field == "new green check":
+                        self.independent_check_page = check_page(
+                            self.remote, [check_context(2)])
+                    elif field == "new contributor":
+                        self.commit_actors = ("author", "another")
+                    elif field == "merge method":
+                        self.settings["squashMergeAllowed"] = False
+                    elif field == "branch deletion":
+                        self.settings["deleteBranchOnMerge"] = True
+                    elif field == "queue rule":
+                        self.rules = [{"type": "merge_queue"}]
+                    elif field == "trunk protection":
+                        self.trunk_protected = True
+                with self.assertRaises(stack.Refusal):
+                    self.merge(record_gate=persist)
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(self.writes, [])
+
+    def test_final_merge_refuses_valid_but_different_policy_after_gate_persistence(self):
+        recorded = []
+        def persist(evidence):
+            recorded.append(evidence)
+            # Still not a queue or inherited-policy violation, but the
+            # original admission is no longer the policy observed at write.
+            self.rules = [{"type": "required_status_checks"}]
+        with self.assertRaisesRegex(stack.Refusal, "changed after recording"):
+            self.merge(record_gate=persist)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(self.writes, [])
+
+    def test_final_merge_rechecks_fence_after_reobserving_recorded_gate(self):
+        persisted = []
+        def record(evidence):
+            persisted.append(evidence)
+        def run(*args):
+            result = self.fake(*args)
+            if persisted and any("/git/ref/heads/" in arg for arg in args):
+                self.fence.held = False
+            return result
+        with self.assertRaisesRegex(stack.Refusal, "publication fence"):
+            stack.guarded_merge("example/repo", self.captured, "squash",
+                                authorized=True, run=run, fence=self.fence,
+                                record_gate=record)
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(self.writes, [])
+
     def test_final_merge_refuses_impossible_observation_times_before_write(self):
         for field in ("review", "check_start", "check_complete", "reversed_check", "missing_check"):
             with self.subTest(field=field):

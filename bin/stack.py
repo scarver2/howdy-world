@@ -2280,36 +2280,45 @@ def guarded_merge(repository, captured, method, authorized=False, run=command, f
     number = captured["number"]
     if type(number) is not int or number < 1:
         raise Refusal("Invalid PR number")
-    settings = repository_merge_settings(repository, run=run)
-    validate_merge_method(settings, method)
-    default_branch = (settings.get("defaultBranchRef") or {}).get("name")
-    if not default_branch or (trunk is not None and trunk != default_branch):
-        raise Refusal("Repository default branch is unknown or changed")
-    target = captured["baseRefName"]
-    rules = branch_rules(repository, target, run=run)
-    if any(rule.get("type") == "merge_queue" for rule in rules):
-        raise Refusal("Target requires merge queue; direct merge refused")
-    if target != default_branch:
-        trunk_rules = branch_rules(repository, default_branch, run=run)
-        trunk_protected = branch_protection(repository, default_branch, run=run)
-        refusal = inherited_policy_refusal(default_branch, target, trunk_rules, trunk_protected)
-        if refusal:
-            raise Refusal(refusal)
-    remote = remote_pr(repository, number, run=run)
-    validate_remote(remote, captured["headRefName"], captured["baseRefName"])
-    validate_stage_gate(remote, captured, fresh_since)
-    validate_pr_identity(read_pr_identity(repository, number, run=run), number,
-                         captured["headRefName"], captured["headRefOid"],
-                         captured["baseRefName"], captured["baseRefOid"], require_ready=True)
-    require_named_refs(repository, [(captured["headRefName"], captured["headRefOid"]),
-                                    (captured["baseRefName"], captured["baseRefOid"])], run=run)
+    def observe_gate():
+        settings = repository_merge_settings(repository, run=run)
+        validate_merge_method(settings, method)
+        default_branch = (settings.get("defaultBranchRef") or {}).get("name")
+        if not default_branch or (trunk is not None and trunk != default_branch):
+            raise Refusal("Repository default branch is unknown or changed")
+        target = captured["baseRefName"]
+        rules = branch_rules(repository, target, run=run)
+        if any(rule.get("type") == "merge_queue" for rule in rules):
+            raise Refusal("Target requires merge queue; direct merge refused")
+        trunk_rules, trunk_protected = None, None
+        if target != default_branch:
+            trunk_rules = branch_rules(repository, default_branch, run=run)
+            trunk_protected = branch_protection(repository, default_branch, run=run)
+            refusal = inherited_policy_refusal(default_branch, target, trunk_rules, trunk_protected)
+            if refusal:
+                raise Refusal(refusal)
+        remote = remote_pr(repository, number, run=run)
+        validate_remote(remote, captured["headRefName"], captured["baseRefName"])
+        validate_stage_gate(remote, captured, fresh_since)
+        validate_pr_identity(read_pr_identity(repository, number, run=run), number,
+                             captured["headRefName"], captured["headRefOid"],
+                             captured["baseRefName"], captured["baseRefOid"], require_ready=True)
+        require_named_refs(repository, [(captured["headRefName"], captured["headRefOid"]),
+                                        (captured["baseRefName"], captured["baseRefOid"])], run=run)
+        validate_gate_times(remote, datetime.now(timezone.utc).isoformat())
+        return remote, (settings, rules, trunk_rules, trunk_protected)
+
+    remote, policy = observe_gate()
     require_publication_fence(fence, repository)
     if not callable(record_gate):
         raise Refusal("Durable final merge gate recorder required")
-    validate_gate_times(remote, datetime.now(timezone.utc).isoformat())
-    record_gate(remote)
-    # Receipt persistence may fail or the publication fence may expire. In
-    # either case no merge request may be issued from this admission attempt.
+    record_gate(deepcopy(remote))
+    # Receipt persistence is not a publication lock. Refuse if anything in
+    # the recorded admission or observed policy changes while saving it.
+    require_publication_fence(fence, repository)
+    final_remote, final_policy = observe_gate()
+    if final_remote != remote or final_policy != policy:
+        raise Refusal("Merge gate evidence or repository policy changed after recording")
     require_publication_fence(fence, repository)
     response = json.loads(run("gh", "api", "--method", "PUT",
                               f"repos/{repository}/pulls/{number}/merge",
