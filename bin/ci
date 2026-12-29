@@ -51,6 +51,12 @@ if ! bash "$ROOT_DIR/bin/tests/clojure_namespaces.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
+# The stack planner's tests use a fake gh and never contact GitHub.
+require_command python3
+if ! python3 -m unittest discover -s "$ROOT_DIR/bin/tests" -p test_stack.py; then
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+fi
+
 contracts_exit_if_failed
 
 # TODO: continue with docker builds / tests

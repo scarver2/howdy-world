@@ -130,6 +130,17 @@ build output) fails it locally but not in CI.
 - Conventional Commits. Never force-push `master`; never `--no-verify`.
 - PR body: `## Summary`, `## Test plan`.
 
+## 6. Selective stack merges
+
+To see what merging part of a native PR stack would involve, run
+`bin/github stack merge --only PR --dry-run` (or `--plan=json`), and `bin/github stack verify` to
+check a stack's order. See [STACK_MERGE.md](STACK_MERGE.md).
+
+- The command only plans. It cannot merge, push, retarget or regroup anything, and a plan without
+  blockers is not permission to do so.
+- Treat every blocker as a stop. Never take a layer out of a stack to escape the trunk's rules.
+- Do not merge an interior layer with GitHub's web merge button in place of a plan.
+
 —
 Stan Carver II
 Made in Texas 🤠
