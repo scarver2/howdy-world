@@ -452,6 +452,8 @@ class RefusalTests(PlannerCase):
                 ("draft", first, pr(101, isDraft=True)), ("title hold", first, pr(101, title="HOLD: wait")),
                 ("label hold", first, pr(101, labels={"nodes": [{"name": "hold"}]})),
                 ("queue", first, pr(101, mergeQueueEntry={"id": "q"})),
+                ("unselected queue", first, pr(103, mergeQueueEntry={"id": "q"})),
+                ("unselected auto-merge", first, pr(102, autoMergeRequest={"enabledAt": T0})),
                 ("auto-merge", first, pr(101, autoMergeRequest={"enabledAt": T0})),
                 ("mergeable", first, pr(101, mergeable="CONFLICTING")),
                 ("merge state", first, pr(101, mergeStateStatus="BLOCKED")),
@@ -481,7 +483,7 @@ class RefusalTests(PlannerCase):
             gh.prs[101].update(title="Add another endpoint", body="More", labels={"nodes": [{"name": "ruby"}]},
                                reviewDecision="APPROVED")
             gh.prs[102].update(isDraft=True, mergeable="UNKNOWN", mergeStateStatus="UNSTABLE",
-                               reviewDecision="REVIEW_REQUIRED", autoMergeRequest={"enabledAt": T0})
+                               reviewDecision="REVIEW_REQUIRED")
             gh.checks[102] = [check("ci", "FAILURE")]
             gh.open_prs.append({"number": 200, "head": "new", "base": "main", "head_repo": REPO})
             gh.settings["rebaseMergeAllowed"] = False
@@ -582,6 +584,22 @@ class BlockerTests(PlannerCase):
         self.gh.prs[103]["labels"]["nodes"] = [{"name": "on-hold"}]
         self.assert_blocked("PR #103: held")
         self.assertEqual(self.invoke("verify")[0], 0)
+
+    def test_queued_or_auto_merging_unselected_layers_block_the_whole_stack(self):
+        for selected, other in ((101, 103), (103, 101)):
+            for change in ({"mergeQueueEntry": {"id": "q"}},
+                           {"autoMergeRequest": {"enabledAt": T0}}):
+                with self.subTest(selected=selected, other=other, change=change):
+                    self.gh = FakeGitHub()
+                    self.gh.prs[other].update(change)
+                    self.assert_blocked(f"PR #{other}: queued, or auto-merge is enabled",
+                                        "--only", str(selected))
+                    self.gh.prs[other]["body"] = "HOLD: wait"
+                    result = self.plan("--only", str(selected))
+                    self.assertIn(f"PR #{other}: held, and the merge would affect it", result["blockers"])
+                    self.assertIn(f"PR #{other}: queued, or auto-merge is enabled, and the merge would affect it",
+                                  result["blockers"])
+                    self.assertEqual(self.invoke("verify")[0], 0)
 
     def test_every_problem_is_listed_at_once(self):
         self.gh.prs[101]["isDraft"] = True
@@ -775,6 +793,22 @@ class HoldTests(unittest.TestCase):
                      "- a\n    - Hold the scroll position"):
             with self.subTest(body=body):
                 self.assertFalse(stack.body_has_hold(body))
+
+    def test_fences_on_list_item_lines(self):
+        for body, held in (
+                ("- ```text\n  example\n  ```\n  HOLD: wait", True),
+                ("- ```text\n  HOLD: example\n  ```", False),
+                ("1. ~~~text\n   HOLD: example\n   ~~~\n   HOLD: wait", True),
+                ("1. ~~~text\n   HOLD: example\n   ~~~", False),
+                ("- - ```text\n    HOLD: example\n    ```\n    HOLD: wait", True),
+                ("- - ```text\n    HOLD: example\n    ```", False),
+                ("> [!WARNING]\n> - ```text\n>   HOLD: example\n>   ```\n>   HOLD: wait", True),
+                ("> [!WARNING]\n> - ```text\n>   HOLD: example\n>   ```", False),
+                ("-     HOLD: code", False),
+                ("- ```text\n  - HOLD: example\n  ```\n- HOLD: wait", True),
+                ("- ```text\n  - HOLD: example\n  ```", False)):
+            with self.subTest(body=body):
+                self.assertIs(stack.body_has_hold(body), held)
 
     def test_hold_markers(self):
         for label in ("on-hold", "On Hold", "on_hold", "hold", "held", "blocked", "do not merge", "merge-hold"):

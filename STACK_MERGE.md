@@ -34,8 +34,8 @@ selector) returns exit code 2. The default merge method is `squash`. The command
 
 These appear in a complete plan, with a non-zero exit code:
 
-- **PR state:** draft, queued, auto-merge enabled, not mergeable, or a trunk that has moved since
-  the PR was last pushed.
+- **PR state:** a selected PR is draft, not mergeable, or has a trunk that has moved since
+  the PR was last pushed; any PR in the stack is queued or has auto-merge enabled.
 - **Review:** no approval of the exact head by a trusted reviewer (owner, member or collaborator)
   who neither opened the PR nor contributed a commit; an outstanding change request; or a review
   decision other than approved. GitHub gives no decision when the repository does not require

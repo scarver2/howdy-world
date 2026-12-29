@@ -327,6 +327,19 @@ def body_has_hold(body):
             fence = None  # Leaving an item also ends its code block.
         line = line[items[-1] if items else 0:]
 
+        # A list marker may introduce a fenced block on the same line.
+        # Consume valid list prefixes before looking for a fence, but never
+        # interpret code inside an already open fence as a list.
+        item = False
+        if fence is None:
+            while not re.fullmatch(r" *([-*_])(?: *\1){2,} *", line):
+                prefix = re.match(r" {0,3}(?:[-*+]|[0-9]{1,9}[.)]) {1,4}(?! )", line)
+                if not prefix:
+                    break
+                items.append((items[-1] if items else 0) + prefix.end())
+                line = line[prefix.end():]
+                item = True
+
         # As on GitHub, backtick fence info cannot contain a backtick and a
         # closing fence cannot contain a language name or other text.
         delimiter = re.match(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$", line)
@@ -340,14 +353,12 @@ def body_has_hold(body):
             continue
         if fence or re.fullmatch(r" *([-*_])(?: *\1){2,} *", line):
             continue
-        item = re.match(r" {0,3}(?:[-*+]|[0-9]{1,9}[.)]) {1,4}(?! )", line)
+        # Strip a heading or task marker (only inside a list item) and
+        # optional warning icon. Do not strip invalid list prefixes: extra
+        # indentation can make the content an indented code block.
+        marker = re.sub(r"^ {0,3}(?:#{1,6}[ \t]+)?", "", line)
         if item:
-            items.append((items[-1] if items else 0) + item.end())
-
-        # Strip one heading/list/task prefix and optional warning icon.
-        marker = re.sub(r"^ {0,3}(?:#{1,6}[ \t]+)?"
-                        r"(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?",
-                        "", line)
+            marker = re.sub(r"^\[[ xX]\][ \t]+", "", marker)
         marker = re.sub(r"^[*_]*(?:(?:⛔|🚫|⚠)\ufe0f?[ \t]*)?[*_\[]*", "", marker).casefold()
         hold = r"(?:merge[- ]hold|hold|held|on[- ]hold)"
         directive = (r"(?:please,?[ \t]+[*_]*)?do[- ]not[- ]merge\b"
@@ -519,8 +530,12 @@ def build_plan(settings, stack, selected, method=None):
                 blockers, failures = gate(repository, pr)
                 result["blockers"] += blockers
                 result["check_failures"] += failures
-            elif pr["hold"]:
-                result["blockers"].append(f"PR #{pr['number']}: held, and the merge would affect it")
+            else:
+                if pr["hold"]:
+                    result["blockers"].append(f"PR #{pr['number']}: held, and the merge would affect it")
+                if pr["mergeQueueEntry"] is not None or pr["autoMergeRequest"] is not None:
+                    result["blockers"].append(f"PR #{pr['number']}: queued, or auto-merge is enabled, "
+                                              "and the merge would affect it")
         affected = [entry["branch"] for entry in result["before"] if entry["number"] in result["repairs"]]
         targets = [stage["configured_base"] for stage in result["stages"]]
         classic = {pr["baseRefName"]: pr["baseRef"]["refUpdateRule"] for pr in prs}
