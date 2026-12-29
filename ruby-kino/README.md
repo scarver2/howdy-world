@@ -6,11 +6,13 @@ This example intentionally uses a `Ractor.shareable_proc` and runs Kino in `:rac
 
 ## Prerequisites
 
-Ruby 4.0.6, the version pinned in the `Gemfile`. `brew install ruby` installs whatever Ruby Homebrew currently ships, which may not be 4.0.6, so use a version manager to select it, for example:
+Ruby 4.1.0, the version pinned in the `Gemfile`. `brew install ruby` installs whatever Ruby Homebrew currently ships, which may not be 4.1.0, so use a version manager to select it, for example:
 
 ```bash
-mise use ruby@4.0.6
+mise use ruby@4.1.0
 ```
+
+Kino 0.8.2 is built from its source gem for Ruby 4.1.0; install a Rust toolchain, C build tools, and libclang on your development machine. The Dockerfile supplies these build prerequisites.
 
 ## Run locally
 

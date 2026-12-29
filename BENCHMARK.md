@@ -66,3 +66,22 @@ ruby-falcon               16085.5612   1.2          2.1          0
 ruby-passenger            22782.7503   0.9          1.3          0
 ruby-webrick              4548.4592    4.4          5.7          0
 ```
+
+### Node.js native HTTP (2026-12-26)
+
+A separate `bin/benchmark` measurement on an isolated GitHub-hosted x86_64 Docker runner,
+with only Node.js and the root NGINX proxy/dashboard stack running. Node v24.24.0,
+hey v0.1.5, 20 concurrent clients for 5s; zero failed requests. This measures PR head
+`b72c2b7b73798e96253b316f38dedbf755d5094d` (tested merge commit
+`b33431b328909a89fde967a55736fc83fa072c68`) after the request-time DNS proxy correction.
+The [hosted job](https://github.com/scarver2/howdy-world/actions/runs/52052495766/job/160946602930)
+and [durable benchmark receipt](javascript-node/BENCHMARK.md) record the actual run. The
+original [benchmark artifact](https://github.com/scarver2/howdy-world/actions/runs/52052495766/artifacts/17952832975)
+is retained temporarily by GitHub Actions. Do not compare directly with the earlier tables, which were measured
+on different setups.
+
+```text
+Endpoint                  Req/sec      Avg(ms)      P95(ms)      Errors
+--------                  --------     -------      -------      ------
+javascript-node           3218.1537    6.2          35.4         0
+```

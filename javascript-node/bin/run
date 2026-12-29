@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# javascript-node/bin/run
+
+source "$(dirname "$0")/_lib.sh"
+
+banner
+
+local_compose -f compose.dev.yml up --build --remove-orphans "$@"

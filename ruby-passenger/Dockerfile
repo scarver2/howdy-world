@@ -1,5 +1,5 @@
 # ruby-passenger/Dockerfile
-FROM ruby:4.0.10-slim
+FROM ruby:4.1.0-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential procps ca-certificates curl libcurl4-openssl-dev libssl-dev libpcre2-dev zlib1g-dev && rm -rf /var/lib/apt/lists/*
 RUN gem update --system 4.1.0 --no-document && gem install bundler:4.1.0 --no-document

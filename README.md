@@ -14,6 +14,21 @@ open http://howdy.localhost
 ```
 The page will open with a list of endpoints of the currently supported languages, each clickable to demonstrate NGINX' reverse proxy functionality.
 
+The root lifecycle commands (`bin/build`, `bin/up`, `bin/down`, and `bin/logs`,
+including start/stop/restart aliases) and `bin/doctor` use only a local Unix
+Docker socket. Explicit `HOWDY_CI_DOCKER_CONTEXT` takes priority; otherwise
+a single ambient `DOCKER_HOST` or `DOCKER_CONTEXT` is honored only when it
+resolves to a local Unix socket. Without either, the saved context is used.
+Ambiguous or non-Unix targets are refused before daemon operations.
+Builds use disposable local builder state; logs and teardown do not depend on
+allocating that state. Compose dotenv loading is disabled to prevent hidden
+build routing. If a dotenv file may have selected your existing project's
+name, export the intended `COMPOSE_PROJECT_NAME` explicitly (not a guessed
+default) before running any lifecycle command. For example, select a known
+local context and project with
+`HOWDY_CI_DOCKER_CONTEXT=default COMPOSE_PROJECT_NAME=howdy-world bin/up`.
+This is protection against accidental remote use, not an access boundary.
+
 ### Use Atlantis instead of local Docker
 
 The Docker daemon runs on Atlantis; the Docker CLI and Compose plugin run on your workstation. Configure an SSH alias named `atlantis-docker` with key-only access and a pinned host key, then create the local context once:
@@ -31,6 +46,8 @@ bin/atlantis doctor
 
 The overlay uses Compose's `!override` tag, so `bin/atlantis` needs the Docker Compose plugin at v2.24.4 or later, and refuses every operation, `down` included, on an older or unreadable one. Before taking over the shared stack from another workstation, run `bin/atlantis config` there. It parses the overlay, so a workstation that couldn't stop the stack finds out before it needs to.
 
+Node.js is implemented and hosted-tested but its Atlantis deployment remains held. The Atlantis overlay omits it from the default enabled services; the wrapper refuses explicit Node.js build/up and fails closed if the held service appears in the resolved project. Local and hosted root Compose still include Node.js. A separate authorized change must lift this guard; merge is not deployment approval.
+
 `bin/atlantis` guards against mistakes on your workstation. It is not an access boundary: what the SSH account can do on Atlantis is decided on Atlantis.
 
 UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes the proxy on port **8088** instead (set `HOWDY_ATLANTIS_HTTP_PORT` to a port from 1024 to 65535 to pick another). `bin/atlantis doctor` checks that:
@@ -39,7 +56,7 @@ UGOS keeps host port 80 on Atlantis for its own web UI, so the overlay publishes
 - that nginx container is the one publishing the port;
 - `http://atlantis.local:<port>/`, sent to the SSH route's host, serves the Howdy World dashboard, with the transfer completing.
 
-Each check needs its command to succeed as well as its output to match. curl runs with `-q`, so no curl config file can redirect the request. A 2xx from some other workload on that port fails the check. The dashboard is recognised by its page title, a light marker that it is Howdy World, not proof of which revision is running. The HTTP check is sent to the `atlantis-docker` SSH route's configured host name, which doctor reads with `ssh -G`. That evaluates your SSH config (including any `Match exec`) without connecting to the host. The check goes there with curl's `--connect-to`, keeping `atlantis.local` as the name, so an unrelated host answering for `atlantis.local` can't pass it. This binds the check to the configured name, not to an authenticated SSH peer or IP address: if DNS for that name changes, the check follows it. doctor fails on a route whose jump host or proxy command is anything other than `none`, checking each record on its own. A rejected endpoint is never printed, because it could carry a password. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` works out which daemon Docker would use and refuses anything that isn't local, Atlantis included: a Unix socket, a named pipe, or TCP on loopback (`localhost`, `127.0.0.1` or `[::1]`). It also refuses when both `DOCKER_HOST` and `DOCKER_CONTEXT` are set.
+Each check needs its command to succeed as well as its output to match. curl runs with `-q`, so no curl config file can redirect the request. A 2xx from some other workload on that port fails the check. The dashboard is recognised by its page title, a light marker that it is Howdy World, not proof of which revision is running. The HTTP check is sent to the `atlantis-docker` SSH route's configured host name, which doctor reads with `ssh -G`. That evaluates your SSH config (including any `Match exec`) without connecting to the host. The check goes there with curl's `--connect-to`, keeping `atlantis.local` as the name, so an unrelated host answering for `atlantis.local` can't pass it. This binds the check to the configured name, not to an authenticated SSH peer or IP address: if DNS for that name changes, the check follows it. doctor fails on a route whose jump host or proxy command is anything other than `none`, checking each record on its own. A rejected endpoint is never printed, because it could carry a password. It also reports a **full stack** (every service running) or a **partial stack** (how many are). It doesn't check that every endpoint you started is healthy or up to date. The local `bin/doctor` uses the same selection and explicit-project rules as the local lifecycle commands; non-Unix sockets, including loopback TCP and named pipes, are not a supported lifecycle target.
 
 Rather than typing Atlantis's address, add a DNS CNAME such as `howdy.<lan-domain>` that points at Atlantis, then open:
 
@@ -74,6 +91,7 @@ If `bin/atlantis info` reports `This account is currently not available`, SSH au
 * [JavaScript](./javascript)
     * [Inertia](./javascript-inertia)
     * [jQuery](./javascript-jquery)
+    * [Node.js (native HTTP)](./javascript-node)
     * [React](./javascript-react)
     * [Stimulus](./javascript-stimulus)
     * [Vue](./javascript-vue)

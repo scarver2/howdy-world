@@ -5,6 +5,19 @@ compose() {
   docker compose -f "$COMPOSE_FILE" "$@"
 }
 
+# Called only by the ordinary root lifecycle entrypoints, not by endpoint
+# scripts or bin/atlantis. Resolve once, before even listing services, so
+# validation and the ensuing operation cannot switch to another daemon.
+use_local_root_compose() {
+  source "$ROOT_DIR/bin/functions/local_docker.sh"
+  require_command docker
+  require_explicit_compose_project "$COMPOSE_FILE"
+  ROOT_LOCAL_DOCKER_ENDPOINT="$(local_lifecycle_docker_endpoint)" || abort "Select a local Unix Docker context using HOWDY_CI_DOCKER_CONTEXT; remote daemons are refused."
+  compose() {
+    ci_local_docker "$ROOT_LOCAL_DOCKER_ENDPOINT" compose -f "$COMPOSE_FILE" "$@"
+  }
+}
+
 compose_add_service_from_template() {
   local endpoint="$1"
   local port="$2"

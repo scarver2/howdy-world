@@ -37,12 +37,18 @@ case "$op" in
 esac
 for svc in "$@"; do
   [[ "$svc" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Refusing service name '$svc'." >&2; exit 2; }
+  if [[ "$svc" == javascript-node && ( "$op" == build || "$op" == up ) ]]; then
+    echo "Node.js deployment is held pending separate authorization." >&2
+    exit 2
+  fi
 done
 
 # Inherited variables must not redirect the daemon, files, project, profiles or builder.
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH \
   COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR \
   BUILDX_BUILDER BUILDX_CONFIG BUILDKIT_HOST
+# An explicit empty value also prevents a project .env from enabling profiles.
+export COMPOSE_PROFILES=''
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PROJECT=howdy-world
@@ -136,6 +142,10 @@ check_builder() {
 check_services() {
   local known svc
   known="$(compose config --services)"
+  if [[ "$op" == build || "$op" == up ]] && grep -qx javascript-node <<<"$known"; then
+    echo "Refusing Atlantis build/up: held Node.js service is enabled in the resolved project." >&2
+    exit 2
+  fi
   for svc in "$@"; do
     grep -qx -- "$svc" <<<"$known" || { echo "Unknown service '$svc'." >&2; exit 2; }
   done
