@@ -1,0 +1,16 @@
+# javascript-node/Dockerfile.dev
+FROM node:24.24.0-bookworm-slim
+WORKDIR /app
+
+ENV NODE_ENV=development \
+    HOST=0.0.0.0 \
+    PORT=3000
+
+COPY package.json package-lock.json ./
+RUN npm ci --offline --ignore-scripts --no-audit --no-fund
+COPY server.js ./
+COPY tests ./tests
+
+USER node
+EXPOSE 3000
+CMD ["node", "--watch", "server.js"]

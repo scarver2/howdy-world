@@ -72,8 +72,8 @@
   - [x] Inertia
   - [x] jQuery
   - [ ] Next
+  - [x] [Node.js (native HTTP)](./javascript-node)
   - [ ] Nuxt
-  - [ ] Node
   - [ ] React
   - [x] Stimulus
   - [ ] Svelte
@@ -500,6 +500,10 @@ TODO: conform and merge this list below into the above
 - [x] Rust Topcoat
 - [x] Zig
 
+## Verified implementation (not deployed)
+
+- [x] Node.js native HTTP — hosted verification and benchmark; deployment not authorized
+
 ## Pending / Planned
 
 - [ ] Ada
@@ -517,7 +521,6 @@ TODO: conform and merge this list below into the above
 - [ ] Ember
 - [ ] Next.js
 - [ ] Nuxt
-- [ ] Node (plain)
 - [ ] React
 - [ ] Svelte
 - [ ] TypeScript (full native endpoint)

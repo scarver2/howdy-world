@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# javascript-node/bin/setup
+
+source "$(dirname "$0")/_lib.sh"
+
+banner
+
+require_node
+npm ci --offline --ignore-scripts --no-audit --no-fund "$@"

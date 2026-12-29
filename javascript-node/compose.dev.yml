@@ -1,0 +1,10 @@
+# javascript-node/compose.dev.yml
+services:
+  javascript-node:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    ports:
+      - "127.0.0.1:3035:3000"
+    volumes:
+      - .:/app:ro
