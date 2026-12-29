@@ -275,7 +275,7 @@ if out="$(PATH="$TMP/failed-temp:$PATH" TMPDIR="$TMP/no-such-directory" \
   echo 'Accepted failed temporary state allocation' >&2; exit 1
 fi
 [[ "$out" == *'Unable to create disposable Buildx state.'* ]]
-[[ "$(wc -l < "$CALLS")" == 2 ]]
+[[ "$(wc -l < "$CALLS" | tr -d ' ')" == 2 ]]
 [[ "$(sort -u "$CALLS")" == 'mktemp failure' ]]
 # Recovery still reaches Docker when both temp allocations would fail.
 : > "$CALLS"
