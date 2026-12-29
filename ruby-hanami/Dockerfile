@@ -1,5 +1,5 @@
 # ruby-hanami/Dockerfile
-FROM ruby:3.4.5-slim AS build
+FROM ruby:4.1.0-slim AS build
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends build-essential \
@@ -10,7 +10,7 @@ WORKDIR /app
 COPY Gemfile Gemfile.lock ./
 RUN bundle install
 
-FROM ruby:3.4.5-slim
+FROM ruby:4.1.0-slim
 
 WORKDIR /app
 
