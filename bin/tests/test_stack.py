@@ -56,13 +56,13 @@ class FakeGitHub:
     def __init__(self, layers=3):
         self.calls = []
         self.page_size = 100
-        self.changes = {}  # Applied to a selected PR partway through reading it.
+        self.when = None  # (path, change): call change once, after that path is first read.
         self.settings = {"nameWithOwner": REPO, "defaultBranchRef": {"name": "main"},
                          "deleteBranchOnMerge": False, "mergeCommitAllowed": True,
                          "squashMergeAllowed": True, "rebaseMergeAllowed": True}
         self.current = {"number": 101, "url": f"https://github.com/{REPO}/pull/101"}
         self.memberships = [42]
-        self.protected, self.rules = set(), {}
+        self.protected, self.classic, self.rules = set(), set(), {}
         self.prs, self.reviews, self.commits, self.checks = {}, {}, {}, {}
         base, base_sha = "main", sha(100)
         for number in range(101, 101 + layers):
@@ -73,7 +73,8 @@ class FakeGitHub:
                 "isDraft": False, "isCrossRepository": False, "title": "Add endpoint",
                 "body": "PRIVATE BODY", "reviewDecision": None, "mergeStateStatus": "CLEAN",
                 "mergeable": "MERGEABLE", "author": user("author"),
-                "headRef": {"target": {"oid": head}}, "baseRef": {"target": {"oid": base_sha}},
+                "headRef": {"target": {"oid": head}},
+                "baseRef": {"target": {"oid": base_sha}, "refUpdateRule": None},
                 "labels": {"nodes": []}, "mergeQueueEntry": None, "autoMergeRequest": None}
             self.reviews[number] = [review("reviewer", head=head)]
             self.commits[number] = [commit(head, user("author"), committer=user("author"))]
@@ -105,7 +106,6 @@ class FakeGitHub:
                 {"contexts": self.page(rows, args)} if rows else None}}]}
         elif "commits(" in query:
             pr["commits"] = self.page(self.commits[number], args)
-            self.prs[number].update(self.changes)
         return {"data": {"repository": {"pullRequest": pr}}}
 
     def answer(self, args):
@@ -132,13 +132,18 @@ class FakeGitHub:
                         for rule in self.rules.get(branch, []))
         if "/branches/" in path:
             branch = unquote(path.split("/branches/")[1])
-            return json.dumps({"name": branch, "protected": branch in self.protected})
+            return json.dumps({"name": branch, "protected": branch in self.protected,
+                               "classic": branch in self.classic})
         raise AssertionError(f"Unexpected call {args}")
 
     def run(self, args, **_):
         self.calls.append(args)
         assert len(self.calls) < 500, "endless paging"
-        return SimpleNamespace(returncode=0, stdout=self.answer(args))
+        result = SimpleNamespace(returncode=0, stdout=self.answer(args))
+        if self.when and args[-1].split("?")[0].endswith(self.when[0]):
+            change, self.when = self.when[1], None
+            change()
+        return result
 
 
 def is_read(args):
@@ -171,6 +176,7 @@ class PlannerCase(unittest.TestCase):
         self.gh = FakeGitHub()
 
     def invoke(self, *args, actions="false"):
+        self.gh.calls = []
         out, err = io.StringIO(), io.StringIO()
         with patch.object(stack.subprocess, "run", self.gh.run), \
                 patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), \
@@ -402,19 +408,108 @@ class RefusalTests(PlannerCase):
                 self.gh.graphql = altered(change)
                 self.assert_refused(text)
 
-    def test_a_pr_that_changes_during_the_read_is_refused(self):
-        for change in ({"isDraft": True}, {"title": "HOLD: wait"}, {"body": "Do not merge"},
-                       {"labels": {"nodes": [{"name": "hold"}]}}, {"mergeQueueEntry": {"id": "q"}},
-                       {"autoMergeRequest": {"enabledAt": T0}}, {"mergeable": "CONFLICTING"},
-                       {"reviewDecision": "CHANGES_REQUESTED"}, {"mergeStateStatus": "BLOCKED"},
-                       {"baseRef": {"target": {"oid": sha(1)}}}):
-            with self.subTest(change=change):
-                self.gh = FakeGitHub()
-                self.gh.changes = change
-                self.assert_refused("PR #101 changed while")
+    def change_during(self, path, change, *args):
+        """Plan once with nothing changing, then with a change right after path is first read."""
         self.gh = FakeGitHub()
-        self.gh.changes = {"title": "Add another endpoint"}
+        self.assertEqual(self.plan(*args)["exit_code"], 0)
+        self.gh.when = (path, lambda: change(self.gh))
+        result = self.plan(*args)
+        self.assertIsNone(self.gh.when, "the change never happened")
+        return result
+
+    def test_a_change_during_the_first_read_refuses_the_plan(self):
+        def pr(number, **change):
+            return lambda gh: gh.prs[number].update(change)
+
+        def outside(gh):
+            gh.open_prs.append({"number": 200, "head": "new", "base": "feature/101", "head_repo": REPO})
+
+        def request_changes(gh):
+            gh.reviews[101].append(review("reviewer", "CHANGES_REQUESTED", sha(101), T2))
+
+        def restart_check(gh):
+            gh.checks[101] = [check("ci", None, "IN_PROGRESS")]
+
+        def regroup(gh):
+            gh.native["pull_requests"].pop()
+
+        def restack(gh):
+            gh.prs[103].update(headRefOid=sha(1), headRef={"target": {"oid": sha(1)}})
+            gh.native["pull_requests"][2]["head"]["sha"] = sha(1)
+        first, last = "/branches/main", "/rules/branches/feature%2F103"
+        for name, path, change in (
+                ("hold on an unselected layer", first, pr(102, body="HOLD: do not merge")),
+                ("outside PR on a stack branch", first, outside),
+                ("later change request", first, request_changes),
+                ("check running again", first, restart_check),
+                ("draft", first, pr(101, isDraft=True)), ("title hold", first, pr(101, title="HOLD: wait")),
+                ("label hold", first, pr(101, labels={"nodes": [{"name": "hold"}]})),
+                ("queue", first, pr(101, mergeQueueEntry={"id": "q"})),
+                ("auto-merge", first, pr(101, autoMergeRequest={"enabledAt": T0})),
+                ("mergeable", first, pr(101, mergeable="CONFLICTING")),
+                ("merge state", first, pr(101, mergeStateStatus="BLOCKED")),
+                ("decision", first, pr(101, reviewDecision="CHANGES_REQUESTED")),
+                ("trunk moved", first, pr(101, baseRef={"target": {"oid": sha(1)}, "refUpdateRule": None})),
+                ("merge method off", last, lambda gh: gh.settings.update(squashMergeAllowed=False)),
+                ("branch deletion on", last, lambda gh: gh.settings.update(deleteBranchOnMerge=True)),
+                ("default branch", last, lambda gh: gh.settings.update(defaultBranchRef={"name": "next"})),
+                ("trunk protected", last, lambda gh: gh.protected.add("main")),
+                ("new trunk rule", last, lambda gh: gh.rules.update(main=["merge_queue"])),
+                ("new layer rule", last, lambda gh: gh.rules.update({"feature/103": ["update"]})),
+                ("stack closed", last, lambda gh: gh.native.update(open=False)),
+                ("stack replaced", last, lambda gh: gh.memberships.append(43)),
+                ("layer removed", last, regroup), ("layer pushed", last, restack)):
+            with self.subTest(change=name):
+                result = self.change_during(path, change)
+                self.assertEqual(result["exit_code"], 4, result)
+                self.assertRegex(result["error"], "^(Changed while|The second read failed)")
+                self.assertNotIn("before", result)
+
+    def test_an_irrelevant_change_does_not_refuse_the_plan(self):
+        def reorder(gh):
+            for rows in (gh.checks[101], gh.open_prs, gh.rules["feature/102"]):
+                rows.reverse()
+
+        def unrelated(gh):
+            gh.prs[101].update(title="Add another endpoint", body="More", labels={"nodes": [{"name": "ruby"}]},
+                               reviewDecision="APPROVED")
+            gh.prs[102].update(isDraft=True, mergeable="UNKNOWN", mergeStateStatus="UNSTABLE",
+                               reviewDecision="REVIEW_REQUIRED", autoMergeRequest={"enabledAt": T0})
+            gh.checks[102] = [check("ci", "FAILURE")]
+            gh.open_prs.append({"number": 200, "head": "new", "base": "main", "head_repo": REPO})
+            gh.settings["rebaseMergeAllowed"] = False
+        self.assertEqual(self.change_during("/branches/main", unrelated)["exit_code"], 0)
+        # GitHub works out the merge state on demand; it adds nothing to a PR that is already blocked.
+        self.gh = FakeGitHub()
+        self.gh.prs[101].update(isDraft=True, mergeStateStatus="UNKNOWN")
+        self.gh.when = ("/branches/main", lambda: self.gh.prs[101].update(mergeStateStatus="BLOCKED"))
+        self.assert_blocked("draft")
+        self.gh = FakeGitHub()
+        self.gh.checks[101] = [check("ci"), check("lint"), check("ci", "SKIPPED")]
+        self.gh.rules = {"feature/102": ["deletion", "required_signatures"]}
+        self.gh.when = ("/rules/branches/feature%2F103", lambda: reorder(self.gh))
         self.assertEqual(self.plan()["exit_code"], 0)
+        self.assertIsNone(self.gh.when)
+
+    def test_verify_is_also_read_twice(self):
+        def verify(path, change):
+            self.gh = FakeGitHub()
+            self.gh.when = (path, lambda: change(self.gh))
+            return self.invoke("verify")[0]
+        self.assertEqual(verify("/pulls", lambda gh: gh.native["pull_requests"].pop()), 4)
+        # verify does not judge holds, so a new one changes nothing.
+        self.assertEqual(verify("/pulls", lambda gh: gh.prs[102].update(title="HOLD: wait")), 0)
+
+    def test_a_failed_second_read_refuses_the_plan(self):
+        for failure in (SimpleNamespace(returncode=1, stdout="secret"),
+                        SimpleNamespace(returncode=0, stdout="secret")):
+            def run(args, **_):
+                return failure if self.gh.when is None else FakeGitHub.run(self.gh, args)
+            with self.subTest(failure=failure):
+                self.gh = FakeGitHub()
+                self.gh.when = ("/rules/branches/feature%2F103", lambda: None)
+                with patch.object(self.gh, "run", run):
+                    self.assert_refused("second read failed|Unexpected response")
 
     def test_verify_uses_the_current_branch_of_this_repository(self):
         code, out, _ = self.invoke("verify")
@@ -491,7 +586,7 @@ class BlockerTests(PlannerCase):
         self.assertEqual(result["exit_code"], 4)
 
     def test_moved_trunk_keeps_the_plan(self):
-        self.gh.prs[101]["baseRef"] = {"target": {"oid": sha(1)}}
+        self.gh.prs[101]["baseRef"]["target"] = {"oid": sha(1)}
         self.assert_blocked("main has moved")
         code, out, _ = self.invoke("verify")
         self.assertEqual(code, 4)
@@ -606,7 +701,6 @@ class BlockerTests(PlannerCase):
         self.gh.settings.update(squashMergeAllowed=True, deleteBranchOnMerge=True)
         self.assert_blocked("deletes merged branches")
 
-
     def test_target_rules_can_forbid_the_merge_method(self):
         def plan(method, *rules):
             self.gh.rules = {"feature/102": list(rules)}
@@ -623,6 +717,37 @@ class BlockerTests(PlannerCase):
                               ("merge", [{"type": "pull_request", "parameters": {}}, "pull_request"])):
             with self.subTest(method=method, rules=rules):
                 self.assertEqual(plan(method, *rules)["exit_code"], 0)
+
+    def test_classic_protection_can_forbid_the_merge_method(self):
+        """Classic protection is separate from rulesets; each reports only its own rules."""
+        for linear, method, expected in ((True, "merge", ["main: its rules do not allow merge merges"]),
+                                         (True, "squash", []), (False, "merge", [])):
+            with self.subTest(linear=linear, method=method):
+                self.gh = FakeGitHub(1)
+                self.gh.protected = self.gh.classic = {"main"}
+                self.gh.prs[101]["baseRef"]["refUpdateRule"] = {"requiresLinearHistory": linear}
+                self.assertEqual(self.plan("--only", "101", "--merge-method", method)["blockers"], expected)
+
+    def test_unreadable_classic_protection_is_a_blocker(self):
+        for classic, rule in (({"main"}, None), ({"main"}, {}), ({"main"}, {"requiresLinearHistory": None})):
+            for method in ("merge", "squash", "rebase"):
+                with self.subTest(rule=rule, method=method):
+                    self.gh = FakeGitHub(1)
+                    self.gh.protected, self.gh.classic = {"main"}, classic
+                    self.gh.prs[101]["baseRef"]["refUpdateRule"] = rule
+                    self.assert_blocked("main: cannot confirm which merge methods", "--only", "101",
+                                        "--merge-method", method)
+        # Rulesets alone also mark a branch as protected; those rules are fully readable.
+        self.gh.classic = set()
+        self.assertEqual(self.plan()["exit_code"], 0)
+
+    def test_protection_details_need_no_extra_calls(self):
+        self.gh = FakeGitHub(1)
+        self.plan()
+        plain = len(self.gh.calls)
+        self.gh.protected = self.gh.classic = {"main"}
+        self.plan()
+        self.assertEqual(len(self.gh.calls), plain)
 
 
 class HoldTests(unittest.TestCase):

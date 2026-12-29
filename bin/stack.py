@@ -105,12 +105,12 @@ def read_all(repository, pr, fields, locate):
 PAGE = "totalCount pageInfo { hasNextPage endCursor }"
 PR_FIELDS = """headRefName baseRefName state isDraft isCrossRepository title body
   reviewDecision mergeStateStatus mergeable author { login ... on Node { id } }
-  headRef { target { oid } } baseRef { target { oid } }
+  headRef { target { oid } } baseRef { target { oid } refUpdateRule { requiresLinearHistory } }
   labels(first: 100) { nodes { name } }
   mergeQueueEntry { id } autoMergeRequest(includeStack: true) { enabledAt }"""
-# Read again at the end: none of these may change while the plan is made.
-GATE_STATE = ("isDraft", "hold", "reviewDecision", "mergeQueueEntry", "autoMergeRequest",
-              "mergeable", "mergeStateStatus", "baseRef")
+# A plan reports what these mean for the merge as blockers, and leaves the raw values out.
+JUDGED_FIELDS = ("isDraft", "hold", "reviewDecision", "mergeQueueEntry", "autoMergeRequest",
+                 "mergeable", "mergeStateStatus", "author")
 REVIEW_FIELDS = f"""reviews(first: 100, after: $cursor) {{ {PAGE} nodes {{
   state authorAssociation submittedAt commit {{ oid }} author {{ login ... on Node {{ id }} }} }} }}"""
 COMMIT_FIELDS = f"""commits(first: 50, after: $cursor) {{ {PAGE} nodes {{ commit {{ oid
@@ -138,8 +138,8 @@ def read_pr(repository, layer):
             raise Refusal(f"PR #{number}: branch {pr[ref + 'Name']} no longer exists")
     if pr["headRef"]["target"]["oid"] != pr["headRefOid"]:
         raise Refusal(f"PR #{number}: branch {pr['headRefName']} moved; run the plan again")
-    # Keep only the decision, never the description itself.
-    pr["hold"] = has_hold(pr["title"], [label["name"] for label in pr["labels"]["nodes"]],
+    # Keep only the decision, never the text it came from.
+    pr["hold"] = has_hold(pr.pop("title"), [label["name"] for label in pr.pop("labels")["nodes"]],
                           pr.pop("body"))
     return pr
 
@@ -150,11 +150,12 @@ def read_checks(repository, pr):
         if commit["oid"] != pr["headRefOid"]:
             raise Refusal(f"PR #{pr['number']}: checks belong to another commit")
         return (commit["statusCheckRollup"] or {}).get("contexts")
-    return [{"name": check["name"], "result": check["conclusion"]
-             if check["status"] == "COMPLETED" else check["status"]}
-            if check["__typename"] == "CheckRun" else
-            {"name": check["context"], "result": check["state"]}
-            for check in read_all(repository, pr, CHECK_FIELDS, locate)]
+    checks = [{"name": check["name"], "result": check["conclusion"]
+               if check["status"] == "COMPLETED" else check["status"]}
+              if check["__typename"] == "CheckRun" else
+              {"name": check["context"], "result": check["state"]}
+              for check in read_all(repository, pr, CHECK_FIELDS, locate)]
+    return sorted(checks, key=lambda check: (check["name"], str(check["result"])))
 
 
 def discover_stack(repository, number=None, anchor=None):
@@ -185,20 +186,27 @@ def discover_stack(repository, number=None, anchor=None):
     return {"number": number, "trunk": native["base"]["ref"], "layers": layers}
 
 
-def read_policy(repository, branch):
+def read_policy(repository, branch, classic_rule):
+    """Combine a branch's rulesets with its classic protection, which GitHub reports apart."""
     path = quote(branch, safe="")
-    data = json.loads(rest(f"repos/{repository}/branches/{path}", "--jq", "{name, protected}"))
+    data = json.loads(rest(f"repos/{repository}/branches/{path}", "--jq",
+                           "{name, protected, classic: .protection.enabled}"))
     if data["name"] != branch or type(data["protected"]) is not bool:
         raise Refusal(f"Unable to read the protection of {branch}")
     rules = rest_rows(f"repos/{repository}/rules/branches/{path}?per_page=100", ".[]")
     methods = {"merge", "squash", "rebase"}
+    # Linear history is the only classic setting that forbids a merge method.
+    linear = (classic_rule or {}).get("requiresLinearHistory")
+    if linear is True:
+        methods -= {"merge"}
+    known = data["classic"] is False or type(linear) is bool
     for rule in rules:
         if rule["type"] == "required_linear_history":
             methods -= {"merge"}
         elif rule["type"] == "pull_request":
             methods &= set((rule.get("parameters") or {}).get("allowed_merge_methods") or methods)
     return {"protected": data["protected"], "rules": sorted({rule["type"] for rule in rules}),
-            "merge_methods": sorted(methods)}
+            "merge_methods": sorted(methods) if known else None}
 
 
 # --- Stack topology -------------------------------------------------------
@@ -465,7 +473,9 @@ def policy_blockers(settings, trunk, result, policies):
     for target in dict.fromkeys(stage["configured_base"] for stage in result["stages"]):
         if "merge_queue" in policies[target]["rules"]:
             blockers.append(f"{target}: merge queue required")
-        if method not in policies[target]["merge_methods"]:
+        if policies[target]["merge_methods"] is None:
+            blockers.append(f"{target}: cannot confirm which merge methods its protection allows")
+        elif method not in policies[target]["merge_methods"]:
             blockers.append(f"{target}: its rules do not allow {method} merges")
     if len(result["before"]) > 1 and (policies[trunk]["protected"] or policies[trunk]["rules"]):
         # GitHub applies the trunk's rules to every layer only while they are stacked.
@@ -483,7 +493,7 @@ def policy_blockers(settings, trunk, result, policies):
 # --- Plans and output -----------------------------------------------------
 
 def build_plan(settings, stack, selected, method=None):
-    """Read everything the plan needs. method is None for verify."""
+    """Read everything else the plan needs. method is None for verify."""
     repository, trunk = settings["nameWithOwner"], stack["trunk"]
     if trunk != settings["defaultBranchRef"]["name"]:
         raise InvalidConfiguration("The stack's trunk is not the default branch")
@@ -513,13 +523,13 @@ def build_plan(settings, stack, selected, method=None):
                 result["blockers"].append(f"PR #{pr['number']}: held, and the merge would affect it")
         affected = [entry["branch"] for entry in result["before"] if entry["number"] in result["repairs"]]
         targets = [stage["configured_base"] for stage in result["stages"]]
-        result["policies"] = {branch: read_policy(repository, branch)
+        classic = {pr["baseRefName"]: pr["baseRef"]["refUpdateRule"] for pr in prs}
+        result["policies"] = {branch: read_policy(repository, branch, classic.get(branch))
                               for branch in dict.fromkeys([trunk, *targets, *affected])}
         result["blockers"] += policy_blockers(settings, trunk, result, result["policies"])
-        for layer, pr in zip(stack["layers"], prs):
-            again = read_pr(repository, layer)
-            if any(again[key] != pr[key] for key in GATE_STATE):
-                raise Refusal(f"PR #{pr['number']} changed while it was being read; run the plan again")
+    for pr in prs:
+        for key in JUDGED_FIELDS:
+            del pr[key]
     result["exit_code"] = 4 if result["blockers"] else 1 if result["check_failures"] else 0
     return result
 
@@ -593,13 +603,7 @@ def parse(argv):
     return args
 
 
-def run(args):
-    if args.operation == "merge" and not (args.dry_run or args.plan):
-        raise Refusal("This command only plans; it cannot merge. Add --dry-run or --plan=json")
-    try:
-        command("gh", "auth", "status", "--hostname", "github.com")
-    except Refusal as exc:
-        raise MissingPrerequisite("The GitHub CLI (gh) must be installed and signed in") from exc
+def read_plan(args):
     settings = json.loads(command(
         "gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef,deleteBranchOnMerge,"
         "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"))
@@ -610,6 +614,26 @@ def run(args):
     selected = select([layer["number"] for layer in stack["layers"]],
                       args.only, args.through, args.start, args.end)
     return build_plan(settings, stack, selected, args.merge_method)
+
+
+def run(args):
+    if args.operation == "merge" and not (args.dry_run or args.plan):
+        raise Refusal("This command only plans; it cannot merge. Add --dry-run or --plan=json")
+    try:
+        command("gh", "auth", "status", "--hostname", "github.com")
+    except Refusal as exc:
+        raise MissingPrerequisite("The GitHub CLI (gh) must be installed and signed in") from exc
+    # GitHub offers no snapshot, so read and judge everything twice. A plan holds each input
+    # that matters, or the decision made from it; other changes do not refuse it.
+    plan = read_plan(args)
+    try:
+        again = read_plan(args)
+    except Refusal as exc:
+        raise Refusal(f"The second read failed; run the plan again: {exc}") from exc
+    if again != plan:
+        changed = ", ".join(key for key in plan if plan[key] != again[key])
+        raise Refusal(f"Changed while it was being read ({changed}); run the plan again")
+    return plan
 
 
 def main(argv=None):

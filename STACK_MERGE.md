@@ -44,8 +44,11 @@ These appear in a complete plan, with a non-zero exit code:
   Commits made by GitHub itself, and by Dependabot, count only with GitHub's valid signature.
 - **Checks:** missing, pending, cancelled or failed. Skipped and neutral checks pass, as they do on GitHub.
 - **Holds:** on a selected PR, or on any other PR in the stack.
-- **Repository rules:** the repository or a target branch's rules do not allow the merge method, a merge queue is required, merged branches
-  are deleted automatically, or a branch that may need repair cannot be rewritten.
+- **Repository rules:** the repository or a target branch does not allow the merge method, a merge
+  queue is required, merged branches are deleted automatically, or a branch that may need repair
+  cannot be rewritten. Both rulesets and classic branch protection are checked. If GitHub does not
+  show the signed-in user a target's classic protection, the plan says it cannot confirm the merge
+  method, and that is a blocker too.
 - **A protected trunk:** GitHub applies the trunk's rules to every layer of a stack. Taking a layer
   out would drop them from the other layers, so any stack of two or more layers is blocked.
 
@@ -56,9 +59,16 @@ linear, a PR comes from a fork, a PR outside the stack uses one of its branches,
 differs from the layer below, or something changed while it was being read. Run it again, or restack
 and push.
 
-Draft, hold, review decision, queue and mergeability are read again at the end, and a change refuses
-the plan. The reads are still not one snapshot. Older-style branch protection shows only as
-"protected", so a merge method it forbids is not reported. A plan describes the moment it was made and does not reserve anything.
+Everything is read and judged twice: repository settings, the stack, open PRs, holds, reviews,
+commits, checks and branch rules. If the two results differ, or the second read fails, no plan is
+shown. Changes that do not affect the plan, such as an edited title or an unrelated new PR, do not
+refuse it. GitHub works out mergeability on demand, so the first plan of a PR may be refused for that
+reason; run it again. A plan for a single PR makes about 20 calls and takes about 10 seconds.
+
+**A plan is not an authorization, and not a guarantee for any later merge.** GitHub offers no way to
+read all of this at one instant, so this is a non-atomic, read-only snapshot. Something can change
+and change back between the two reads, or change right after the second. A plan reserves nothing, and
+anything that merges must check everything again for itself.
 
 ## Marking a hold
 
