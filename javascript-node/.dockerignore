@@ -1,0 +1,10 @@
+# javascript-node/.dockerignore
+node_modules/
+coverage/
+*.md
+compose.yml
+compose.dev.yml
+Dockerfile*
+.dockerignore
+.gitignore
+bin/

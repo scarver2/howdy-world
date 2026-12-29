@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# javascript-node/bin/restart
+
+source "$(dirname "$0")/_lib.sh"
+
+banner
+
+"$SCRIPT_DIR/down"
+exec "$SCRIPT_DIR/up" "$@"

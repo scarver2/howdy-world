@@ -1,0 +1,14 @@
+{
+  "name": "howdy-javascript-node",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": "24.24.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "lint": "node --check server.js && node --check tests/server.test.js",
+    "test": "node --test"
+  }
+}
