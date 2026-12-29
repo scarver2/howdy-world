@@ -9,6 +9,15 @@ if [[ "${1:-}" != stack ]]; then
 fi
 shift
 source "$script_dir/functions/commands.sh"
+
+# Show the shared banner for human output only. The usual version line would run Git.
+export ROOT_DIR="${script_dir%/bin}"
+HW_VERSION="not checked (no Git reads)"
+HW_QUIET="${HW_QUIET:-0}"
+case " $* " in *"=json "*|*" json "*|*" --quiet "*) HW_QUIET=1 ;; esac
+source "$script_dir/functions/banner.sh"
+banner
+
 # Map the shared prerequisite helper's failure to the stack CLI contract.
 if ! (require_command python3 >&2); then
   exit 3

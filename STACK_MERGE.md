@@ -44,7 +44,7 @@ These appear in a complete plan, with a non-zero exit code:
   Commits made by GitHub itself, and by Dependabot, count only with GitHub's valid signature.
 - **Checks:** missing, pending, cancelled or failed. Skipped and neutral checks pass, as they do on GitHub.
 - **Holds:** on a selected PR, or on any other PR in the stack.
-- **Repository rules:** the merge method is not allowed, a merge queue is required, merged branches
+- **Repository rules:** the repository or a target branch's rules do not allow the merge method, a merge queue is required, merged branches
   are deleted automatically, or a branch that may need repair cannot be rewritten.
 - **A protected trunk:** GitHub applies the trunk's rules to every layer of a stack. Taking a layer
   out would drop them from the other layers, so any stack of two or more layers is blocked.
@@ -56,7 +56,9 @@ linear, a PR comes from a fork, a PR outside the stack uses one of its branches,
 differs from the layer below, or something changed while it was being read. Run it again, or restack
 and push.
 
-The reads are not one snapshot. A plan describes the moment it was made and does not reserve anything.
+Draft, hold, review decision, queue and mergeability are read again at the end, and a change refuses
+the plan. The reads are still not one snapshot. Older-style branch protection shows only as
+"protected", so a merge method it forbids is not reported. A plan describes the moment it was made and does not reserve anything.
 
 ## Marking a hold
 
@@ -73,8 +75,8 @@ ignored, so use a label or title when in doubt. Descriptions are never printed.
 ## Output and exit codes
 
 Human output is the default. `--format=json` (or `--plan=json`) prints a plan with
-`schema_version` 1, or an object with `error` and `exit_code`. `--quiet` prints nothing when nothing
-blocks. In GitHub Actions, failures also produce an error annotation.
+`schema_version` 1, or an object with `error` and `exit_code`. `--quiet` drops the banner, and
+prints nothing when nothing blocks; JSON is always printed. In GitHub Actions, failures also produce an error annotation.
 
 | Code | Meaning |
 |---|---|

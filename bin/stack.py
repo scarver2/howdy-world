@@ -108,6 +108,9 @@ PR_FIELDS = """headRefName baseRefName state isDraft isCrossRepository title bod
   headRef { target { oid } } baseRef { target { oid } }
   labels(first: 100) { nodes { name } }
   mergeQueueEntry { id } autoMergeRequest(includeStack: true) { enabledAt }"""
+# Read again at the end: none of these may change while the plan is made.
+GATE_STATE = ("isDraft", "hold", "reviewDecision", "mergeQueueEntry", "autoMergeRequest",
+              "mergeable", "mergeStateStatus", "baseRef")
 REVIEW_FIELDS = f"""reviews(first: 100, after: $cursor) {{ {PAGE} nodes {{
   state authorAssociation submittedAt commit {{ oid }} author {{ login ... on Node {{ id }} }} }} }}"""
 COMMIT_FIELDS = f"""commits(first: 50, after: $cursor) {{ {PAGE} nodes {{ commit {{ oid
@@ -187,9 +190,15 @@ def read_policy(repository, branch):
     data = json.loads(rest(f"repos/{repository}/branches/{path}", "--jq", "{name, protected}"))
     if data["name"] != branch or type(data["protected"]) is not bool:
         raise Refusal(f"Unable to read the protection of {branch}")
-    return {"protected": data["protected"],
-            "rules": sorted({rule["type"] for rule in rest_rows(
-                f"repos/{repository}/rules/branches/{path}?per_page=100", ".[]")})}
+    rules = rest_rows(f"repos/{repository}/rules/branches/{path}?per_page=100", ".[]")
+    methods = {"merge", "squash", "rebase"}
+    for rule in rules:
+        if rule["type"] == "required_linear_history":
+            methods -= {"merge"}
+        elif rule["type"] == "pull_request":
+            methods &= set((rule.get("parameters") or {}).get("allowed_merge_methods") or methods)
+    return {"protected": data["protected"], "rules": sorted({rule["type"] for rule in rules}),
+            "merge_methods": sorted(methods)}
 
 
 # --- Stack topology -------------------------------------------------------
@@ -283,6 +292,7 @@ def body_has_hold(body):
     """
     fence = None
     alert = False
+    items = []  # Text columns of the open list items, outermost first.
     for line in body.splitlines():
         quote = re.match(r"^ {0,3}>[ \t]?(.*)$", line)
         if alert:
@@ -292,10 +302,22 @@ def body_has_hold(body):
                 # An alert's code block cannot hide a later unquoted hold.
                 alert = False
                 fence = None
+                items = []
         elif fence is None and quote:
             alert = bool(re.fullmatch(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*",
                                       quote.group(1), re.IGNORECASE))
+            items = []
             continue
+
+        # Measure indentation from the enclosing list item's text. A line that is still
+        # indented by four or more is code, and matches none of the patterns below.
+        line = line.expandtabs(4)
+        if not line.strip():
+            continue
+        while items and len(line) - len(line.lstrip()) < items[-1]:
+            items.pop()
+            fence = None  # Leaving an item also ends its code block.
+        line = line[items[-1] if items else 0:]
 
         # As on GitHub, backtick fence info cannot contain a backtick and a
         # closing fence cannot contain a language name or other text.
@@ -308,8 +330,11 @@ def body_has_hold(body):
                   and not delimiter.group(2).strip()):
                 fence = None
             continue
-        if fence or line.startswith(("    ", "\t")):
+        if fence or re.fullmatch(r" *([-*_])(?: *\1){2,} *", line):
             continue
+        item = re.match(r" {0,3}(?:[-*+]|[0-9]{1,9}[.)]) {1,4}(?! )", line)
+        if item:
+            items.append((items[-1] if items else 0) + item.end())
 
         # Strip one heading/list/task prefix and optional warning icon.
         marker = re.sub(r"^ {0,3}(?:#{1,6}[ \t]+)?"
@@ -440,6 +465,8 @@ def policy_blockers(settings, trunk, result, policies):
     for target in dict.fromkeys(stage["configured_base"] for stage in result["stages"]):
         if "merge_queue" in policies[target]["rules"]:
             blockers.append(f"{target}: merge queue required")
+        if method not in policies[target]["merge_methods"]:
+            blockers.append(f"{target}: its rules do not allow {method} merges")
     if len(result["before"]) > 1 and (policies[trunk]["protected"] or policies[trunk]["rules"]):
         # GitHub applies the trunk's rules to every layer only while they are stacked.
         blockers.append(f"{trunk} is protected: taking a layer out of the stack would drop "
@@ -489,6 +516,10 @@ def build_plan(settings, stack, selected, method=None):
         result["policies"] = {branch: read_policy(repository, branch)
                               for branch in dict.fromkeys([trunk, *targets, *affected])}
         result["blockers"] += policy_blockers(settings, trunk, result, result["policies"])
+        for layer, pr in zip(stack["layers"], prs):
+            again = read_pr(repository, layer)
+            if any(again[key] != pr[key] for key in GATE_STATE):
+                raise Refusal(f"PR #{pr['number']} changed while it was being read; run the plan again")
     result["exit_code"] = 4 if result["blockers"] else 1 if result["check_failures"] else 0
     return result
 
@@ -531,6 +562,9 @@ def annotate(message):
 
 
 class Parser(argparse.ArgumentParser):
+    def __init__(self, **options):
+        super().__init__(allow_abbrev=False, **options)
+
     def error(self, message):
         # Report usage errors through main, so --format=json gets JSON for them too.
         raise InvalidConfiguration(f"{message}; see --help")

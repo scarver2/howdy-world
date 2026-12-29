@@ -56,6 +56,7 @@ class FakeGitHub:
     def __init__(self, layers=3):
         self.calls = []
         self.page_size = 100
+        self.changes = {}  # Applied to a selected PR partway through reading it.
         self.settings = {"nameWithOwner": REPO, "defaultBranchRef": {"name": "main"},
                          "deleteBranchOnMerge": False, "mergeCommitAllowed": True,
                          "squashMergeAllowed": True, "rebaseMergeAllowed": True}
@@ -104,6 +105,7 @@ class FakeGitHub:
                 {"contexts": self.page(rows, args)} if rows else None}}]}
         elif "commits(" in query:
             pr["commits"] = self.page(self.commits[number], args)
+            self.prs[number].update(self.changes)
         return {"data": {"repository": {"pullRequest": pr}}}
 
     def answer(self, args):
@@ -126,7 +128,8 @@ class FakeGitHub:
             return rows(self.open_prs)
         if "/rules/branches/" in path:
             branch = unquote(path.split("/rules/branches/")[1].split("?")[0])
-            return rows({"type": rule} for rule in self.rules.get(branch, []))
+            return rows(rule if isinstance(rule, dict) else {"type": rule}
+                        for rule in self.rules.get(branch, []))
         if "/branches/" in path:
             branch = unquote(path.split("/branches/")[1])
             return json.dumps({"name": branch, "protected": branch in self.protected})
@@ -220,6 +223,13 @@ class ReadOnlyTests(PlannerCase):
                     log.write_text("")
                     result = subprocess.run(["bash", str(BIN / "github"), "stack", *args], cwd=work,
                                             env=env, capture_output=True, text=True, check=False)
+                    human = args[-1] != "rebase" and "--format=json" not in args and "--quiet" not in args
+                    self.assertEqual(result.stdout.startswith("Howdy World CLI\n"), human)
+                    self.assertEqual(result.stdout.count("Howdy World CLI"), int(human))
+                    if args[-1] == "rebase" or "--format=json" in args:
+                        json.loads(result.stdout)
+                    if "--quiet" in args:
+                        self.assertEqual(result.stdout, "")
                     calls = [tuple(json.loads(line)) for line in log.read_text().splitlines()]
                     self.assertEqual([c for c in calls if not is_read(c)], [])
                     planned = args[0] == "verify" or args[-1] in ("--dry-run", "--quiet", "rebase")
@@ -391,6 +401,20 @@ class RefusalTests(PlannerCase):
             with self.subTest(change=change.__name__):
                 self.gh.graphql = altered(change)
                 self.assert_refused(text)
+
+    def test_a_pr_that_changes_during_the_read_is_refused(self):
+        for change in ({"isDraft": True}, {"title": "HOLD: wait"}, {"body": "Do not merge"},
+                       {"labels": {"nodes": [{"name": "hold"}]}}, {"mergeQueueEntry": {"id": "q"}},
+                       {"autoMergeRequest": {"enabledAt": T0}}, {"mergeable": "CONFLICTING"},
+                       {"reviewDecision": "CHANGES_REQUESTED"}, {"mergeStateStatus": "BLOCKED"},
+                       {"baseRef": {"target": {"oid": sha(1)}}}):
+            with self.subTest(change=change):
+                self.gh = FakeGitHub()
+                self.gh.changes = change
+                self.assert_refused("PR #101 changed while")
+        self.gh = FakeGitHub()
+        self.gh.changes = {"title": "Add another endpoint"}
+        self.assertEqual(self.plan()["exit_code"], 0)
 
     def test_verify_uses_the_current_branch_of_this_repository(self):
         code, out, _ = self.invoke("verify")
@@ -583,7 +607,43 @@ class BlockerTests(PlannerCase):
         self.assert_blocked("deletes merged branches")
 
 
+    def test_target_rules_can_forbid_the_merge_method(self):
+        def plan(method, *rules):
+            self.gh.rules = {"feature/102": list(rules)}
+            return self.plan("--only", "103", "--merge-method", method)
+        linear = "required_linear_history"
+        squash = {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}
+        either = {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "squash"]}}
+        for method, rules in (("merge", [linear]), ("rebase", [squash]), ("merge", [either, squash]), ("merge", [squash, either]),
+                              ("rebase", [linear, either])):
+            with self.subTest(method=method, rules=rules):
+                self.assertEqual(plan(method, *rules)["blockers"],
+                                 [f"feature/102: its rules do not allow {method} merges"])
+        for method, rules in (("squash", [linear, squash, either]), ("rebase", [linear]), ("merge", [either]),
+                              ("merge", [{"type": "pull_request", "parameters": {}}, "pull_request"])):
+            with self.subTest(method=method, rules=rules):
+                self.assertEqual(plan(method, *rules)["exit_code"], 0)
+
+
 class HoldTests(unittest.TestCase):
+    def test_holds_in_nested_lists(self):
+        for body in ("- Notes\n    - HOLD: wait", "- Notes\n  - More\n    - HOLD: wait",
+                     "1. Notes\n\n    HOLD: wait", "- a\n\t- [ ] Do not merge",
+                     "- a\n  - b\n    - c\n      - **Merge hold:** wait",
+                     "- a\n    ```\n    code\n    ```\n    - HOLD: wait",
+                     "- a\n    ```\n    code\nHOLD: wait",
+                     "> [!WARNING]\n> - a\n>     - HOLD: wait"):
+            with self.subTest(body=body):
+                self.assertTrue(stack.body_has_hold(body))
+        for body in ("    - HOLD: code", "\t- HOLD: code", "Text\n\n    - HOLD: code",
+                     "- a\n\n      HOLD: code", "- a\n\nText\n\n    HOLD: code",
+                     "- a\n    - b\n\n          HOLD: code", "* * *\n    HOLD: code",
+                     "- a\n    ```\n    - HOLD: code\n    ```",
+                     "> [!NOTE]\n> - a\n\n    HOLD: code", "- a\n> [!NOTE]\n>     HOLD: code",
+                     "- a\n    - Hold the scroll position"):
+            with self.subTest(body=body):
+                self.assertFalse(stack.body_has_hold(body))
+
     def test_hold_markers(self):
         for label in ("on-hold", "On Hold", "on_hold", "hold", "held", "blocked", "do not merge", "merge-hold"):
             self.assertTrue(stack.has_hold("Add endpoint", [label], ""), label)
@@ -652,6 +712,8 @@ class OutputTests(PlannerCase):
                      "Would retarget #103 to feature/101", "nothing was changed"):
             self.assertIn(text, out)
         self.assertEqual(self.invoke("merge", "--only", "102", "--dry-run", "--quiet"), (0, "", ""))
+        # JSON is asked for explicitly, so --quiet does not remove it.
+        self.assertEqual(json.loads(self.invoke("verify", "--format=json", "--quiet")[1])["exit_code"], 0)
         self.gh.prs[102]["isDraft"] = True
         code, out, err = self.invoke("merge", "--only", "102", "--dry-run", "--quiet", actions="true")
         self.assertEqual(code, 4)
@@ -667,6 +729,8 @@ class OutputTests(PlannerCase):
                      ["merge", "--plan", "json"]):
             code, out, _ = self.invoke(*args)
             self.assertEqual((code, json.loads(out)["exit_code"]), (2, 2))
+        # The launcher looks for whole option names, so shortened ones are refused.
+        self.assertEqual(self.invoke("merge", "--only", "101", "--dry-run", "--qui")[0], 2)
         code, out, err = self.invoke("recover", "r.json")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("invalid choice", err)
