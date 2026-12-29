@@ -1,0 +1,55 @@
+# .github/workflows/ruby-on-rails-development.yml
+name: Verify Rails development bundle
+on:
+  pull_request:
+    paths:
+      - 'ruby-on-rails/**'
+      - '.github/workflows/ruby-on-rails-development.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'ruby-on-rails/**'
+      - '.github/workflows/ruby-on-rails-development.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  development:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify locked Ruby development and test dependencies
+        run: |
+          set -euo pipefail
+          ruby_version=$(cat ruby-on-rails/.ruby-version)
+          ruby_version=${ruby_version#ruby-}
+          bundler_version=$(awk '/^BUNDLED WITH$/ { getline; print $1; exit }' ruby-on-rails/Gemfile.lock)
+          [[ "$ruby_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$bundler_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # The checkout is read-only. All bundle and Rails writes are confined
+          # to the ephemeral GitHub-hosted container, not a shared Docker host.
+          unset DOCKER_CONTEXT DOCKER_HOST
+          docker --host unix:///var/run/docker.sock run --rm \
+            --mount "type=bind,source=$PWD,target=/source,readonly" \
+            -e CI=true -e BUNDLE_FROZEN=true -e BUNDLE_WITHOUT= \
+            -e BUNDLE_PATH=/tmp/bundle -e "BUNDLER_VERSION=$bundler_version" \
+            -e "EXPECTED_RUBY_VERSION=$ruby_version" \
+            "ruby:$ruby_version" bash -ceu '
+              mkdir /tmp/howdy
+              cp -a /source/bin /source/ruby-on-rails /tmp/howdy/
+              cd /tmp/howdy/ruby-on-rails
+              ruby -e "abort unless RUBY_VERSION == ENV.fetch(%q[EXPECTED_RUBY_VERSION])"
+              gem update --system "$BUNDLER_VERSION" --no-document
+              gem install bundler -v "$BUNDLER_VERSION" --no-document
+              cp Gemfile.lock /tmp/Gemfile.lock.before
+              bundle install
+              bundle check
+              bundle exec ruby -e "require %q[bundler]; abort unless Bundler::VERSION == ENV.fetch(%q[BUNDLER_VERSION]); require %q[debug/prelude]; specs=Bundler::LockfileParser.new(File.read(%q[Gemfile.lock])).specs; %w[debug rbs rdoc irb].each { |name| actual=Gem.loaded_specs.fetch(name).version; abort %(#{name} differs from lockfile) unless specs.any? { |spec| spec.name == name && spec.version == actual } }"
+              RAILS_ENV=test bin/test
+              RAILS_ENV=development bundle exec ruby -e "require_relative %q[config/environment]; require %q[rack/mock]; abort unless Rails.env.development?; response=Rack::MockRequest.new(Rails.application).get(%q[/], %q[HTTP_HOST]=>%q[localhost]); abort %(status=#{response.status}) unless response.status == 200 && response.body.include?(%q[Howdy, World!])"
+              cmp /tmp/Gemfile.lock.before Gemfile.lock
+            '
