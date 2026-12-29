@@ -1,0 +1,4 @@
+# javascript-node/.gitignore
+/node_modules/
+/coverage/
+npm-debug.log*

@@ -82,6 +82,11 @@ services:
     container_name: javascript-jquery
     expose:
       - "8080"
+  javascript-node:
+    build: ./javascript-node
+    container_name: javascript-node
+    expose:
+      - "3000"
   javascript-react:
     build: ./javascript-react
     container_name: javascript-react

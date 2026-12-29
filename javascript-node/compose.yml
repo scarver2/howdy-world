@@ -1,0 +1,6 @@
+# javascript-node/compose.yml
+services:
+  javascript-node:
+    build: .
+    ports:
+      - "127.0.0.1:3035:3000"

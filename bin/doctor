@@ -16,38 +16,12 @@ else
   exit 1
 fi
 
-# This check reads local defaults (compose.yml, BASE_URL), so it only makes
-# sense against a local daemon. Resolve the daemon Docker would use and refuse
-# anything else (Atlantis included; use bin/atlantis doctor there). With both
-# DOCKER_HOST and DOCKER_CONTEXT set, which one wins depends on the Docker
-# version, so refuse that as ambiguous rather than guess.
-if [[ -n "${DOCKER_HOST:-}" && -n "${DOCKER_CONTEXT:-}" ]]; then
-  fail "both DOCKER_HOST and DOCKER_CONTEXT are set; unset one"
-  exit 1
-fi
-if [[ -n "${DOCKER_HOST:-}" ]]; then
-  active_host="$DOCKER_HOST"
-elif ! active_host="$(docker context inspect ${DOCKER_CONTEXT:+"$DOCKER_CONTEXT"} --format '{{.Endpoints.docker.Host}}' 2>/dev/null)"; then
-  fail "could not resolve the Docker context ${DOCKER_CONTEXT:-(current)}"
-  exit 1
-fi
-# Local: a socket, a named pipe, or TCP on loopback. A TCP address must be the
-# whole authority, a loopback host and a numeric port, and nothing else: no
-# userinfo (tcp://localhost:x@remote:2375 connects to remote), no lookalike
-# host, no path.
-loopback_tcp='^tcp://(localhost|127\.0\.0\.1|\[::1\]):[0-9]+$'
-case "$active_host" in
-  unix://*|npipe://*) ;;
-  *)
-    if [[ ! "$active_host" =~ $loopback_tcp ]]; then
-      # Never print the rejected endpoint: it can carry userinfo (a password).
-      fail "the active Docker daemon is not local (a socket, a named pipe, or loopback TCP with a numeric port); for Atlantis run bin/atlantis doctor"
-      exit 1
-    fi ;;
-esac
+# Use the same explicit project and local socket selection as root lifecycle
+# commands. Pin every daemon operation to that socket, not the ambient context.
+use_local_root_compose
 
 # 2) Docker daemon
-if docker info >/dev/null 2>&1; then
+if ci_docker_cli --host "$ROOT_LOCAL_DOCKER_ENDPOINT" info >/dev/null 2>&1; then
   ok "docker daemon reachable"
 else
   fail "docker daemon not reachable (is Docker Desktop / dockerd running?)"
@@ -55,8 +29,8 @@ else
 fi
 
 # 3) Compose plugin
-if docker compose version >/dev/null 2>&1; then
-  ok "docker compose available ($(docker compose version 2>/dev/null | head -n1))"
+if compose version >/dev/null 2>&1; then
+  ok "docker compose available ($(compose version 2>/dev/null | head -n1))"
 else
   fail "docker compose not available (need Docker Compose v2 plugin)"
   exit 1
@@ -71,7 +45,7 @@ else
 fi
 
 # 5) Compose parses + service list
-if svc_list="$(docker compose -f "$COMPOSE_FILE" config --services 2>/dev/null)"; then
+if svc_list="$(compose config --services 2>/dev/null)"; then
   count="$(printf "%s\n" "$svc_list" | sed '/^\s*$/d' | wc -l | tr -d ' ')"
   ok "compose parses; services: $count"
 else
@@ -113,7 +87,7 @@ else
 fi
 
 # 8) Quick hints: are containers running?
-running="$(docker compose -f "$COMPOSE_FILE" ps --status running --quiet 2>/dev/null | wc -l | tr -d ' ' || true)"
+running="$(compose ps --status running --quiet 2>/dev/null | wc -l | tr -d ' ' || true)"
 if [[ "$running" =~ ^[0-9]+$ ]] && (( running > 0 )); then
   ok "containers running: $running"
 else

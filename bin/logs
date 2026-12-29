@@ -2,6 +2,7 @@
 # bin/logs
 
 source "$(dirname "$0")/_lib.sh"
+cd "$ROOT_DIR"
 
 usage() {
   cat <<'USAGE'
@@ -24,6 +25,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
+use_local_root_compose
 banner
 
 if [[ "${1:-}" == "--list" ]]; then
