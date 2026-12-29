@@ -5,5 +5,4 @@ source "$(dirname "$0")/_lib.sh"
 
 banner
 
-# insert build logic here
-abort "Not implemented."
+local_compose -f compose.yml build "$@"

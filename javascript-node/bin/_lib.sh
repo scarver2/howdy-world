@@ -15,11 +15,3 @@ require_node() {
   pinned="$(node -p "require('./package.json').engines.node")"
   [[ "$(node --version)" == "v$pinned" ]] || abort "Install Node.js $pinned before running this command."
 }
-
-local_compose() {
-  require_command docker
-  local endpoint
-  require_explicit_compose_project "${2:-compose.yml}"
-  endpoint="$(local_lifecycle_docker_endpoint)" || abort "Select a local Unix Docker context using HOWDY_CI_DOCKER_CONTEXT; remote daemons are refused."
-  ci_local_docker "$endpoint" compose "$@"
-}

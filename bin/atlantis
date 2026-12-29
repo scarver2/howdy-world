@@ -35,10 +35,22 @@ case "$op" in
   build|up) ;;
   *) echo "Unknown operation '$op'." >&2; usage ;;
 esac
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=bin/functions/atlantis_held.sh
+source "$ROOT_DIR/bin/functions/atlantis_held.sh"
+# Services listed as held in compose.atlantis.yml are never built or started.
+HELD=''
+if [[ "$op" == build || "$op" == up ]]; then
+  HELD="$(atlantis_held_services "$ROOT_DIR/compose.atlantis.yml")" || {
+    echo "Refusing Atlantis $op: could not read the held services in compose.atlantis.yml." >&2
+    exit 2
+  }
+fi
 for svc in "$@"; do
   [[ "$svc" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Refusing service name '$svc'." >&2; exit 2; }
-  if [[ "$svc" == javascript-node && ( "$op" == build || "$op" == up ) ]]; then
-    echo "Node.js deployment is held pending separate authorization." >&2
+  if [[ -n "$HELD" ]] && grep -Fqx -- "$svc" <<<"$HELD"; then
+    echo "Refusing Atlantis $op: '$svc' is held pending separate authorization." >&2
     exit 2
   fi
 done
@@ -50,7 +62,6 @@ unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH \
 # An explicit empty value also prevents a project .env from enabling profiles.
 export COMPOSE_PROFILES=''
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PROJECT=howdy-world
 # UGOS owns host port 80 on Atlantis; the overlay publishes the proxy on this port.
 PORT="${HOWDY_ATLANTIS_HTTP_PORT:-8088}"
@@ -142,10 +153,13 @@ check_builder() {
 check_services() {
   local known svc
   known="$(compose config --services)"
-  if [[ "$op" == build || "$op" == up ]] && grep -qx javascript-node <<<"$known"; then
-    echo "Refusing Atlantis build/up: held Node.js service is enabled in the resolved project." >&2
-    exit 2
-  fi
+  # The overlay should have removed every held service; stop if one is back.
+  for svc in $HELD; do
+    if grep -Fqx -- "$svc" <<<"$known"; then
+      echo "Refusing Atlantis $op: held service '$svc' is enabled in the resolved project." >&2
+      exit 2
+    fi
+  done
   for svc in "$@"; do
     grep -qx -- "$svc" <<<"$known" || { echo "Unknown service '$svc'." >&2; exit 2; }
   done

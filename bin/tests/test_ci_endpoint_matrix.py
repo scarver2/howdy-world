@@ -2,6 +2,7 @@
 # bin/tests/test_ci_endpoint_matrix.py
 import importlib.util
 from pathlib import Path
+import re
 import unittest
 
 spec = importlib.util.spec_from_file_location("matrix", Path(__file__).parents[1] / "ci_endpoint_matrix.py")
@@ -16,9 +17,38 @@ class MatrixTests(unittest.TestCase):
     def test_paths(self):
         self.assertEqual(matrix.select(self.config, self.config, ["README.md"]), [])
         self.assertEqual(matrix.select(self.config, self.config, ["ruby/app.rb"]), ["ruby"])
-        for path in ("_dashboard/www/index.html", "_infrastructure/proxy/nginx/conf.d/dashboard.conf",
+        for path in ("_dashboard/www/assets/howdy.css", "_infrastructure/proxy/nginx/nginx.conf", "_infrastructure/proxy/nginx/conf.d/dashboard.conf",
                      "_infrastructure/proxy/nginx/conf.d/removed.conf"):
             self.assertEqual(matrix.select(self.config, self.config, [path]), ["ruby", "rust"])
+
+    def test_registering_an_endpoint_selects_only_that_endpoint(self):
+        old = {"services": {k: v for k, v in self.config["services"].items() if k != "rust"}}
+        paths = ["_dashboard/www/index.html", "_infrastructure/proxy/nginx/conf.d/rust.conf",
+                 "compose.yml", "compose.atlantis.yml", "README.md", "rust/Dockerfile"]
+        self.assertEqual(matrix.select(self.config, old, paths), ["rust"])
+        self.assertEqual(matrix.select_own(self.config, old, paths, lambda s: True), ["rust"])
+        # The dashboard page alone still gets one job, which checks the page.
+        self.assertEqual(matrix.select(self.config, self.config, paths[:1]), ["ruby"])
+
+    def test_own_checks_need_changed_files_and_a_test_service(self):
+        shared = ["_dashboard/www/index.html", "_infrastructure/proxy/nginx/nginx.conf",
+                  "bin/functions/compose.sh", ".github/workflows/endpoint-smoke.yml"]
+        self.assertEqual(matrix.select_own(self.config, self.config, shared, lambda s: True), [])
+        own = ["ruby/app.rb", "rust/main.rs"]
+        self.assertEqual(matrix.select_own(self.config, self.config, own, lambda s: s == "rust"), ["rust"])
+        old = {"services": {k: v for k, v in self.config["services"].items() if k != "rust"}}
+        with self.assertRaisesRegex(SystemExit, "need a test service.*rust"):
+            matrix.select_own(self.config, old, own, lambda s: False)
+
+    def test_endpoint_workflows_do_not_trigger_on_registration_files(self):
+        # Every endpoint PR changes these. The listed workflows predate this rule.
+        existing = {"astro.yml", "howdy-acceptance.yml", "jquery-browser.yml", "ruby-passenger.yml",
+                    "rust-topcoat.yml"}
+        shared = re.compile(r"""^\s*- ['"]?(compose\.yml|compose\.atlantis\.yml|_dashboard/\S*|README\.md|TODO\.md"""
+                            r"""|BENCHMARK\.md|_infrastructure/proxy/(nginx/)?(conf\.d/)?\*\*?|bin/\*\*)['"]?\s*$""", re.M)
+        workflows = Path(__file__).parents[2] / ".github/workflows"
+        found = {p.name for p in workflows.glob("*.yml") if shared.search(p.read_text())}
+        self.assertEqual(found - existing, set())
 
     def test_smoke_contract_and_its_tests_select_every_endpoint(self):
         for path in (".github/workflows/endpoint-smoke.yml", "bin/ci_endpoint_matrix.py",

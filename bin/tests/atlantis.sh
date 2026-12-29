@@ -88,23 +88,84 @@ refused() {
   [[ ! -s "$CALLS" ]] || { cat "$CALLS" >&2; fail "'$*' reached Docker"; }
 }
 
-# Explicit Node.js deployment remains held; accidental enabled-profile
-# resolution refuses both default and selected build/up before any mutation.
-for operation in build up; do
-  refused "$operation" javascript-node
-  grep -Fq 'Node.js deployment is held pending separate authorization.' "$TMP/error"
-  for selected in '' ruby-webrick; do
-    args=("$operation")
-    [[ -z "$selected" ]] || args+=("$selected")
-    if MOCK_SERVICES='infrastructure_proxy_nginx dashboard ruby-webrick javascript-node' run "${args[@]}"; then
-      fail "held Node accepted for $operation $selected"
-    fi
-    grep -Fq 'held Node.js service is enabled' "$TMP/error"
-    if grep -Eq ' buildx inspect| howdy-world .* (build|up)( |$)' "$CALLS"; then
-      fail 'held Node reached build or start'
-    fi
+# Held services come from compose.atlantis.yml alone: each is refused by name
+# before any Docker call, and also if the resolved project enables it anyway.
+held_checks() { # <wrapper root> <held service>
+  local root="$1" held="$2" operation selected args
+  for operation in build up; do
+    : > "$CALLS"
+    if "$root/bin/atlantis" "$operation" ruby-webrick "$held" > "$TMP/out" 2> "$TMP/error"; then fail "$operation accepted held $held"; fi
+    grep -Fq "'$held' is held pending separate authorization." "$TMP/error" || fail "$operation: wrong reason for $held"
+    [[ ! -s "$CALLS" ]] || fail "$operation of held $held reached Docker"
+    for selected in '' ruby-webrick; do
+      args=("$operation")
+      [[ -z "$selected" ]] || args+=("$selected")
+      : > "$CALLS"
+      if MOCK_SERVICES="infrastructure_proxy_nginx dashboard ruby-webrick $held" "$root/bin/atlantis" "${args[@]}" > "$TMP/out" 2> "$TMP/error"; then
+        fail "enabled held $held accepted for $operation $selected"
+      fi
+      grep -Fq "held service '$held' is enabled" "$TMP/error" || fail "$operation: wrong reason for enabled $held"
+      if grep -Eq ' buildx inspect| howdy-world .* (build|up)( |$)' "$CALLS"; then
+        fail "held $held reached build or start"
+      fi
+    done
   done
+}
+held_checks "$ROOT_DIR" javascript-node
+# One added line holds another endpoint; a profile in any other form, or no
+# overlay at all, refuses build and up rather than losing the hold.
+FIXTURE="$TMP/fixture"
+mkdir -p "$FIXTURE/bin/functions"
+cp "$ROOT_DIR/bin/atlantis" "$FIXTURE/bin/"
+cp "$ROOT_DIR/bin/functions/atlantis_held.sh" "$FIXTURE/bin/functions/"
+cp "$ROOT_DIR/compose.atlantis.yml" "$FIXTURE/"
+echo '  go-gin: {profiles: [atlantis-held]}' >> "$FIXTURE/compose.atlantis.yml"
+held_checks "$FIXTURE" go-gin
+held_checks "$FIXTURE" javascript-node
+unreadable_hold() {
+  local operation
+  for operation in build up; do
+    : > "$CALLS"
+    if "$FIXTURE/bin/atlantis" "$operation" ruby-webrick > "$TMP/out" 2> "$TMP/error"; then fail "$operation passed: $1"; fi
+    grep -Fq 'could not read the held services' "$TMP/error" || fail "$operation: wrong reason: $1"
+    [[ ! -s "$CALLS" ]] || fail "$operation reached Docker: $1"
+  done
+}
+for entry in '  zig:\n    profiles: [atlantis-held]' '  zig: {profiles: ["atlantis-held"]}' '  zig: {profiles: [other]}'; do
+  printf "services:\n$entry\n" > "$FIXTURE/compose.atlantis.yml"
+  unreadable_hold "$entry"
 done
+rm "$FIXTURE/compose.atlantis.yml"
+unreadable_hold 'no overlay'
+
+# bin/ci's hold contract: the list, compose.yml, the resolved project and the
+# dashboard marks must agree. MOCK_DEPLOYED stands in for the rendered project.
+mkdir -p "$FIXTURE/_dashboard/www"
+hold_contract() { # <expected message, or empty for a pass> <held line> <deployed> <dashboard line>
+  local got
+  printf 'services:\n  go: {build: ./go}\n  zig: {build: ./zig}\n' > "$FIXTURE/compose.yml"
+  printf 'services:\n%s\n' "$2" > "$FIXTURE/compose.atlantis.yml"
+  printf '%s\n' '<li><a href="/go/">Go</a></li>' "$4" > "$FIXTURE/_dashboard/www/index.html"
+  got="$(
+    source "$ROOT_DIR/bin/functions/yaml.sh"
+    source "$ROOT_DIR/bin/contracts/atlantis_hold.sh"
+    contract_error() { echo "$1"; }
+    docker() { printf '%s\n' $MOCK_DEPLOYED; }
+    MOCK_DEPLOYED="$3" ROOT_DIR="$FIXTURE" contract_run
+  )"
+  if [[ -z "$1" ]]; then [[ -z "$got" ]] || fail "hold contract: unexpected '$got'"
+  else [[ "$got" == *"$1"* ]] || fail "hold contract: expected '$1', got '$got'"; fi
+}
+HOLD_ZIG='  zig: {profiles: [atlantis-held]}'
+LINK_ZIG='<li><a href="/zig/">Zig</a></li>'
+MARK_ZIG='<li><a href="/zig/">Zig</a> (not on Atlantis yet)</li>'
+hold_contract '' "$HOLD_ZIG" 'go' "$MARK_ZIG"
+hold_contract '' '  # none held' 'go zig' "$LINK_ZIG"
+hold_contract 'write each held endpoint as' '  zig: {profiles: [other]}' 'go' "$MARK_ZIG"
+hold_contract "holds 'zgi', which is not a service" '  zgi: {profiles: [atlantis-held]}' 'go zig' "$LINK_ZIG"
+hold_contract "'zig' is still in the Atlantis project" "$HOLD_ZIG" 'go zig' "$MARK_ZIG"
+hold_contract "held endpoint 'zig' must say" "$HOLD_ZIG" 'go' "$LINK_ZIG"
+hold_contract "says 'zig' is not on Atlantis" '  # none held' 'go zig' "$MARK_ZIG"
 
 run config
 called "$FIXED config --quiet"

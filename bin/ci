@@ -35,6 +35,11 @@ if ! bash "$ROOT_DIR/bin/tests/local_docker.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
+# bin/scaffold and the endpoint it generates, in a throwaway repository (mock CLI).
+if ! bash "$ROOT_DIR/bin/tests/scaffold.sh"; then
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+fi
+
 # The benchmark parser runs against mock hey reports (no hey or Docker needed).
 if ! bash "$ROOT_DIR/bin/tests/benchmark.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))

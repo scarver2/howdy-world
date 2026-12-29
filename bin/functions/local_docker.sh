@@ -145,3 +145,13 @@ ci_local_docker() (
     COMPOSE_BAKE=false COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_ENV_FILES='' \
     docker --host "$endpoint" "$@"
 )
+
+# Compose for an endpoint's own bin/ scripts: local_compose -f <file> <args>.
+# Refuses a remote daemon before calling it.
+local_compose() {
+  require_command docker
+  local endpoint
+  require_explicit_compose_project "${2:-compose.yml}"
+  endpoint="$(local_lifecycle_docker_endpoint)" || abort "Select a local Unix Docker context using HOWDY_CI_DOCKER_CONTEXT; remote daemons are refused."
+  ci_local_docker "$endpoint" compose "$@"
+}

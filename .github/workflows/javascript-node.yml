@@ -1,27 +1,20 @@
 # .github/workflows/javascript-node.yml
+# Not a model for new endpoints: endpoint-smoke.yml already runs their checks.
 name: Node.js native endpoint
 on:
   pull_request:
     paths:
       - 'javascript-node/**'
-      - '_infrastructure/proxy/nginx/**'
-      - '_dashboard/**'
-      - 'compose.yml'
-      - 'bin/benchmark'
+      - '_infrastructure/proxy/nginx/conf.d/javascript-node.conf'
+      # The shared scripts this workflow runs for real. bin/ci tests them offline
+      # on every PR, and endpoint-smoke.yml covers the root stack.
+      - 'bin/_lib.sh'
       - 'bin/build'
       - 'bin/up'
       - 'bin/down'
       - 'bin/logs'
-      - 'bin/doctor'
-      - 'bin/start'
-      - 'bin/stop'
-      - 'bin/restart'
-      - 'bin/atlantis'
-      - 'bin/tests/atlantis.sh'
-      - 'bin/tests/local_docker.sh'
-      - 'compose.atlantis.yml'
-      - 'bin/_lib.sh'
-      - 'bin/functions/**'
+      - 'bin/functions/compose.sh'
+      - 'bin/functions/local_docker.sh'
       - '.github/workflows/javascript-node.yml'
 
 permissions:
@@ -188,7 +181,7 @@ jobs:
           unset TMPDIR
           remaining="$(docker --context default ps -aq --filter label=com.docker.compose.project=howdy-node-root)"
           test -z "$remaining"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: javascript-node-verification
