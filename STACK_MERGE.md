@@ -15,8 +15,9 @@ bin/github stack verify                                  # the current branch's 
 bin/github stack verify --stack-number 42 --format=json
 ```
 
-`merge` needs `--dry-run` or `--plan=json`; without one it refuses with exit code 4. The default
-merge method is `squash`. The command needs Python 3.9 or later and a signed-in GitHub CLI (`gh`).
+An otherwise valid `merge` invocation needs `--dry-run` or `--plan=json`; without one it refuses
+with exit code 4. Argument validation comes first: invalid usage (such as omitting the required
+selector) returns exit code 2. The default merge method is `squash`. The command needs Python 3.9 or later and a signed-in GitHub CLI (`gh`).
 
 ## What a plan shows
 

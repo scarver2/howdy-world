@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -210,7 +211,7 @@ class ReadOnlyTests(PlannerCase):
                     ["merge", "--only", "101", "103", "--dry-run"],
                     ["merge", "--through", "102", "--plan=json", "--merge-method", "rebase"],
                     ["merge", "--from", "102", "--to", "103", "--dry-run", "--quiet"],
-                    ["merge", "--only", "101"], ["merge", "--only", "101", "--yes"],
+                    ["merge"], ["merge", "--only", "101"], ["merge", "--only", "101", "--yes"],
                     ["merge", "--only", "101", "--dry-run", "--repair-branches"],
                     ["recover", "receipt.json", "--relink", "--yes"], ["--help"]]
         with tempfile.TemporaryDirectory() as directory:
@@ -218,9 +219,15 @@ class ReadOnlyTests(PlannerCase):
             log, tools, work = root / "calls", root / "tools", root / "work"
             tools.mkdir()
             work.mkdir()
+            # The fake command must also work in paths containing shell metacharacters.
+            python = root / "python's executable"
+            python.symlink_to(pathlib.Path(sys.executable).resolve())
+            test_file = root / "test's launcher.py"
+            test_file.symlink_to(pathlib.Path(__file__).resolve())
             for name in ("gh", "git"):
                 tool = tools / name
-                tool.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{__file__}' --fake {name} \"$@\"\n")
+                tool.write_text(f"#!/bin/sh\nexec {shlex.quote(str(python))} "
+                                f"{shlex.quote(str(test_file))} --fake {name} \"$@\"\n")
                 tool.chmod(0o755)
             env = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
                        FAKE_CALLS=str(log), PYTHONDONTWRITEBYTECODE="1")
