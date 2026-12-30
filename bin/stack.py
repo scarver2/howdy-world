@@ -122,7 +122,7 @@ CHECK_FIELDS = f"""commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup 
     ... on StatusContext {{ context state }} }} }} }} }} }} }}"""
 
 
-def read_pr(repository, layer):
+def read_pr(repository, layer, judge_holds):
     """Read one layer and require it to match the stack and the live branch tips."""
     number = layer["number"]
     pr = graphql(repository, number, PR_FIELDS)
@@ -139,8 +139,8 @@ def read_pr(repository, layer):
     if pr["headRef"]["target"]["oid"] != pr["headRefOid"]:
         raise Refusal(f"PR #{number}: branch {pr['headRefName']} moved; run the plan again")
     # Keep only the decision, never the text it came from.
-    pr["hold"] = has_hold(pr.pop("title"), [label["name"] for label in pr.pop("labels")["nodes"]],
-                          pr.pop("body"))
+    title, labels, body = pr.pop("title"), pr.pop("labels"), pr.pop("body")
+    pr["hold"] = has_hold(title, [label["name"] for label in labels["nodes"]], body) if judge_holds else False
     return pr
 
 
@@ -374,7 +374,7 @@ def body_has_hold(body):
             continue
         if fence:
             continue
-        if thematic_break.fullmatch(line) or (paragraph and re.fullmatch(r" {0,3}=+[ \t]*", line)):
+        if thematic_break.fullmatch(line) or (paragraph and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line)):
             paragraph = False
             continue
 
@@ -389,7 +389,7 @@ def body_has_hold(body):
             if prefix:
                 marker = marker[prefix.end():]
                 item = True
-        paragraph = not heading and (paragraph or not line.startswith("    "))
+        paragraph = bool(line.strip()) and not heading and (paragraph or not line.startswith("    "))
         if item:
             marker = re.sub(r"^\[[ xX]\][ \t]+", "", marker)
         marker = re.sub(r"^[*_]*(?:(?:⛔|🚫|⚠)\ufe0f?[ \t]*)?[*_\[]*", "", marker).casefold()
@@ -541,7 +541,7 @@ def build_plan(settings, stack, selected, method=None):
     repository, trunk = settings["nameWithOwner"], stack["trunk"]
     if trunk != settings["defaultBranchRef"]["name"]:
         raise InvalidConfiguration("The stack's trunk is not the default branch")
-    prs = [read_pr(repository, layer) for layer in stack["layers"]]
+    prs = [read_pr(repository, layer, judge_holds=method is not None) for layer in stack["layers"]]
     validate_open_prs(repository, stack["layers"], rest_rows(
         f"repos/{repository}/pulls?state=open&per_page=100",
         ".[] | {number, base: .base.ref, head: .head.ref, head_repo: .head.repo.full_name}"))

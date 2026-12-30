@@ -500,6 +500,15 @@ class RefusalTests(PlannerCase):
         self.assertEqual(self.plan()["exit_code"], 0)
         self.assertIsNone(self.gh.when)
 
+    def test_verify_does_not_judge_description_nesting(self):
+        self.gh.prs[101]["body"] = "- " * 65 + "Ordinary text"
+        code, out, _ = self.invoke("verify")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Ordinary text", out)
+        result = self.plan()
+        self.assertEqual(result["exit_code"], 4)
+        self.assertIn("list nesting", result["error"])
+
     def test_verify_is_also_read_twice(self):
         def verify(path, change):
             self.gh = FakeGitHub()
@@ -793,7 +802,7 @@ class HoldTests(unittest.TestCase):
                      "> [!WARNING]\n> - a\n>     - HOLD: wait"):
             with self.subTest(body=body):
                 self.assertTrue(stack.body_has_hold(body))
-        for body in ("    - HOLD: code", "\t- HOLD: code", "Text\n\n    - HOLD: code",
+        for body in ("    - HOLD: code", "\t- HOLD: code", "Text\n\n    - HOLD: code", "- \n      HOLD: example",
                      "- a\n\n      HOLD: code", "- a\n\nText\n\n    HOLD: code",
                      "- a\n    - b\n\n          HOLD: code", "* * *\n    HOLD: code",
                      "- a\n    ```\n    - HOLD: code\n    ```",
@@ -831,6 +840,9 @@ class HoldTests(unittest.TestCase):
                 ("Notes\n\n2. ```text\n   HOLD: example\n   ```", False),
                 ("# Notes\n2. ```text\n   HOLD: example\n   ```", False),
                 ("Notes\n===\n2. ```text\n   HOLD: example\n   ```", False),
+                ("Notes\n-\n2. ```text\n   HOLD: example\n   ```", False),
+                ("Notes\n--\n2. ```text\n   HOLD: example\n   ```", False),
+                ("Notes\n-\n2. ```text\n   example\n   ```\n   HOLD: wait", True),
                 ("1. Notes\n2. ```text\n   HOLD: example\n   ```", False),
                 ("- 1. Notes\n  2. ```text\n     HOLD: example\n     ```", False),
                 ("1. Notes\n2) ```text\n   HOLD: example\n   ```", False),
