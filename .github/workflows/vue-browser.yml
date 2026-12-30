@@ -1,0 +1,70 @@
+# .github/workflows/vue-browser.yml
+name: Vue browser smoke
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'javascript-vue/**'
+      - '_infrastructure/proxy/nginx/**'
+      - 'compose.yml'
+      - '.github/workflows/vue-browser.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'javascript-vue/**'
+      - '_infrastructure/proxy/nginx/**'
+      - 'compose.yml'
+      - '.github/workflows/vue-browser.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  offline-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Render production container and proxy without CDN access
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only the disposable GitHub runner's local Docker daemon is used.
+          unset DOCKER_CONTEXT
+          export DOCKER_HOST=unix:///var/run/docker.sock
+          cleanup() {
+            docker logs howdy-vue-direct || true
+            docker compose logs javascript-vue infrastructure_proxy_nginx || true
+            docker rm -f howdy-vue-direct >/dev/null 2>&1 || true
+            docker compose down --remove-orphans
+          }
+          trap cleanup EXIT
+          docker compose build javascript-vue infrastructure_proxy_nginx
+          docker compose up -d --no-build javascript-vue infrastructure_proxy_nginx
+          image="$(docker compose images -q javascript-vue)"
+          test -n "$image"
+          docker run -d --name howdy-vue-direct -p 127.0.0.1:18080:8080 "$image"
+
+          for url in http://127.0.0.1:18080/ http://127.0.0.1/javascript-vue/; do
+            for attempt in $(seq 1 30); do
+              if curl -fsS --max-time 2 "$url" > "$RUNNER_TEMP/vue.html"; then
+                break
+              fi
+              sleep 1
+            done
+            curl -fsS --max-time 5 "$url" > "$RUNNER_TEMP/vue.html"
+            grep -F 'src="vendor/vue-3.5.48.global.js"' "$RUNNER_TEMP/vue.html"
+            curl -fsS --max-time 5 "${url}vendor/vue-3.5.48.global.js" > "$RUNNER_TEMP/vue.js"
+            cmp javascript-vue/vendor/vue-3.5.48.global.js "$RUNNER_TEMP/vue.js"
+            test "$(openssl dgst -sha256 -binary "$RUNNER_TEMP/vue.js" | openssl base64 -A)" = "IiAw8U3mBf2BFJJgg0bAxNrYY1U1j8aQJXkyNCULyqc="
+            google-chrome --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+              --disable-background-networking --no-proxy-server \
+              --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" \
+              --virtual-time-budget=10000 --dump-dom "$url" > "$RUNNER_TEMP/vue.dom"
+            grep -F '<h1>Howdy, World!</h1>' "$RUNNER_TEMP/vue.dom"
+          done
