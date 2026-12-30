@@ -49,6 +49,7 @@ jobs:
           docker run --rm "${container_args[@]}" "$NODE_IMAGE" npm ci
           git diff --exit-code -- package-lock.json
           docker run --rm "${container_args[@]}" "$NODE_IMAGE" npm run typecheck
+          docker run --rm "${container_args[@]}" "$NODE_IMAGE" npm test
           test ! -e public/bundle.js
 
           docker run -d --name inertia-dev "${container_args[@]}" \

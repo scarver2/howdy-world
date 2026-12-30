@@ -1,6 +1,7 @@
 // javascript-inertia/server.ts
 import express, { type Request, type Response } from "express";
 import { type InertiaPage, type InertiaProps } from "./types.js";
+import { renderInertiaPage } from "./render.js";
 
 // type InertiaPage = {
 //     component: string;
@@ -43,30 +44,7 @@ function respond(req: Request, res: Response, inertiaPage: InertiaPage) {
         return res.json(inertiaPage);
     }
 
-    const html = `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Howdy from InertiaJS</title>
-  </head>
-  <body>
-    <div id="app" data-page='${escapeHtml(JSON.stringify(inertiaPage))}'></div>
-    <script type="module" src="${BASE_PATH}bundle.js"></script>
-  </body>
-</html>`;
-
-    res.type("html").send(html);
-}
-
-function escapeHtml(str: string): string {
-    // nosemgrep: detect-replaceall-sanitization -- escapes & first, then all five HTML-special characters
-    return str
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;")
-        .replaceAll("'", "&#39;");
+    res.type("html").send(renderInertiaPage(inertiaPage, BASE_PATH));
 }
 
 // Route lives at BASE_PATH (e.g. /javascript-inertia/)
