@@ -5,7 +5,7 @@ Durable copy of the measured `benchmark.txt` from [run 52052495766](https://gith
 artifact 17952832975. The original downloaded ZIP SHA-256 matches GitHub's recorded digest:
 `970a87a4158a57c2365e34d43a0a80d63bf913066b99624e8a442e5377fc6b62`.
 Only trailing table padding is stripped from the receipt; the values and provenance are unchanged.
-This was an isolated GitHub-hosted run, not Atlantis deployment or qualification.
+This was an isolated GitHub-hosted run, not a deployment or its qualification.
 
 ```text
 PR head: b72c2b7b73798e96253b316f38dedbf755d5094d

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bin/tests/loopback_ports.sh
 # Cases for bin/contracts/loopback_ports.sh (no Docker needed): which ports
-# forms pass, which fail, the root compose.atlantis.yml exception, and that
+# forms pass, which fail, that no file is exempt, and that
 # .yaml compose files are checked too.
 set -euo pipefail
 
@@ -86,13 +86,13 @@ check accept "extends a service in the same file" "${S}"'    extends: base\n    
 check accept "extends mapping without file"       "${S}"'    extends: {service: base}'
 check accept "merge key inside a service"         'x-env: &env {environment: {A: "1"}}\nservices:\n  app:\n    <<: *env\n    image: x'
 
-# The exception covers the root Atlantis overlay only, and discovery reads
+# Overlays are not exempt, at the root or nested, and discovery reads
 # .yaml as well as .yml.
 repo="$TMP/repo"
 mkdir -p "$repo/sub"
 bad='services:\n  app:\n    ports:\n      - "3000:3000"\n'
-printf '%b' "$bad" >"$repo/compose.atlantis.yml"
-printf '%b' "$bad" >"$repo/sub/compose.atlantis.yml"
+printf '%b' "$bad" >"$repo/compose.remote.yml"
+printf '%b' "$bad" >"$repo/sub/compose.remote.yml"
 printf '%b' "$bad" >"$repo/sub/compose.yaml"
 printf '%b' 'services:\n  app:\n    ports:\n      - "127.0.0.1:3000:3000"\n' >"$repo/compose.yml"
 printf '%b' 'services:\n  app:\n    ports: ["127.0.0.1:1:1"]\n' >"$repo/sub/compose.gone.yml"
@@ -104,8 +104,8 @@ errors="$(
   contract_info() { :; }
   ROOT_DIR="$repo" contract_run
 )"
-expect_error no compose.atlantis.yml "root compose.atlantis.yml is exempt"
-expect_error yes sub/compose.atlantis.yml "a nested compose.atlantis.yml is not exempt"
+expect_error yes compose.remote.yml "a root overlay is not exempt"
+expect_error yes sub/compose.remote.yml "a nested overlay is not exempt"
 expect_error yes sub/compose.yaml ".yaml compose files are checked"
 expect_error no compose.yml "loopback compose.yml passes"
 expect_error yes sub/compose.gone.yml "a tracked file that cannot be read is reported"

@@ -30,7 +30,7 @@ case "$*" in
     case "$3" in
       local) printf '%s\n' 'unix:///tmp/docker.sock' ;;
       alternate) printf '%s\n' 'unix:///tmp/alternate.sock' ;;
-      atlantis) printf '%s\n' 'ssh://atlantis-docker' ;;
+      remote) printf '%s\n' 'ssh://remote.example' ;;
       tcp) printf '%s\n' 'tcp://example:2375' ;;
       *) exit 1 ;;
     esac ;;
@@ -71,9 +71,9 @@ case "$*" in
 esac
 MOCK
 chmod +x "$TMP/bin/docker"
-export PATH="$TMP/bin:$PATH" DOCKER_CONTEXT=atlantis DOCKER_HOST=ssh://atlantis-docker
-export DOCKER_TLS_VERIFY=1 DOCKER_CERT_PATH=/tmp/cert BUILDX_BUILDER=atlantis
-export BUILDX_CONFIG="$INHERITED_BUILDER_CONFIG" BUILDKIT_HOST=tcp://atlantis:1234
+export PATH="$TMP/bin:$PATH" DOCKER_CONTEXT=remote DOCKER_HOST=ssh://remote.example
+export DOCKER_TLS_VERIFY=1 DOCKER_CERT_PATH=/tmp/cert BUILDX_BUILDER=remote
+export BUILDX_CONFIG="$INHERITED_BUILDER_CONFIG" BUILDKIT_HOST=tcp://remote:1234
 export COMPOSE_BAKE=true COMPOSE_ENV_FILES=other.env BUILDX_BAKE_FILE=other.hcl BUILDX_BAKE_FILE_SEPARATOR=other
 unset HOWDY_CI_DOCKER_CONTEXT
 endpoint="$(ci_local_docker_endpoint)"
@@ -113,20 +113,20 @@ while IFS= read -r path; do [[ ! -e "$path" ]]; done < "$BUILDER_CONFIGS"
 [[ -f "$INHERITED_BUILDER_CONFIG/selected-remote" ]]
 # Explicit builder override must fail before Docker sees any invocation.
 count="$(wc -l < "$CALLS")"
-for override in --builder --builder=atlantis; do
-  if ci_local_docker "$endpoint" compose build "$override" atlantis; then
+for override in --builder --builder=remote; do
+  if ci_local_docker "$endpoint" compose build "$override" remote; then
     echo 'Accepted explicit builder override' >&2; exit 1
   fi
 done
 [[ "$(wc -l < "$CALLS")" == "$count" ]]
-for context in atlantis tcp missing; do
+for context in remote tcp missing; do
   export HOWDY_CI_DOCKER_CONTEXT="$context"
   if ci_local_docker_endpoint >/dev/null; then
     echo "Accepted nonlocal context: $context" >&2
     exit 1
   fi
 done
-if ci_local_docker ssh://atlantis-docker run anything; then
+if ci_local_docker ssh://remote.example run anything; then
   echo "Accepted remote endpoint" >&2
   exit 1
 fi
@@ -175,7 +175,7 @@ if out="$(MOCK_NGINX_EXIT=1 contract_run 2>&1)"; then
   echo 'Invalid nginx config passed' >&2; exit 1
 fi
 [[ "$out" == *'invalid fixture config'* ]]
-export HOWDY_CI_DOCKER_CONTEXT=atlantis
+export HOWDY_CI_DOCKER_CONTEXT=remote
 : > "$CALLS"
 contract_run
 if grep -Eq -- '(^--host|^run |^image )' "$CALLS"; then
@@ -187,7 +187,7 @@ fi
 export COMPOSE_FILE=compose.yml TAIL_LINES=200 COMPOSE_PROJECT_NAME=howdy-local-fixture
 # Actual root entrypoints must not take the ordinary compose path when a
 # remote context is selected. Aliases and restart inherit the same guard.
-for context in atlantis tcp missing; do
+for context in remote tcp missing; do
   : > "$CALLS"
   for entry in up build down logs start stop restart; do
     if out="$(HOWDY_CI_DOCKER_CONTEXT="$context" "$ROOT/bin/$entry" 2>&1)"; then
@@ -201,7 +201,7 @@ for context in atlantis tcp missing; do
 done
 : > "$CALLS"
 unset HOWDY_CI_DOCKER_CONTEXT
-if out="$(env -u DOCKER_HOST -u DOCKER_CONTEXT MOCK_CONTEXT=atlantis "$ROOT/bin/up" 2>&1)"; then
+if out="$(env -u DOCKER_HOST -u DOCKER_CONTEXT MOCK_CONTEXT=remote "$ROOT/bin/up" 2>&1)"; then
   echo 'Root up accepted saved remote context' >&2; exit 1
 fi
 [[ "$out" == *'remote daemons are refused'* ]]
@@ -228,8 +228,8 @@ if grep -Fq -- '--host unix:///tmp/docker.sock' "$CALLS"; then
   echo 'Lifecycle used the saved daemon instead of the explicit local one' >&2; exit 1
 fi
 : > "$CALLS"
-if env -u DOCKER_HOST DOCKER_CONTEXT=atlantis "$ROOT/bin/down" >/dev/null 2>&1 ||
-   env -u DOCKER_CONTEXT DOCKER_HOST=ssh://atlantis-docker "$ROOT/bin/down" >/dev/null 2>&1 ||
+if env -u DOCKER_HOST DOCKER_CONTEXT=remote "$ROOT/bin/down" >/dev/null 2>&1 ||
+   env -u DOCKER_CONTEXT DOCKER_HOST=ssh://remote.example "$ROOT/bin/down" >/dev/null 2>&1 ||
    DOCKER_CONTEXT=alternate DOCKER_HOST=unix:///tmp/docker.sock "$ROOT/bin/down" >/dev/null 2>&1; then
   echo 'Accepted a remote or ambiguous ambient target' >&2; exit 1
 fi

@@ -19,7 +19,7 @@ fi
 perl -e '
   use strict; use warnings;
   my ($conf) = @ARGV;
-  my $host = "atlantis.local";
+  my $host = "howdy.example";
   open my $fh, "<", $conf or die "$conf: $!";
   my @rules;
   while (<$fh>) {

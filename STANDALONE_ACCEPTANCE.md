@@ -6,7 +6,7 @@ workflow addresses the standalone/development runtime scope of issue #61. It sel
 tracked endpoint and dashboard Compose files (canonical or legacy
 `docker-compose` names, with `.yml` or `.yaml`, case-insensitive), one disposable GitHub-hosted x86_64
 runner and project per file. It deliberately does not run on developer machines,
-self-hosted runners, the root stack, the Atlantis overlay, scaffold templates, or
+self-hosted runners, the root stack, scaffold templates, or
 the documented unsupported Odin HTTP build. The named exclusions are exact;
 an unclassified Compose-like path fails inventory rather than disappearing
 from the matrix.
@@ -33,8 +33,9 @@ expires.
 
 The [initial failed run evidence](STANDALONE_ACCEPTANCE_INITIAL.json) preserves the
 original sanitized inventory, summary and 46 per-file receipts with their verified
-archive digests and artifact IDs. It records 44/46 access successes, all 38 published
-port mappings loopback-only, eight internal-only services, and verified cleanup
+archive digests and artifact IDs. One excluded file's name was later replaced with
+`compose.redacted.yml`, so that entry differs from the archives.
+It records 44/46 access successes, all 38 published port mappings loopback-only, eight internal-only services, and verified cleanup
 for every case. WEBrick and Topcoat failed at access; the historical evidence is
 not a final pass or an authorization to merge.
 
@@ -48,11 +49,10 @@ approved exact head `67f24e4a823cd4c60516a2896c6572f523c8018a`, subsequently
 merged at `462c932ece0f5b4534d90b708aff92245caa65d3`.
 [Issue #61 disposition](https://github.com/scarver2/howdy-world/issues/61#issuecomment-8124004817)
 reconciles the separately retained ARM64 evidence. These historical receipts
-are not fresh results for a changed harness or source tree, production deployment,
-or live Atlantis acceptance.
+are not fresh results for a changed harness or source tree, or production deployment.
 
 The workflow uses an explicit local Unix socket and strips inherited Docker/Compose
-environment overrides. It is not a production or Atlantis acceptance workflow,
+environment overrides. It is not a production acceptance workflow,
 does not authorize any live change, and does not replace the ARM64 evidence requirement.
 Run it on harness changes automatically or manually through GitHub Actions. Local
 unit tests require no Docker:

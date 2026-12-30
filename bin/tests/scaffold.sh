@@ -36,7 +36,7 @@ STUB
 chmod +x "$tmp/tools/git" "$tmp/tools/docker"
 export DOCKER_CALL_LOG="$tmp/docker.calls"
 export PATH="$tmp/tools:$PATH"
-export DOCKER_HOST="tcp://atlantis.invalid:2375" DOCKER_CONTEXT="atlantis"
+export DOCKER_HOST="tcp://remote.invalid:2375" DOCKER_CONTEXT="remote"
 bash "$tmp/bin/scaffold" mock-endpoint 3000
 test -f "$tmp/_infrastructure/proxy/nginx/conf.d/mock-endpoint.conf"
 test -f "$tmp/mock-endpoint/README.md"

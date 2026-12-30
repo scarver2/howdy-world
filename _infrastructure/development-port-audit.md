@@ -15,11 +15,7 @@ bash bin/tests/loopback_ports.sh
 ```
 
 The loopback contract checks tracked Compose files and rejects unrecognized
-port forms. `compose.atlantis.yml` is the documented exception for the
-shared Atlantis proxy. It publishes on the remote host using
-`HOWDY_ATLANTIS_HTTP_PORT` (default 8088). Use the Atlantis wrapper only under
-the shared stack's existing operator custody. Local endpoint Compose files
-have no LAN opt-in by default. Any new LAN binding requires an explicit
+port forms. No file is exempt, and Compose files have no LAN opt-in by default. Any new LAN binding requires an explicit
 configuration change and review.
 
 This audit covers development Compose configuration. It makes no changes to

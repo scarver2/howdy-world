@@ -63,7 +63,7 @@
         "bin/templates/compose_service.yml": "service template",
         "bin/templates/generic/compose.dev.yml": "scaffold template",
         "bin/templates/generic/compose.yml": "scaffold template",
-        "compose.atlantis.yml": "live LAN overlay; never executed",
+        "compose.redacted.yml": "deployment overlay; never executed",
         "compose.yml": "root stack; covered by endpoint container smoke",
         "odin-http/compose.yml": "documented unsupported build; not executed"
       },
@@ -91,7 +91,7 @@
         "bin/templates/compose_service.yml": "service template",
         "bin/templates/generic/compose.dev.yml": "scaffold template",
         "bin/templates/generic/compose.yml": "scaffold template",
-        "compose.atlantis.yml": "live LAN overlay; never executed",
+        "compose.redacted.yml": "deployment overlay; never executed",
         "compose.yml": "root stack; covered by endpoint container smoke",
         "odin-http/compose.yml": "documented unsupported build; not executed"
       }
