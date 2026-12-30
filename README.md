@@ -46,7 +46,18 @@ bin/atlantis doctor
 
 The overlay uses Compose's `!override` tag, so `bin/atlantis` needs the Docker Compose plugin at v2.24.4 or later, and refuses every operation, `down` included, on an older or unreadable one. Before taking over the shared stack from another workstation, run `bin/atlantis config` there. It parses the overlay, so a workstation that couldn't stop the stack finds out before it needs to.
 
-Some endpoints are held: verified locally and in CI, but not authorized for Atlantis. They are the `profiles: [atlantis-held]` lines in [`compose.atlantis.yml`](./compose.atlantis.yml), one line each, and that is the only list. The overlay leaves them out of the project, `bin/atlantis` refuses to build or start one by name, and it stops if one still appears in the resolved project. Local and hosted root Compose include them. The dashboard marks them "(not on Atlantis yet)", because their links work only where they run; `bin/ci` checks that the list and the marks agree. Lifting a hold is a separate authorized change: merging an endpoint is not deployment approval.
+Some endpoints are held: verified locally and in CI, but not authorized for Atlantis. They are the `profiles: [atlantis-held]` lines in [`compose.atlantis.yml`](./compose.atlantis.yml), one line each, and that is the only list. The overlay leaves them out of the project, `bin/atlantis` refuses to build or start one by name, and it stops if one still appears in the resolved project. Local and hosted root Compose include them. The dashboard marks them "(not on Atlantis yet)", because their links work only where they run; `bin/ci` checks that the list and the marks agree. Lifting a hold is separate from endpoint admission and from actual deployment.
+
+A hold cannot be lifted by a PR label, a CI variable or a receipt added by that same PR.
+After explicit Sheriff authorization, a **separate receipt-only PR** may add one endpoint
+and the URL of the Sheriff's approval comment to [ATLANTIS_HOLD_AUTHORIZATIONS.json](./ATLANTIS_HOLD_AUTHORIZATIONS.json).
+Reviewers must verify the linked approval and the endpoint before merging that receipt PR
+under normal branch protections. CI checks the receipt's form, not the identity of the commenter.
+Only a receipt already present on the exact PR base can permit a subsequent config-only PR:
+remove the endpoint's hold line and dashboard marker, consume its receipt, and change
+nothing else. CI will refuse missing or unconsumed receipts, service retirement and unregistered
+endpoint changes in that PR. The manifest starts empty; it grants no current authorization.
+Even a merged hold lift does not authorize contacting, updating or retiring the live Atlantis stack.
 
 `bin/atlantis` guards against mistakes on your workstation. It is not an access boundary: what the SSH account can do on Atlantis is decided on Atlantis.
 

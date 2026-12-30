@@ -120,7 +120,8 @@ the checker only warns for unknown types. Exempt: `.json`, `.md`, `.svg`, images
 4. `README.md` — entry in the language list (alphabetical).
 5. `TODO.md` — checked `[x]` entry in **Languages and Frameworks** (alphabetical).
 6. `compose.atlantis.yml` — one `profiles: [atlantis-held]` line (the scaffold adds it). Removing
-   it lifts the hold and needs separate approval.
+   it lifts the hold and needs separate Sheriff approval. Follow the receipt-only then config-only
+   PR process in README.md; do not create authorization receipts during endpoint admission.
 7. `BENCHMARK.md` — a row produced by running `bin/benchmark` (never hand-written numbers).
 
 ## 4. Verification

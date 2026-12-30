@@ -111,7 +111,11 @@ held_checks() { # <wrapper root> <held service>
     done
   done
 }
-held_checks "$ROOT_DIR" javascript-node
+source "$ROOT_DIR/bin/functions/atlantis_held.sh"
+root_held="$(atlantis_held_services "$ROOT_DIR/compose.atlantis.yml")" || fail 'cannot read root Atlantis holds'
+while IFS= read -r held; do
+  [[ -z "$held" ]] || held_checks "$ROOT_DIR" "$held"
+done <<<"$root_held"
 # One added line holds another endpoint; a profile in any other form, or no
 # overlay at all, refuses build and up rather than losing the hold.
 FIXTURE="$TMP/fixture"
@@ -119,7 +123,8 @@ mkdir -p "$FIXTURE/bin/functions"
 cp "$ROOT_DIR/bin/atlantis" "$FIXTURE/bin/"
 cp "$ROOT_DIR/bin/functions/atlantis_held.sh" "$FIXTURE/bin/functions/"
 cp "$ROOT_DIR/compose.atlantis.yml" "$FIXTURE/"
-echo '  go-gin: {profiles: [atlantis-held]}' >> "$FIXTURE/compose.atlantis.yml"
+atlantis_hold_endpoint go-gin "$FIXTURE/compose.atlantis.yml"
+atlantis_hold_endpoint javascript-node "$FIXTURE/compose.atlantis.yml"
 held_checks "$FIXTURE" go-gin
 held_checks "$FIXTURE" javascript-node
 unreadable_hold() {
@@ -141,16 +146,25 @@ unreadable_hold 'no overlay'
 # bin/ci's hold contract: the list, compose.yml, the resolved project and the
 # dashboard marks must agree. MOCK_DEPLOYED stands in for the rendered project.
 mkdir -p "$FIXTURE/_dashboard/www"
+cp "$ROOT_DIR/bin/assert_atlantis_holds.py" "$FIXTURE/bin/"
+printf '{}\n' > "$FIXTURE/ATLANTIS_HOLD_AUTHORIZATIONS.json"
 hold_contract() { # <expected message, or empty for a pass> <held line> <deployed> <dashboard line>
   local got
   printf 'services:\n  go: {build: ./go}\n  zig: {build: ./zig}\n' > "$FIXTURE/compose.yml"
   printf 'services:\n%s\n' "$2" > "$FIXTURE/compose.atlantis.yml"
   printf '%s\n' '<li><a href="/go/">Go</a></li>' "$4" > "$FIXTURE/_dashboard/www/index.html"
   got="$(
-    source "$ROOT_DIR/bin/functions/yaml.sh"
+    # This is intentionally a local inventory fixture, not a Git PR checkout.
+    unset GITHUB_EVENT_NAME HOWDY_PR_BASE_SHA
     source "$ROOT_DIR/bin/contracts/atlantis_hold.sh"
     contract_error() { echo "$1"; }
-    docker() { printf '%s\n' $MOCK_DEPLOYED; }
+    docker() {
+      case "$*" in
+        *compose.atlantis.yml*' config --services') printf '%s\n' $MOCK_DEPLOYED ;;
+        *' config --services') printf '%s\n' go zig ;;
+        *) fail "unexpected Docker command: $*" ;;
+      esac
+    }
     MOCK_DEPLOYED="$3" ROOT_DIR="$FIXTURE" contract_run
   )"
   if [[ -z "$1" ]]; then [[ -z "$got" ]] || fail "hold contract: unexpected '$got'"
@@ -162,10 +176,10 @@ MARK_ZIG='<li><a href="/zig/">Zig</a> (not on Atlantis yet)</li>'
 hold_contract '' "$HOLD_ZIG" 'go' "$MARK_ZIG"
 hold_contract '' '  # none held' 'go zig' "$LINK_ZIG"
 hold_contract 'write each held endpoint as' '  zig: {profiles: [other]}' 'go' "$MARK_ZIG"
-hold_contract "holds 'zgi', which is not a service" '  zgi: {profiles: [atlantis-held]}' 'go zig' "$LINK_ZIG"
-hold_contract "'zig' is still in the Atlantis project" "$HOLD_ZIG" 'go zig' "$MARK_ZIG"
-hold_contract "held endpoint 'zig' must say" "$HOLD_ZIG" 'go' "$LINK_ZIG"
-hold_contract "says 'zig' is not on Atlantis" '  # none held' 'go zig' "$MARK_ZIG"
+hold_contract "Held endpoint 'zgi' is not registered" '  zgi: {profiles: [atlantis-held]}' 'go zig' "$LINK_ZIG"
+hold_contract "'zig' is still in the resolved Atlantis project" "$HOLD_ZIG" 'go zig' "$MARK_ZIG"
+hold_contract "Held endpoint 'zig' needs exactly one dashboard link marked" "$HOLD_ZIG" 'go' "$LINK_ZIG"
+hold_contract "Dashboard marks 'zig' held but compose.atlantis.yml does not" '  # none held' 'go zig' "$MARK_ZIG"
 
 run config
 called "$FIXED config --quiet"

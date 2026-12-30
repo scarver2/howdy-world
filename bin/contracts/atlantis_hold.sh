@@ -7,6 +7,7 @@ contract_run() {
 
   local overlay="$ROOT_DIR/compose.atlantis.yml" page="$ROOT_DIR/_dashboard/www/index.html"
   local held registered deployed original before before_deployed original_overlay errors line base_dir
+  local manifest=ATLANTIS_HOLD_AUTHORIZATIONS.json base_receipts='{}' base_path changed
   local base="${HOWDY_PR_BASE_SHA:-}"
   local -a previous=()
   if ! held="$(atlantis_held_services "$overlay")"; then
@@ -22,6 +23,8 @@ contract_run() {
     if [[ ! "$base" =~ ^[a-f0-9]{40}$ ]] ||
        ! original="$(git -C "$ROOT_DIR" show "$base:compose.yml")" ||
        ! original_overlay="$(git -C "$ROOT_DIR" show "$base:compose.atlantis.yml")" ||
+       ! base_path="$(git -C "$ROOT_DIR" ls-tree --name-only "$base" -- "$manifest")" ||
+       ! changed="$(git -C "$ROOT_DIR" diff --name-only "$base" --)" ||
        ! base_dir="$(mktemp -d)"; then
       contract_error "Cannot determine the exact PR base's service and Atlantis hold inventory"
       return
@@ -40,9 +43,16 @@ contract_run() {
     fi
     rm -f -- "$base_dir/compose.yml" "$base_dir/compose.atlantis.yml"
     rmdir -- "$base_dir"
-    previous=("$before" "$before_deployed")
+    # Absence on pre-manifest master means zero authorization, never the
+    # candidate's manifest. A present but unreadable base receipt fails closed.
+    if [[ -n "$base_path" ]] && { [[ "$base_path" != "$manifest" ]] ||
+       ! base_receipts="$(git -C "$ROOT_DIR" show "$base:$manifest")"; }; then
+      contract_error "Cannot read the exact PR base's Atlantis hold authorizations"
+      return
+    fi
+    previous=("$before" "$before_deployed" "$base_receipts" "$changed")
   fi
-  if ! errors="$(python3 "$ROOT_DIR/bin/assert_atlantis_holds.py" "$page" "$registered" "$held" "$deployed" "${previous[@]}")"; then
+  if ! errors="$(python3 "$ROOT_DIR/bin/assert_atlantis_holds.py" "$page" "$registered" "$held" "$deployed" "$ROOT_DIR/$manifest" "${previous[@]}")"; then
     if [[ -z "$errors" ]]; then
       contract_error "Atlantis hold admission validator failed"
     else
