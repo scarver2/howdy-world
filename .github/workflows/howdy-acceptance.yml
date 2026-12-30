@@ -29,4 +29,4 @@ jobs:
           python3 --version
           docker compose version || true
           python3 -B _infrastructure/howdy-acceptance/worktrees.py
-          python3 -B -m unittest discover -s _infrastructure/howdy-acceptance -p 'test_offline.py' -v
+          python3 -B -m unittest discover -s _infrastructure/howdy-acceptance -p 'test_*.py' -v
