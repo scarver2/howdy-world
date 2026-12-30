@@ -72,7 +72,7 @@ class FakeGitHub:
                 "number": number, "headRefOid": head, "baseRefOid": base_sha,
                 "headRefName": f"feature/{number}", "baseRefName": base, "state": "OPEN",
                 "isDraft": False, "isCrossRepository": False, "title": "Add endpoint",
-                "body": "PRIVATE BODY", "reviewDecision": None, "mergeStateStatus": "CLEAN",
+                "body": "PRIVATE BODY", "bodyHTML": "<p>PRIVATE BODY</p>", "reviewDecision": None, "mergeStateStatus": "CLEAN",
                 "mergeable": "MERGEABLE", "author": user("author"),
                 "headRef": {"target": {"oid": head}},
                 "baseRef": {"target": {"oid": base_sha}, "refUpdateRule": None},
@@ -256,7 +256,8 @@ class ReadOnlyTests(PlannerCase):
         imports = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
                    for alias in node.names}
         imports |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-        self.assertEqual(imports, {"argparse", "json", "os", "re", "subprocess", "sys", "urllib.parse"})
+        self.assertEqual(imports, {"argparse", "json", "os", "re", "subprocess", "sys",
+                                   "html.parser", "urllib.parse"})
         used = [f"{node.value.id}.{node.attr}" for node in ast.walk(tree)
                 if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                 and node.value.id in ("os", "subprocess")]
@@ -445,7 +446,7 @@ class RefusalTests(PlannerCase):
             gh.native["pull_requests"][2]["head"]["sha"] = sha(1)
         first, last = "/branches/main", "/rules/branches/feature%2F103"
         for name, path, change in (
-                ("hold on an unselected layer", first, pr(102, body="HOLD: do not merge")),
+                ("hold on an unselected layer", first, pr(102, bodyHTML="<p>HOLD: do not merge</p>")),
                 ("outside PR on a stack branch", first, outside),
                 ("later change request", first, request_changes),
                 ("check running again", first, restart_check),
@@ -480,7 +481,7 @@ class RefusalTests(PlannerCase):
                 rows.reverse()
 
         def unrelated(gh):
-            gh.prs[101].update(title="Add another endpoint", body="More", labels={"nodes": [{"name": "ruby"}]},
+            gh.prs[101].update(title="Add another endpoint", bodyHTML="<p>More</p>", labels={"nodes": [{"name": "ruby"}]},
                                reviewDecision="APPROVED")
             gh.prs[102].update(isDraft=True, mergeable="UNKNOWN", mergeStateStatus="UNSTABLE",
                                reviewDecision="REVIEW_REQUIRED")
@@ -500,14 +501,23 @@ class RefusalTests(PlannerCase):
         self.assertEqual(self.plan()["exit_code"], 0)
         self.assertIsNone(self.gh.when)
 
-    def test_verify_does_not_judge_description_nesting(self):
-        self.gh.prs[101]["body"] = "- " * 65 + "Ordinary text"
-        code, out, _ = self.invoke("verify")
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("Ordinary text", out)
-        result = self.plan()
-        self.assertEqual(result["exit_code"], 4)
-        self.assertIn("list nesting", result["error"])
+    def test_a_description_github_did_not_render_is_refused(self):
+        """A hold must never be missed because the rendering is missing or cut short."""
+        for number in (101, 103):
+            for body, html in (("Text", None), ("Text", ["x"]), ("Text", ""), ("Text", " \n"),
+                               ("<!-- a --> Text <!-- b -->", ""), ("Text", "<p>Text</p><pre>code"),
+                               ("Text", "<blockquote><pre></blockquote>HOLD: wait</pre>"), ("Text", "Text</code>")):
+                with self.subTest(number=number, body=body, html=html):
+                    self.gh = FakeGitHub()
+                    self.gh.prs[number].update(body=body, bodyHTML=html)
+                    self.assert_refused(f"PR #{number}: GitHub did not render the description")
+                    # verify does not judge holds, so it does not need the description.
+                    self.assertEqual(self.invoke("verify")[0], 0)
+        for body in ("", " \r\n", "<!-- a\n-->\n<!-- b -->", "<!-- never closed"):
+            with self.subTest(body=body):
+                self.gh = FakeGitHub()
+                self.gh.prs[101].update(body=body, bodyHTML="")
+                self.assertEqual(self.plan()["exit_code"], 0)
 
     def test_verify_is_also_read_twice(self):
         def verify(path, change):
@@ -557,7 +567,7 @@ class RefusalTests(PlannerCase):
                 self.assert_refused(text)
 
     def test_malformed_response_is_reported_without_its_content(self):
-        for field in ("title", "body", "labels", "isDraft"):
+        for field in ("title", "body", "bodyHTML", "labels", "isDraft"):
             with self.subTest(field=field):
                 self.gh = FakeGitHub()
                 del self.gh.prs[101][field]
@@ -594,13 +604,17 @@ class BlockerTests(PlannerCase):
         self.assert_blocked("PR #103: held")
         self.assertEqual(self.invoke("verify")[0], 0)
 
-    def test_visible_body_holds_block_selected_and_unselected_layers(self):
-        for number, blocker in ((101, "PR #101: has a hold marker"), (103, "PR #103: held")):
-            for body in ("Notes\n2. ```text\n   HOLD: wait", "# - HOLD: wait", "# - [ ] HOLD: wait"):
-                with self.subTest(number=number, body=body):
+    def test_descriptions_as_github_renders_them(self):
+        """Each case is Markdown with the HTML that GitHub's own renderer returned for it."""
+        cases = json.loads((BIN / "tests/stack_descriptions.json").read_text(encoding="utf-8"))
+        self.assertGreater(len(cases), 100)
+        for case in cases:
+            for number, blocker in ((101, "PR #101: has a hold marker"),
+                                    (103, "PR #103: held, and the merge would affect it")):
+                with self.subTest(number=number, body=case["body"]):
                     self.gh = FakeGitHub()
-                    self.gh.prs[number]["body"] = body
-                    self.assert_blocked(blocker)
+                    self.gh.prs[number].update(body=case["body"], bodyHTML=case["html"])
+                    self.assertEqual(self.plan()["blockers"], [blocker] if case["held"] else [])
 
     def test_queued_or_auto_merging_unselected_layers_block_the_whole_stack(self):
         for selected, other in ((101, 103), (103, 101)):
@@ -611,7 +625,7 @@ class BlockerTests(PlannerCase):
                     self.gh.prs[other].update(change)
                     self.assert_blocked(f"PR #{other}: queued, or auto-merge is enabled",
                                         "--only", str(selected))
-                    self.gh.prs[other]["body"] = "HOLD: wait"
+                    self.gh.prs[other]["bodyHTML"] = "<p>HOLD: wait</p>"
                     result = self.plan("--only", str(selected))
                     self.assertIn(f"PR #{other}: held, and the merge would affect it", result["blockers"])
                     self.assertIn(f"PR #{other}: queued, or auto-merge is enabled, and the merge would affect it",
@@ -793,137 +807,26 @@ class BlockerTests(PlannerCase):
 
 
 class HoldTests(unittest.TestCase):
-    def test_holds_in_nested_lists(self):
-        for body in ("- Notes\n    - HOLD: wait", "- Notes\n  - More\n    - HOLD: wait",
-                     "1. Notes\n\n    HOLD: wait", "- a\n\t- [ ] Do not merge",
-                     "- a\n  - b\n    - c\n      - **Merge hold:** wait",
-                     "- a\n    ```\n    code\n    ```\n    - HOLD: wait",
-                     "- a\n    ```\n    code\nHOLD: wait",
-                     "> [!WARNING]\n> - a\n>     - HOLD: wait"):
-            with self.subTest(body=body):
-                self.assertTrue(stack.body_has_hold(body))
-        for body in ("    - HOLD: code", "\t- HOLD: code", "Text\n\n    - HOLD: code", "- \n      HOLD: example",
-                     "- a\n\n      HOLD: code", "- a\n\nText\n\n    HOLD: code",
-                     "- a\n    - b\n\n          HOLD: code", "* * *\n    HOLD: code",
-                     "- a\n    ```\n    - HOLD: code\n    ```",
-                     "> [!NOTE]\n> - a\n\n    HOLD: code", "- a\n> [!NOTE]\n>     HOLD: code",
-                     "- a\n    - Hold the scroll position"):
-            with self.subTest(body=body):
-                self.assertFalse(stack.body_has_hold(body))
-
-    def test_fences_on_list_item_lines(self):
-        for body, held in (
-                ("- ```text\n  example\n  ```\n  HOLD: wait", True),
-                ("- ```text\n  HOLD: example\n  ```", False),
-                ("1. ~~~text\n   HOLD: example\n   ~~~\n   HOLD: wait", True),
-                ("1. ~~~text\n   HOLD: example\n   ~~~", False),
-                ("- - ```text\n    HOLD: example\n    ```\n    HOLD: wait", True),
-                ("- - ```text\n    HOLD: example\n    ```", False),
-                ("> [!WARNING]\n> - ```text\n>   HOLD: example\n>   ```\n>   HOLD: wait", True),
-                ("> [!WARNING]\n> - ```text\n>   HOLD: example\n>   ```", False),
-                ("-     HOLD: code", False),
-                ("- ```text\n  - HOLD: example\n  ```\n- HOLD: wait", True),
-                ("- ```text\n  - HOLD: example\n  ```", False)):
-            with self.subTest(body=body):
-                self.assertIs(stack.body_has_hold(body), held)
-
-    def test_ordered_list_fence_paragraph_context(self):
-        for body, held in (
-                ("Notes\n2. ```text\n   HOLD: wait", True),
-                ("Notes\n2) ~~~text\n   HOLD: wait", True),
-                ("Notes\n234. ```text\n     HOLD: wait", True),
-                ("Notes\n2. HOLD: wait", True),
-                ("- Notes\n  2. ```text\n     HOLD: wait", True),
-                ("> [!WARNING]\n> Notes\n> 2. ```text\n>    HOLD: wait", True),
-                ("Notes\n1. ```text\n   HOLD: example\n   ```", False),
-                ("Notes\n01. ```text\n    HOLD: example\n    ```", False),
-                ("Notes\n\n2. ```text\n   HOLD: example\n   ```", False),
-                ("# Notes\n2. ```text\n   HOLD: example\n   ```", False),
-                ("Notes\n===\n2. ```text\n   HOLD: example\n   ```", False),
-                ("Notes\n-\n2. ```text\n   HOLD: example\n   ```", False),
-                ("Notes\n--\n2. ```text\n   HOLD: example\n   ```", False),
-                ("Notes\n-\n2. ```text\n   example\n   ```\n   HOLD: wait", True),
-                ("1. Notes\n2. ```text\n   HOLD: example\n   ```", False),
-                ("- 1. Notes\n  2. ```text\n     HOLD: example\n     ```", False),
-                ("1. Notes\n2) ```text\n   HOLD: example\n   ```", False),
-                ("- Notes\n2. ```text\n   HOLD: example\n   ```", False),
-                ("2. ```text\n   HOLD: example\n   ```", False)):
-            with self.subTest(body=body):
-                self.assertIs(stack.body_has_hold(body), held)
-
-    def test_heading_list_task_markers_are_not_fence_openers(self):
-        for body in ("# - HOLD: wait", "# - [ ] HOLD: wait", "### 2. **HOLD:** wait", "# -     HOLD: wait",
-                     "# - ```text\nHOLD: wait", "> [!WARNING]\n> # - [x] HOLD: wait"):
-            with self.subTest(body=body):
-                self.assertTrue(stack.body_has_hold(body))
-        for body in ("```text\n# - HOLD: example\n```", "# - Hold the scroll position"):
-            with self.subTest(body=body):
-                self.assertFalse(stack.body_has_hold(body))
-
-    def test_excessive_list_nesting_refuses_instead_of_guessing(self):
-        with self.assertRaisesRegex(stack.Refusal, "list nesting"):
-            stack.body_has_hold("- " * 100 + "Ordinary text")
-
     def test_hold_markers(self):
         for label in ("on-hold", "On Hold", "on_hold", "hold", "held", "blocked", "do not merge", "merge-hold"):
-            self.assertTrue(stack.has_hold("Add endpoint", [label], ""), label)
+            self.assertTrue(stack.has_hold("Add endpoint", [label], []), label)
         for title in ("HOLD: wait for owner", "[HOLD] Add endpoint", "[held] Add endpoint", "Hold - wait",
                       "HOLD", "Add endpoint (on hold)", "On-hold: add endpoint", "chore: canary (do not merge)"):
-            self.assertTrue(stack.has_hold(title, [], ""), title)
+            self.assertTrue(stack.has_hold(title, [], []), title)
         for title in ("Hold the scroll position", "Raise the threshold: 5", "Add household endpoint", ""):
-            self.assertFalse(stack.has_hold(title, ["ruby"], ""), title)
-        self.assertTrue(stack.has_hold("Add endpoint", [], "**Merge hold:** wait"))
+            self.assertFalse(stack.has_hold(title, ["ruby"], []), title)
+        self.assertTrue(stack.has_hold("Add endpoint", [], ["Notes", "*Merge hold:* wait"]))
 
-    def test_code_fences_do_not_hide_a_visible_body_hold(self):
-        for body, held in (("```cmd``` is new\n\n**Merge hold:** wait", True),
-                           ("```\n```bash\n```\n\nHOLD: wait", True),
-                           ("```\nexample\n```\nHOLD: wait", True),
-                           ("```text\nHOLD: example\n```", False),
-                           ("```\n```bash\nHOLD: example\n```", False),
-                           ("~~~\nHOLD: example\n~~~", False)):
-            with self.subTest(body=body):
-                self.assertIs(stack.body_has_hold(body), held)
-
-    def test_common_explicit_hold_wording_is_recognized(self):
-        for body in ("Please do not merge yet.", "Please, **do not merge** this branch.",
-                     "This PR is on hold.", "The pull request is on hold pending review.",
-                     "Status: HOLD", "**Status:** HOLD", "**Status**: **HELD**",
-                     "1. HOLD: wait", "2) **Merge hold:** wait",
-                     "- [ ] HOLD: wait", "- [x] Please do not merge yet.",
-                     "⛔ HOLD: wait", "⚠️ **Do not merge**", "🚫 Do not merge",
-                     "This PR is **on hold**", "**This PR** is _on hold_ for now",
-                     "Do **not** merge", "**⛔ HOLD:** wait", "**⚠️ Do not merge**",
-                     "**HOLD** wait for the owner", "Status: **HOLD** until review",
-                     "Hold.", "HELD!",
-                     "> [!WARNING]\n> Do not merge", "> [!CAUTION]\n> **Merge hold:** wait"):
-            with self.subTest(body=body):
-                self.assertTrue(stack.body_has_hold(body))
-
-    def test_hold_wording_ignores_ordinary_prose_quotes_and_code(self):
-        for body in ("Please check the merge hold wording.",
-                     "This PR adds on-hold detection.", "Status: completed",
-                     "1. Hold the scroll position", "- [ ] Review merge hold tests",
-                     "> Please do not merge yet.", "> [!NOTE]\n> The hold policy is documented.",
-                     "**Hold the scroll position**", "> As the review said:\n> HOLD: wait",
-                     "> [!NOTE]\n> Tested.\n\n> As the review said:\n> HOLD: wait",
-                     "```text\nPlease do not merge yet.\n```",
-                     "> [!WARNING]\n> ```text\n> HOLD: example\n> ```",
-                     "```text\n> [!WARNING]\n> HOLD: example\n```"):
-            with self.subTest(body=body):
-                self.assertFalse(stack.body_has_hold(body))
-
-    def test_alert_code_cannot_hide_a_later_hold(self):
-        for body in ("> [!WARNING]\n> ```text\n> HOLD: example\n> ```\n> HOLD: wait",
-                     "> [!WARNING]\n> ```text\n> example\n\n**Merge hold:** wait",
-                     "> [!WARNING]\n> A note about testing.\n\nPlease do not merge yet.",
-                     "```text\n> [!WARNING]\n> example\n```\nHOLD: wait"):
-            with self.subTest(body=body):
-                self.assertTrue(stack.body_has_hold(body))
+    def test_unusual_html_does_not_hide_a_hold(self):
+        for html in ("Text<new-block>HOLD: wait</new-block>", "Text<br>HOLD: A &B", "<ul><li>" * 5000 + "HOLD: wait"):
+            lines = stack.visible_lines(1, "Text", html)
+            self.assertTrue(stack.has_hold("Add endpoint", [], lines), html[:40])
 
 
 class OutputTests(PlannerCase):
     def test_description_is_never_printed(self):
         self.assertNotIn("PRIVATE BODY", self.invoke("merge", "--only", "101", "--plan=json")[1])
+        self.assertFalse({"title", "labels", "hold", "isDraft", "mergeStateStatus"} & set(self.plan()["pull_requests"][0]))
 
     def test_human_quiet_and_annotations(self):
         code, out, err = self.invoke("merge", "--only", "102", "--dry-run")

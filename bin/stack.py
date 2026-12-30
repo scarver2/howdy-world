@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+from html.parser import HTMLParser
 from urllib.parse import quote
 
 STACK_API_VERSION = "2026-03-10"
@@ -103,7 +104,7 @@ def read_all(repository, pr, fields, locate):
 
 
 PAGE = "totalCount pageInfo { hasNextPage endCursor }"
-PR_FIELDS = """headRefName baseRefName state isDraft isCrossRepository title body
+PR_FIELDS = """headRefName baseRefName state isDraft isCrossRepository title body bodyHTML
   reviewDecision mergeStateStatus mergeable author { login ... on Node { id } }
   headRef { target { oid } } baseRef { target { oid } refUpdateRule { requiresLinearHistory } }
   labels(first: 100) { nodes { name } }
@@ -139,8 +140,9 @@ def read_pr(repository, layer, judge_holds):
     if pr["headRef"]["target"]["oid"] != pr["headRefOid"]:
         raise Refusal(f"PR #{number}: branch {pr['headRefName']} moved; run the plan again")
     # Keep only the decision, never the text it came from.
-    title, labels, body = pr.pop("title"), pr.pop("labels"), pr.pop("body")
-    pr["hold"] = has_hold(title, [label["name"] for label in labels["nodes"]], body) if judge_holds else False
+    title, labels, body, html = (pr.pop(key) for key in ("title", "labels", "body", "bodyHTML"))
+    pr["hold"] = judge_holds and has_hold(title, [label["name"] for label in labels["nodes"]],
+                                          visible_lines(number, body, html))
     return pr
 
 
@@ -291,126 +293,78 @@ def topology(trunk, layers, selected):
 
 # --- What would block a live merge ----------------------------------------
 
-def body_has_hold(body):
-    """Recognize explicit, documented body-line holds, not arbitrary prose.
+class Description(HTMLParser):
+    """Collect the visible lines of a description from the HTML that GitHub rendered."""
+    # Any other element starts a new line, so an unknown one cannot hide a hold.
+    INLINE = {"a", "b", "code", "del", "em", "g-emoji", "i", "img", "input", "ins", "kbd", "mark",
+              "math-renderer", "samp", "span", "strong", "sub", "sup", "tt", "u"}
+    EMPHASIS = {"a", "b", "em", "i", "strong"}
+    # An alert is a div, so only ordinary quotes are left out.
+    SKIPPED = {"blockquote", "code", "del", "pre"}
 
-    Treat Markdown headings, lists, task markers, emphasis and safety icons
-    as presentation. Ordinary quotes and code examples are not directives,
-    but a GitHub alert may contain an explicit hold.
-    """
-    fence = None
-    alert = False
-    paragraph = False
-    items = []  # Text columns of the open list items, outermost first.
-    # Cap nesting before repeatedly testing a suffix for a thematic break.
-    # A pathologically nested description is ambiguous; refuse, not guess.
-    nesting_limit = 64
-    list_prefix = re.compile(r" {0,3}(?:[-*+]|([0-9]{1,9})[.)]) {1,4}(?! )")
-    thematic_break = re.compile(r" *([-*_])(?: *\1){2,} *")
-    for line in body.splitlines():
-        quote = re.match(r"^ {0,3}>[ \t]?(.*)$", line)
-        if alert:
-            if quote:
-                line = quote.group(1)
-            else:
-                # An alert's code block cannot hide a later unquoted hold.
-                alert = False
-                fence = None
-                items = []
-                paragraph = False
-        elif fence is None and quote:
-            alert = bool(re.fullmatch(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*",
-                                      quote.group(1), re.IGNORECASE))
-            items = []
-            paragraph = False
-            continue
+    def __init__(self):
+        super().__init__()
+        self.lines, self.skipping = [""], []
 
-        # Measure indentation from the enclosing list item's text. A line that is still
-        # indented by four or more is code unless it continues a paragraph.
-        line = line.expandtabs(4)
-        if not line.strip():
-            paragraph = False
-            continue
-        while items and len(line) - len(line.lstrip()) < items[-1]:
-            items.pop()
-            fence = None  # Leaving an item also ends its code block.
-            paragraph = False  # And the paragraph within that item.
-        line = line[items[-1] if items else 0:]
+    def handle_starttag(self, tag, attrs):
+        self.mark(tag)
+        if tag in self.SKIPPED:
+            self.skipping.append(tag)
 
-        # A list marker may introduce a fenced block on the same line.
-        # Consume valid list prefixes before looking for a fence, but never
-        # interpret code inside an already open fence as a list.
-        item = False
-        literal_prefix = False
-        if fence is None:
-            while not thematic_break.fullmatch(line):
-                prefix = list_prefix.match(line)
-                if not prefix:
-                    break
-                # Only ordered lists starting at 1 can interrupt a paragraph.
-                # Otherwise the marker and its apparent fence are paragraph
-                # text, and cannot hide a later explicit hold.
-                if paragraph and prefix.group(1) is not None and int(prefix.group(1)) != 1:
-                    literal_prefix = True
-                    break
-                if len(items) >= nesting_limit:
-                    raise Refusal("PR description exceeds supported list nesting; simplify the description")
-                items.append((items[-1] if items else 0) + prefix.end())
-                line = line[prefix.end():]
-                item = True
-                paragraph = False
+    def handle_endtag(self, tag):
+        if tag in self.SKIPPED and (not self.skipping or self.skipping.pop() != tag):
+            raise ValueError("unbalanced HTML")
+        self.mark(tag)
 
-        # As on GitHub, backtick fence info cannot contain a backtick and a
-        # closing fence cannot contain a language name or other text.
-        delimiter = re.match(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$", line)
-        if delimiter:
-            marker = delimiter.group(1)
-            if fence is None:
-                fence = marker
-            elif (marker[0] == fence[0] and len(marker) >= len(fence)
-                  and not delimiter.group(2).strip()):
-                fence = None
-            paragraph = False
-            continue
-        if fence:
-            continue
-        if thematic_break.fullmatch(line) or (paragraph and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line)):
-            paragraph = False
-            continue
+    def mark(self, tag):
+        if tag not in self.INLINE:
+            self.lines.append("")
+        elif tag in self.EMPHASIS:
+            self.handle_data("*")
+        elif tag in self.SKIPPED:
+            self.handle_data("`")  # Text after inline code does not start the line.
 
-        # In a paragraph, indented text cannot start an indented code block.
-        # Heading-wrapped or literal list markers are only presentation for
-        # hold matching: they must never alter the actual fence/list state.
-        heading = re.match(r"^ {0,3}#{1,6}(?:[ \t]+|$)", line)
-        marker = line[heading.end():] if heading else (
-            line.lstrip() if paragraph else re.sub(r"^ {0,3}", "", line))
-        if heading or literal_prefix:
-            prefix = re.match(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+", marker) if heading else list_prefix.match(marker)
-            if prefix:
-                marker = marker[prefix.end():]
-                item = True
-        paragraph = bool(line.strip()) and not heading and (paragraph or not line.startswith("    "))
-        if item:
-            marker = re.sub(r"^\[[ xX]\][ \t]+", "", marker)
-        marker = re.sub(r"^[*_]*(?:(?:⛔|🚫|⚠)\ufe0f?[ \t]*)?[*_\[]*", "", marker).casefold()
-        hold = r"(?:merge[- ]hold|hold|held|on[- ]hold)"
-        directive = (r"(?:please,?[ \t]+[*_]*)?do[- ]not[- ]merge\b"
-                     r"|(?:this |the )?(?:pr|pull request) is on[- ]hold\b"
-                     r"|(?:status[*_]*[ \t]*:[ \t]*[*_]*[ \t]*)?" + hold
-                     + r"(?=[ \t]*(?:[:\]*_.!–—-]|$))")
-        # Emphasis may surround any words. Also test the original text because
-        # closing emphasis can be what ends a marker, as in "**HOLD** wait".
-        if any(re.match(directive, text) for text in (marker, re.sub(r"[*_]+", "", marker))):
-            return True
-    return False
+    def handle_data(self, data):
+        if not self.skipping:
+            self.lines[-1] += data
 
 
-def has_hold(title, labels, body):
+def visible_lines(number, body, html):
+    """Return a description's visible lines, or refuse if GitHub's rendering is not usable."""
+    parser = Description()
+    try:
+        parser.feed(html)
+        parser.close()
+    except (TypeError, ValueError):
+        parser.skipping = [None]
+    # Only comments render as nothing; anything else missing could be a hold.
+    source = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL)
+    if parser.skipping or source.strip() and not html.strip():
+        raise Refusal(f"PR #{number}: GitHub did not render the description completely; "
+                      "cannot tell whether it has a hold")
+    return [" ".join(line.split()) for line in parser.lines]
+
+
+def line_has_hold(line):
+    """Recognize an explicit, documented hold at the start of a line, not arbitrary prose."""
+    # A list marker or task box can remain as text, as in "# - [ ] HOLD".
+    marker = re.sub(r"^(?:(?:[-*+]|[0-9]{1,9}[.)]) )*(?:\[[ xX]\] )?", "", line)
+    marker = re.sub(r"^[*_]*(?:(?:⛔|🚫|⚠)\ufe0f? ?)?[*_\[]*", "", marker).casefold()
+    hold = r"(?:merge[- ]hold|hold|held|on[- ]hold)"
+    directive = (r"(?:please,? [*_]*)?do[- ]not[- ]merge\b"
+                 r"|(?:this |the )?(?:pr|pull request) is on[- ]hold\b"
+                 r"|(?:status[*_]* ?:[ *_]*)?" + hold + r"(?= ?(?:[:\]*_.!–—-]|$))")
+    # Emphasis may surround any words. Also test the original text because
+    # closing emphasis can be what ends a marker, as in "**HOLD** wait".
+    return any(re.match(directive, text) for text in (marker, re.sub(r"[*_]+", "", marker)))
+
+
+def has_hold(title, labels, lines):
     names = {name.casefold().replace("_", "-").replace(" ", "-") for name in labels}
     title = title.casefold()
     words = title.replace("-", " ").replace("_", " ")
     # A leading "HOLD:" or "[held]" is a marker; "Hold the scroll position" is not.
-    return (body_has_hold(body)
+    return (any(line_has_hold(line) for line in lines)
             or bool(names & {"hold", "held", "on-hold", "do-not-merge", "blocked", "merge-hold"})
             or "do not merge" in words
             or re.search(r"\bon hold\b", words) is not None

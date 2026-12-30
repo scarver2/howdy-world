@@ -81,9 +81,13 @@ Use a label (`hold`, `held`, `on-hold`, `do-not-merge`, `blocked` or `merge-hold
 - `Do not merge`, `Please do not merge yet` or `This PR is on hold`
 
 Upper or lower case, headings, lists, task items, emphasis and a leading ⛔, 🚫 or ⚠️ are all fine,
-and so is a line inside a GitHub alert such as `> [!WARNING]`. Ordinary prose, quotes and code are
-ignored, so use a label or title when in doubt. The planner refuses descriptions with more
-than 64 nested list items instead of guessing. Descriptions are never printed.
+and so is a line inside a GitHub alert such as `> [!WARNING]`. The marker must start a visible line:
+a paragraph, heading, list item or table cell, or a new line within one. Ordinary prose, quotes, code,
+comments and struck-out text are ignored, so use a label or title when in doubt.
+
+The planner does not interpret Markdown. It reads the description as GitHub renders it, so what you
+see on the PR page is what counts. If GitHub returns no rendering, or an incomplete one, the plan is
+refused. Descriptions are never printed.
 
 ## Output and exit codes
 
