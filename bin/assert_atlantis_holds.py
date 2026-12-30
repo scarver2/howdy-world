@@ -67,8 +67,21 @@ class DashboardLinks(HTMLParser):
             self.pending[1] += data
 
 
+def lift_only(name, overlay, page, previous_overlay, previous_page):
+    """Whether the files changed only by dropping one hold line and one held mark.
+
+    The dashboard checks in violations() establish that the mark was this endpoint's.
+    """
+    hold = f"  {name}: {{profiles: [atlantis-held]}}\n"
+    before, found, after = previous_overlay.partition(hold)
+    return (bool(found) and overlay == before + after
+            and any(page == previous_page[:mark.start()] + previous_page[mark.end():]
+                    for mark in re.finditer(r"\s*" + re.escape(HELD_MARK), previous_page)))
+
+
 def violations(registered, held, deployed, page, previous=None, previous_held=None,
-               receipts=None, previous_receipts=None, changed_paths=None):
+               receipts=None, previous_receipts=None, changed_paths=None,
+               overlay="", previous_overlay="", previous_page=""):
     receipts = receipts or {}
     previous_receipts = previous_receipts or {}
     changed_paths = set(changed_paths or ())
@@ -100,6 +113,8 @@ def violations(registered, held, deployed, page, previous=None, previous_held=No
             if (len(removed) != 1 or registered != previous or changed_paths != LIFT_PATHS
                     or receipts != expected_receipts):
                 yield "Atlantis hold lift must be a separate config-only PR consuming exactly one base receipt"
+            elif not lift_only(*removed, overlay, page, previous_overlay, previous_page):
+                yield "Atlantis hold lift must remove only its own hold line and dashboard mark"
         elif receipts != previous_receipts:
             changed_receipts = {name for name in set(receipts) | set(previous_receipts)
                                 if receipts.get(name) != previous_receipts.get(name)}
@@ -123,9 +138,9 @@ def violations(registered, held, deployed, page, previous=None, previous_held=No
 
 
 def main(args):
-    if len(args) not in (5, 9):
-        raise SystemExit("Expected page, current services, holds, deployed services, manifest, and optional base evidence")
-    page, registered, held, deployed, manifest, *base = args
+    if len(args) not in (6, 12):
+        raise SystemExit("Expected page, current services, holds, deployed services, manifest, overlay, and optional base evidence")
+    page, registered, held, deployed, manifest, overlay, *base = args
     before = set(base[0].split()) if base else None
     before_held = before - set(base[1].split()) if base else None
     try:
@@ -136,7 +151,9 @@ def main(args):
         return True
     errors = list(violations(set(registered.split()), held.split(), set(deployed.split()),
                              Path(page).read_text(), before, before_held, receipts,
-                             previous_receipts, base[3].splitlines() if base else ()))
+                             previous_receipts, base[3].splitlines() if base else (),
+                             Path(overlay).read_text(),
+                             *(Path(path).read_text() for path in base[4:])))
     for error in errors:
         print(error)
     return bool(errors)
