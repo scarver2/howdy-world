@@ -10,3 +10,10 @@ services:
     volumes:
       - ./:/var/www/localhost/htdocs
     restart: unless-stopped
+  # Lint and tests, run by bin/test and by hosted CI. Replace the command.
+  test:
+    profiles: [test]
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    command: ["sh", "-c", "echo 'No tests yet: set the test command in compose.dev.yml' >&2; exit 1"]

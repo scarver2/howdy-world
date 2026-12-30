@@ -59,12 +59,19 @@ The directory name is lowercase kebab-case (`<language>` or `<language>-<framewo
 | `bin/up` | Production run (`compose.yml`) |
 | `bin/update` | Update dependencies |
 
-Start from `bin/scaffold <endpoint> [port]`; it copies the scaffold template and registers the
-endpoint. Replace every `Not implemented.` stub with real logic or a deliberate `abort`.
+Start from `bin/scaffold <endpoint> [port]`; it copies the scaffold template, adds the Compose
+service and proxy route, and holds the endpoint back from Atlantis. It never calls Docker. In
+`<endpoint>/bin`, use `local_compose` (from the template's `_lib.sh`), never `docker` directly:
+it refuses remote daemons. Replace every `Not implemented.` stub with real logic or a deliberate `abort`.
+
+A new endpoint also needs `compose.dev.yml` + `Dockerfile.dev` (hot-reload development), with a
+`test` service (`profiles: [test]`) that runs its lint and tests. When an endpoint's own files
+change, `.github/workflows/endpoint-smoke.yml` runs that service, the standalone and development
+containers, the benchmark, and the proxy without the endpoint. Do not add a workflow per endpoint.
 
 ### Optional
 
-`compose.dev.yml` + `Dockerfile.dev` (hot-reload development), `NOTES.md`, `TODO.md`,
+`NOTES.md`, `TODO.md`,
 a dependency lockfile (see below).
 
 ### Behavior
@@ -108,10 +115,14 @@ the checker only warns for unknown types. Exempt: `.json`, `.md`, `.svg`, images
 1. `compose.yml` — service with `build: ./<endpoint>`, `container_name`, `expose` (kept alphabetical).
 2. `_infrastructure/proxy/nginx/conf.d/<endpoint>.conf` — redirect `/<endpoint>` → `/<endpoint>/`
    and the `location ^~ /<endpoint>/` proxy block (see `bin/templates/nginx_endpoint.conf`).
-3. `_dashboard/www/index.html` — link in the supported list (alphabetical).
+3. `_dashboard/www/index.html` — link in the supported list (alphabetical), followed by
+   `(not on Atlantis yet)` while the endpoint is held.
 4. `README.md` — entry in the language list (alphabetical).
 5. `TODO.md` — checked `[x]` entry in **Languages and Frameworks** (alphabetical).
-6. `BENCHMARK.md` — a row produced by running `bin/benchmark` (never hand-written numbers).
+6. `compose.atlantis.yml` — one `profiles: [atlantis-held]` line (the scaffold adds it). Removing
+   it lifts the hold and needs separate Sheriff approval. Follow the receipt-only then config-only
+   PR process in README.md; do not create authorization receipts during endpoint admission.
+7. `BENCHMARK.md` — a row produced by running `bin/benchmark` (never hand-written numbers).
 
 ## 4. Verification
 

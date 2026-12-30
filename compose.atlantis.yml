@@ -6,7 +6,7 @@ services:
   infrastructure_proxy_nginx:
     ports: !override
       - "${HOWDY_ATLANTIS_HTTP_PORT:-8088}:80"
-  # Node is verified locally/hosted, but live deployment is not authorized.
-  # Keep it out of the default Atlantis project until a separate approval.
-  javascript-node:
-    profiles: [node-deployment-held]
+  # Held endpoints: verified locally and in CI, but not authorized for Atlantis.
+  # One line per endpoint, in exactly this form; bin/atlantis refuses to build or
+  # start them. Removing a line lifts the hold, which needs separate approval.
+  javascript-node: {profiles: [atlantis-held]}

@@ -8,3 +8,10 @@ services:
       - "127.0.0.1:3035:3000"
     volumes:
       - .:/app:ro
+  # Run by the shared endpoint workflow.
+  test:
+    profiles: [test]
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    command: ["sh", "-c", "npm run lint && npm test"]

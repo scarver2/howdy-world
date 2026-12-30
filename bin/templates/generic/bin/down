@@ -5,4 +5,4 @@ source "$(dirname "$0")/_lib.sh"
 
 banner
 
-docker compose down "$@"
+local_compose -f compose.yml down "$@"

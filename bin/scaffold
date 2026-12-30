@@ -2,6 +2,7 @@
 # bin/scaffold
 
 source "$(dirname "$0")/_lib.sh"
+source "$ROOT_DIR/bin/functions/atlantis_held.sh"
 
 usage() {
   cat <<'USAGE'
@@ -208,6 +209,8 @@ if [[ -f "$COMPOSE_TEMPLATE" ]]; then
   if ! compose_service_exists "$ENDPOINT"; then
     yaml_merge_block ".services" "$tmp" compose.yml
     compose_sort_services
+    atlantis_hold_endpoint "$ENDPOINT" "$ROOT_DIR/compose.atlantis.yml"
+    echo "Held '$ENDPOINT' back from Atlantis in compose.atlantis.yml (deployment needs separate approval)."
   fi
 
   rm "$tmp"
@@ -227,10 +230,12 @@ if [[ -f "$NGINX_TEMPLATE" ]]; then
   sed -i '' \
     -e "s/__ENDPOINT__/$ENDPOINT/g" \
     -e "s/__PORT__/$PORT/g" \
+    -e "s/__UPSTREAM__/${ENDPOINT//-/_}/g" \
     "$tmp" 2>/dev/null || \
   sed -i \
     -e "s/__ENDPOINT__/$ENDPOINT/g" \
     -e "s/__PORT__/$PORT/g" \
+    -e "s/__UPSTREAM__/${ENDPOINT//-/_}/g" \
     "$tmp"
 
   if [[ -f "$NGINX_TARGET" ]]; then
@@ -245,8 +250,9 @@ if [[ -f "$NGINX_TEMPLATE" ]]; then
 
   rm "$tmp"
 
+  # Never touch containers here: the selected Docker context can be a live server.
   echo "NGINX configuration written; no running containers were changed."
-  echo "Rebuild the intended local stack explicitly after reviewing the changes."
+  echo "Review the changes and rebuild the intended stack explicitly on a verified local Docker context."
 fi
 
 echo

@@ -10,6 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       services: ${{ steps.matrix.outputs.services }}
+      own: ${{ steps.matrix.outputs.own }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -25,7 +26,9 @@ jobs:
             BASE_SHA=$(git rev-parse HEAD^1)
           fi
           services=$(python3 bin/ci_endpoint_matrix.py "$BASE_SHA")
+          own=$(python3 bin/ci_endpoint_matrix.py --own "$BASE_SHA")
           echo "services=$services" >> "$GITHUB_OUTPUT"
+          echo "own=$own" >> "$GITHUB_OUTPUT"
   smoke:
     needs: select
     if: needs.select.outputs.services != '[]'
@@ -132,3 +135,81 @@ jobs:
       - name: Stop stack
         if: always()
         run: docker compose down --remove-orphans
+  # Checks for endpoints whose own files changed, so a new endpoint needs no
+  # workflow of its own. Opt in with a `test` service in <endpoint>/compose.dev.yml.
+  own:
+    name: own checks (${{ matrix.service }})
+    needs: select
+    if: needs.select.outputs.own != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        service: ${{ fromJSON(needs.select.outputs.own) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run the endpoint's tests in its development image
+        run: docker compose -p howdy-own-test -f "$SERVICE/compose.dev.yml" run --rm --build -T test
+      - name: Verify standalone production and development
+        run: |
+          set -euo pipefail
+          for file in compose.yml compose.dev.yml; do
+            python3 bin/standalone_acceptance.py --verify "$SERVICE/$file" --evidence "$RUNNER_TEMP/own/$file"
+          done
+      - name: Benchmark through the root proxy, then start the proxy without the endpoint
+        run: |
+          set -euo pipefail
+          ready() {
+            local attempt code
+            for attempt in {1..60}; do
+              code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$1") || code=000
+              [[ "$code" == 200 ]] && return 0
+              sleep 2
+            done
+            docker compose logs --tail=100
+            echo "$1 did not return 200" >&2
+            return 1
+          }
+          docker compose up -d --build "$SERVICE" infrastructure_proxy_nginx dashboard
+          ready "http://127.0.0.1/$SERVICE/"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1/$SERVICE")" = 301
+
+          # bin/benchmark measures every endpoint it finds, so give it a copy with only this one.
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/bench"
+          GOBIN="$RUNNER_TEMP/tools" go install github.com/rakyll/hey@v0.1.5
+          git archive HEAD bin "$SERVICE" | tar -x -C "$RUNNER_TEMP/bench"
+          tested_commit=$(git rev-parse HEAD)
+          image_id=$(docker compose images -q "$SERVICE")
+          [[ -n "$tested_commit" && -n "$image_id" ]]
+          {
+            printf 'PR head: %s\nTested commit: %s\nImage ID: %s\nRunner: %s\nhey: v0.1.5\n' \
+              "$PR_HEAD_SHA" "$tested_commit" "$image_id" "$(uname -m)"
+            PATH="$RUNNER_TEMP/tools:$PATH" BASE_URL=http://127.0.0.1 CONCURRENCY=20 DURATION=5s REQUESTS=0 \
+              "$RUNNER_TEMP/bench/bin/benchmark"
+          } | tee "$RUNNER_TEMP/own/benchmark.txt"
+          awk -v service="$SERVICE" '
+            $1 == service && $2 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ && $4 ~ /^[0-9.]+$/ && $5 == "0" { pass = 1 }
+            END { exit !pass }' "$RUNNER_TEMP/own/benchmark.txt"
+
+          docker compose rm -sf "$SERVICE"
+          docker compose restart infrastructure_proxy_nginx
+          ready http://127.0.0.1/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: own-${{ matrix.service }}-amd64
+          path: ${{ runner.temp }}/own
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Stop stacks
+        if: always()
+        run: |
+          docker compose down --remove-orphans
+          docker compose -p howdy-own-test -f "$SERVICE/compose.dev.yml" --profile test down --remove-orphans
