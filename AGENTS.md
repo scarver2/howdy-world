@@ -72,8 +72,9 @@ a dependency lockfile (see below).
 - Responds with HTML containing `<h1>Howdy, World!</h1>` (or plain text `Howdy, World!`).
 - Publishes host ports on loopback only: write `"127.0.0.1:3000:3000"` in `compose.yml` and
   `compose.dev.yml`, not `"3000:3000"`, which listens on every interface. `bin/ci` enforces
-  this (`bin/contracts/loopback_ports.sh`). The Atlantis overlay (`compose.atlantis.yml`) is
-  the one entry point meant to be reached over the LAN.
+  this (`bin/contracts/loopback_ports.sh`).
+- Names no internal infrastructure: this repository is public. Keep host names, SSH routes and
+  access details out of code, docs, commits, branch names, PRs and comments.
 - Listens on a single internal port and works under its base path `/<endpoint>/`,
   or tolerates the proxy stripping it (see [POLICY.md](POLICY.md)).
 - Builds from a **committed lockfile** with a deterministic install

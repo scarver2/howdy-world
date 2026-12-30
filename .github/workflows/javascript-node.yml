@@ -16,10 +16,7 @@ on:
       - 'bin/start'
       - 'bin/stop'
       - 'bin/restart'
-      - 'bin/atlantis'
-      - 'bin/tests/atlantis.sh'
       - 'bin/tests/local_docker.sh'
-      - 'compose.atlantis.yml'
       - 'bin/_lib.sh'
       - 'bin/functions/**'
       - '.github/workflows/javascript-node.yml'
@@ -35,21 +32,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify deployment hold without contacting Atlantis
-        run: |
-          set -euo pipefail
-          export COMPOSE_PROFILES=''
-          # Config rendering only. The offline contract below uses mocked
-          # Docker, SSH and curl; no live endpoint is contacted.
-          local_services="$(docker compose -f compose.yml config --services)"
-          grep -Fxq javascript-node <<<"$local_services"
-          held_services="$(docker compose -f compose.yml -f compose.atlantis.yml config --services)"
-          grep -Fxq infrastructure_proxy_nginx <<<"$held_services"
-          if grep -Fxq javascript-node <<<"$held_services"; then
-            echo 'Held service unexpectedly enabled on Atlantis' >&2
-            exit 1
-          fi
-          bin/tests/atlantis.sh
       - name: Validate and test development image
         run: |
           set -euo pipefail
@@ -62,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           # The deliberately unreachable builder exists only in temporary state
-          # and points to this disposable runner's loopback, NEVER Atlantis.
+          # and points to this disposable runner's loopback, never a real builder.
           builder_state="$(mktemp -d "$RUNNER_TEMP/howdy-node-builder.XXXXXX")"
           trap 'rm -rf -- "$builder_state"' EXIT
           BUILDX_CONFIG="$builder_state" docker buildx create --driver remote --name howdy-unreachable --use tcp://127.0.0.1:1

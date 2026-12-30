@@ -6,7 +6,7 @@ compose() {
 }
 
 # Called only by the ordinary root lifecycle entrypoints, not by endpoint
-# scripts or bin/atlantis. Resolve once, before even listing services, so
+# scripts. Resolve once, before even listing services, so
 # validation and the ensuing operation cannot switch to another daemon.
 use_local_root_compose() {
   source "$ROOT_DIR/bin/functions/local_docker.sh"

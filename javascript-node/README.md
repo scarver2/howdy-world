@@ -35,7 +35,7 @@ a disposable Buildx state directory; configured remote builders, explicit
 `--builder` overrides, inherited Bake settings and automatic Compose dotenv
 loading are not used. Logs and teardown do not require Buildx state.
 If a dotenv file may have supplied the project name, explicitly export the
-intended `COMPOSE_PROJECT_NAME` first. Never point these scripts at Atlantis.
+intended `COMPOSE_PROJECT_NAME` first. Never point these scripts at a shared remote host.
 
 ```sh
 bin/run                       # development, with file watching

@@ -2,9 +2,7 @@
 # bin/contracts/loopback_ports.sh
 #
 # Compose files publish ports on 127.0.0.1 only (#18), so a dev or standalone
-# run on a laptop is not reachable from the rest of the network. The one
-# exception is the root compose.atlantis.yml: the shared Atlantis host is
-# meant to be reached over the LAN.
+# run on a laptop is not reachable from the rest of the network.
 #
 # The file is parsed as YAML (Ruby's Psych, in the standard library) and every
 # mapping key equal to "ports" is checked, however it is quoted or spaced and
@@ -147,11 +145,6 @@ non_loopback_ports() {
 RUBY
 }
 
-# True for the one compose file allowed to publish on every interface.
-loopback_exempt() {
-  [[ "$1" == "compose.atlantis.yml" || "$1" == "compose.atlantis.yaml" ]]
-}
-
 contract_run() {
   : "${ROOT_DIR:?ROOT_DIR must be set}"
   local file problem problems listing checked=0 failed=0
@@ -165,7 +158,6 @@ contract_run() {
     return
   fi
   while IFS= read -r file; do
-    loopback_exempt "$file" && continue
     checked=$((checked + 1))
     # A parser that fails without saying why still fails the file.
     if ! problems="$(non_loopback_ports "$ROOT_DIR/$file" 2>&1)"; then
@@ -179,5 +171,5 @@ contract_run() {
       contract_error "$file:$problem"
     done <<<"$problems"
   done <<<"$listing"
-  contract_info "$((checked - failed)) of $checked compose files publish on 127.0.0.1 only (compose.atlantis.yml exempt)"
+  contract_info "$((checked - failed)) of $checked compose files publish on 127.0.0.1 only"
 }

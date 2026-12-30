@@ -20,7 +20,6 @@ from assert_endpoint_smoke import NoRedirect, parse, render
 
 EXCLUSIONS = {
     "compose.yml": "root stack; covered by endpoint container smoke",
-    "compose.atlantis.yml": "live LAN overlay; never executed",
     "bin/templates/compose_service.yml": "service template",
     "bin/templates/generic/compose.yml": "scaffold template",
     "bin/templates/generic/compose.dev.yml": "scaffold template",

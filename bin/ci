@@ -8,9 +8,9 @@ banner
 
 run_all_contracts
 
-# Verify the remote Docker wrapper cannot silently use a local daemon (mock CLI; no Docker needed).
+# bin/doctor checks a local daemon only (mock CLI; no Docker needed).
 echo
-if ! bash "$ROOT_DIR/bin/tests/atlantis.sh"; then
+if ! bash "$ROOT_DIR/bin/tests/doctor.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
@@ -19,7 +19,7 @@ if ! bash "$ROOT_DIR/bin/tests/proxy_redirect.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
-# Cases for the loopback ports contract: inline lists, unsupported forms, the Atlantis exception.
+# Cases for the loopback ports contract: inline lists, unsupported forms, nested files.
 if ! bash "$ROOT_DIR/bin/tests/loopback_ports.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi

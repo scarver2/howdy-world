@@ -60,7 +60,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_unknown_compose_like_variants_fail_closed(self):
         names = ("docker-compose.yml", "COMPOSE.YAML", "example/docker-compose.prod.yaml",
-                 "example/compose_override.yml", "example/COMPOSE.ATLANTIS.YML",
+                 "example/compose_override.yml", "example/COMPOSE.REMOTE.YML",
                  "example/composeextra.yaml", "example/docker-composeextra.YML",
                  "example/compose-.yml", "example/docker-compose_.yaml",
                  "other/nested/DOCKER-COMPOSE.YAML", "bin/templates/Docker-Compose.yml",
@@ -85,7 +85,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_hosted_guard_and_removed_docker_overrides(self):
         env = {**ENV, "DOCKER_CONTEXT": "remote", "DOCKER_HOST": "ssh://elsewhere",
-               "DOCKER_CONFIG": "/tmp/remote", "COMPOSE_FILE": "compose.atlantis.yml", "PATH": "/bin"}
+               "DOCKER_CONFIG": "/tmp/remote", "COMPOSE_FILE": "compose.remote.yml", "PATH": "/bin"}
         self.assertEqual(acceptance.hosted_env(env), {**ENV, "PATH": "/bin"})
         for key, value in [("RUNNER_ENVIRONMENT", "self-hosted"), ("RUNNER_ARCH", "ARM64"),
                            ("GITHUB_ACTIONS", "false"), ("RUNNER_OS", "Darwin"), ("GITHUB_RUN_ID", ""),
