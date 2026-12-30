@@ -585,6 +585,14 @@ class BlockerTests(PlannerCase):
         self.assert_blocked("PR #103: held")
         self.assertEqual(self.invoke("verify")[0], 0)
 
+    def test_visible_body_holds_block_selected_and_unselected_layers(self):
+        for number, blocker in ((101, "PR #101: has a hold marker"), (103, "PR #103: held")):
+            for body in ("Notes\n2. ```text\n   HOLD: wait", "# - HOLD: wait", "# - [ ] HOLD: wait"):
+                with self.subTest(number=number, body=body):
+                    self.gh = FakeGitHub()
+                    self.gh.prs[number]["body"] = body
+                    self.assert_blocked(blocker)
+
     def test_queued_or_auto_merging_unselected_layers_block_the_whole_stack(self):
         for selected, other in ((101, 103), (103, 101)):
             for change in ({"mergeQueueEntry": {"id": "q"}},
@@ -809,6 +817,40 @@ class HoldTests(unittest.TestCase):
                 ("- ```text\n  - HOLD: example\n  ```", False)):
             with self.subTest(body=body):
                 self.assertIs(stack.body_has_hold(body), held)
+
+    def test_ordered_list_fence_paragraph_context(self):
+        for body, held in (
+                ("Notes\n2. ```text\n   HOLD: wait", True),
+                ("Notes\n2) ~~~text\n   HOLD: wait", True),
+                ("Notes\n234. ```text\n     HOLD: wait", True),
+                ("Notes\n2. HOLD: wait", True),
+                ("- Notes\n  2. ```text\n     HOLD: wait", True),
+                ("> [!WARNING]\n> Notes\n> 2. ```text\n>    HOLD: wait", True),
+                ("Notes\n1. ```text\n   HOLD: example\n   ```", False),
+                ("Notes\n01. ```text\n    HOLD: example\n    ```", False),
+                ("Notes\n\n2. ```text\n   HOLD: example\n   ```", False),
+                ("# Notes\n2. ```text\n   HOLD: example\n   ```", False),
+                ("Notes\n===\n2. ```text\n   HOLD: example\n   ```", False),
+                ("1. Notes\n2. ```text\n   HOLD: example\n   ```", False),
+                ("- 1. Notes\n  2. ```text\n     HOLD: example\n     ```", False),
+                ("1. Notes\n2) ```text\n   HOLD: example\n   ```", False),
+                ("- Notes\n2. ```text\n   HOLD: example\n   ```", False),
+                ("2. ```text\n   HOLD: example\n   ```", False)):
+            with self.subTest(body=body):
+                self.assertIs(stack.body_has_hold(body), held)
+
+    def test_heading_list_task_markers_are_not_fence_openers(self):
+        for body in ("# - HOLD: wait", "# - [ ] HOLD: wait", "### 2. **HOLD:** wait", "# -     HOLD: wait",
+                     "# - ```text\nHOLD: wait", "> [!WARNING]\n> # - [x] HOLD: wait"):
+            with self.subTest(body=body):
+                self.assertTrue(stack.body_has_hold(body))
+        for body in ("```text\n# - HOLD: example\n```", "# - Hold the scroll position"):
+            with self.subTest(body=body):
+                self.assertFalse(stack.body_has_hold(body))
+
+    def test_excessive_list_nesting_refuses_instead_of_guessing(self):
+        with self.assertRaisesRegex(stack.Refusal, "list nesting"):
+            stack.body_has_hold("- " * 100 + "Ordinary text")
 
     def test_hold_markers(self):
         for label in ("on-hold", "On Hold", "on_hold", "hold", "held", "blocked", "do not merge", "merge-hold"):

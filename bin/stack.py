@@ -300,7 +300,13 @@ def body_has_hold(body):
     """
     fence = None
     alert = False
+    paragraph = False
     items = []  # Text columns of the open list items, outermost first.
+    # Cap nesting before repeatedly testing a suffix for a thematic break.
+    # A pathologically nested description is ambiguous; refuse, not guess.
+    nesting_limit = 64
+    list_prefix = re.compile(r" {0,3}(?:[-*+]|([0-9]{1,9})[.)]) {1,4}(?! )")
+    thematic_break = re.compile(r" *([-*_])(?: *\1){2,} *")
     for line in body.splitlines():
         quote = re.match(r"^ {0,3}>[ \t]?(.*)$", line)
         if alert:
@@ -311,34 +317,48 @@ def body_has_hold(body):
                 alert = False
                 fence = None
                 items = []
+                paragraph = False
         elif fence is None and quote:
             alert = bool(re.fullmatch(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*",
                                       quote.group(1), re.IGNORECASE))
             items = []
+            paragraph = False
             continue
 
         # Measure indentation from the enclosing list item's text. A line that is still
-        # indented by four or more is code, and matches none of the patterns below.
+        # indented by four or more is code unless it continues a paragraph.
         line = line.expandtabs(4)
         if not line.strip():
+            paragraph = False
             continue
         while items and len(line) - len(line.lstrip()) < items[-1]:
             items.pop()
             fence = None  # Leaving an item also ends its code block.
+            paragraph = False  # And the paragraph within that item.
         line = line[items[-1] if items else 0:]
 
         # A list marker may introduce a fenced block on the same line.
         # Consume valid list prefixes before looking for a fence, but never
         # interpret code inside an already open fence as a list.
         item = False
+        literal_prefix = False
         if fence is None:
-            while not re.fullmatch(r" *([-*_])(?: *\1){2,} *", line):
-                prefix = re.match(r" {0,3}(?:[-*+]|[0-9]{1,9}[.)]) {1,4}(?! )", line)
+            while not thematic_break.fullmatch(line):
+                prefix = list_prefix.match(line)
                 if not prefix:
                     break
+                # Only ordered lists starting at 1 can interrupt a paragraph.
+                # Otherwise the marker and its apparent fence are paragraph
+                # text, and cannot hide a later explicit hold.
+                if paragraph and prefix.group(1) is not None and int(prefix.group(1)) != 1:
+                    literal_prefix = True
+                    break
+                if len(items) >= nesting_limit:
+                    raise Refusal("PR description exceeds supported list nesting; simplify the description")
                 items.append((items[-1] if items else 0) + prefix.end())
                 line = line[prefix.end():]
                 item = True
+                paragraph = False
 
         # As on GitHub, backtick fence info cannot contain a backtick and a
         # closing fence cannot contain a language name or other text.
@@ -350,13 +370,26 @@ def body_has_hold(body):
             elif (marker[0] == fence[0] and len(marker) >= len(fence)
                   and not delimiter.group(2).strip()):
                 fence = None
+            paragraph = False
             continue
-        if fence or re.fullmatch(r" *([-*_])(?: *\1){2,} *", line):
+        if fence:
             continue
-        # Strip a heading or task marker (only inside a list item) and
-        # optional warning icon. Do not strip invalid list prefixes: extra
-        # indentation can make the content an indented code block.
-        marker = re.sub(r"^ {0,3}(?:#{1,6}[ \t]+)?", "", line)
+        if thematic_break.fullmatch(line) or (paragraph and re.fullmatch(r" {0,3}=+[ \t]*", line)):
+            paragraph = False
+            continue
+
+        # In a paragraph, indented text cannot start an indented code block.
+        # Heading-wrapped or literal list markers are only presentation for
+        # hold matching: they must never alter the actual fence/list state.
+        heading = re.match(r"^ {0,3}#{1,6}(?:[ \t]+|$)", line)
+        marker = line[heading.end():] if heading else (
+            line.lstrip() if paragraph else re.sub(r"^ {0,3}", "", line))
+        if heading or literal_prefix:
+            prefix = re.match(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+", marker) if heading else list_prefix.match(marker)
+            if prefix:
+                marker = marker[prefix.end():]
+                item = True
+        paragraph = not heading and (paragraph or not line.startswith("    "))
         if item:
             marker = re.sub(r"^\[[ xX]\][ \t]+", "", marker)
         marker = re.sub(r"^[*_]*(?:(?:⛔|🚫|⚠)\ufe0f?[ \t]*)?[*_\[]*", "", marker).casefold()

@@ -34,8 +34,9 @@ selector) returns exit code 2. The default merge method is `squash`. The command
 
 These appear in a complete plan, with a non-zero exit code:
 
-- **PR state:** a selected PR is draft, not mergeable, or has a trunk that has moved since
-  the PR was last pushed; any PR in the stack is queued or has auto-merge enabled.
+- **PR state:** a selected PR is draft or not mergeable; any PR in the stack is queued or
+  has auto-merge enabled; or the trunk has moved since the bottom PR's base was recorded,
+  regardless of which PRs are selected.
 - **Review:** no approval of the exact head by a trusted reviewer (owner, member or collaborator)
   who neither opened the PR nor contributed a commit; an outstanding change request; or a review
   decision other than approved. GitHub gives no decision when the repository does not require
@@ -81,7 +82,8 @@ Use a label (`hold`, `held`, `on-hold`, `do-not-merge`, `blocked` or `merge-hold
 
 Upper or lower case, headings, lists, task items, emphasis and a leading ⛔, 🚫 or ⚠️ are all fine,
 and so is a line inside a GitHub alert such as `> [!WARNING]`. Ordinary prose, quotes and code are
-ignored, so use a label or title when in doubt. Descriptions are never printed.
+ignored, so use a label or title when in doubt. The planner refuses descriptions with more
+than 64 nested list items instead of guessing. Descriptions are never printed.
 
 ## Output and exit codes
 
