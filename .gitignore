@@ -3,6 +3,9 @@
 # Compiled applications
 /**/howdy
 
+# Python bytecode
+__pycache__/
+
 # Logs
 *.log
 
