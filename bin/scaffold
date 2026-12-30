@@ -251,7 +251,8 @@ if [[ -f "$NGINX_TEMPLATE" ]]; then
   rm "$tmp"
 
   # Never touch containers here: the selected Docker context can be a live server.
-  echo "To serve the new route locally: bin/up -d --build $ENDPOINT infrastructure_proxy_nginx"
+  echo "NGINX configuration written; no running containers were changed."
+  echo "Review the changes and rebuild the intended stack explicitly on a verified local Docker context."
 fi
 
 echo

@@ -56,13 +56,30 @@ def has_test_service(service):
         "docker", "compose", "-f", path, "--profile", "test", "config", "--services").splitlines()
 
 
-def select_own(current, previous, paths, has_test=has_test_service):
-    """Endpoints whose own files changed; shared files never select one here."""
+def had_test_service(base, service):
+    """Inspect a tracked base dev config. Failed Git/Compose reads are fatal."""
+    path = f"{service}/compose.dev.yml"
+    if path not in output("git", "ls-tree", "--name-only", base, "--", path).splitlines():
+        return False
+    original = output("git", "show", f"{base}:{path}")
+    return "test" in output("docker", "compose", "--project-directory", service,
+                            "-f", "-", "--profile", "test", "config", "--services",
+                            input=original).splitlines()
+
+
+def select_own(current, previous, paths, has_test=has_test_service, *, had_test):
+    """New registrations and changed opted-in endpoints need their own checks."""
     services = set(current["services"]) - SHARED
-    missing = sorted(s for s in services - set(previous["services"]) if not has_test(s))
+    new = services - set(previous["services"])
+    changed = changed_services(services, paths)
+    selected = {s for s in new | changed if has_test(s)}
+    missing = sorted(new - selected)
     if missing:
         raise SystemExit(f"New endpoints need a test service in compose.dev.yml: {', '.join(missing)}")
-    return sorted(s for s in changed_services(services, paths) if has_test(s))
+    removed = sorted(s for s in changed - new - selected if had_test(s))
+    if removed:
+        raise SystemExit(f"Existing endpoints cannot remove their test service: {', '.join(removed)}")
+    return sorted(selected)
 
 
 def main():
@@ -79,7 +96,8 @@ def main():
             original = output("git", "show", f"{base}:compose.yml")
             previous = json.loads(output("docker", "compose", "--project-directory", ".",
                                          "-f", "-", "config", "--format", "json", input=original))
-        selected = (select_own if own else select)(current, previous, paths)
+        selected = (select_own(current, previous, paths, had_test=lambda s: had_test_service(base, s))
+                    if own else select(current, previous, paths))
     print(json.dumps(selected, separators=(",", ":")))
 
 

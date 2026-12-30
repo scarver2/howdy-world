@@ -35,7 +35,7 @@ if ! bash "$ROOT_DIR/bin/tests/local_docker.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 
-# bin/scaffold and the endpoint it generates, in a throwaway repository (mock CLI).
+# Scaffold must not contact Docker or remove the running proxy; verify generated scripts too (mock CLI).
 if ! bash "$ROOT_DIR/bin/tests/scaffold.sh"; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
@@ -53,6 +53,11 @@ if ! "$ROOT_DIR/_infrastructure/proxy/nginx/test/proxy-contract-cases.sh"; then
 fi
 
 if ! bash "$ROOT_DIR/bin/tests/clojure_namespaces.sh"; then
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+fi
+
+# Admission tests use a recording fake CLI, not a Docker daemon.
+if ! python3 -m unittest discover -s "$ROOT_DIR/bin/tests" -p 'test_atlantis_holds.py'; then
   TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
 fi
 

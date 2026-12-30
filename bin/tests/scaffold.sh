@@ -38,7 +38,8 @@ git -C "$repo" remote add origin "$TMP/origin.git"
 
 # The saved context is remote, as it can be on a real workstation.
 : > "$CALLS"
-"$repo/bin/scaffold" go-gin 3000 <<<n > "$TMP/out" 2>&1 || { cat "$TMP/out" >&2; fail 'did not finish'; }
+DOCKER_HOST=tcp://atlantis.invalid:2375 DOCKER_CONTEXT=atlantis MOCK_CONTEXT=atlantis \
+  "$repo/bin/scaffold" go-gin 3000 <<<n > "$TMP/out" 2>&1 || { cat "$TMP/out" >&2; fail 'did not finish'; }
 [[ ! -s "$CALLS" ]] || { cat "$CALLS" >&2; fail 'called Docker'; }
 
 grep -Fqx '  go-gin: {profiles: [atlantis-held]}' "$repo/compose.atlantis.yml" || fail 'new endpoint is not held from Atlantis'
